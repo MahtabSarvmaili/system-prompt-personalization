@@ -1,4 +1,5 @@
 import datasets
+import random
 from langchain_ollama import OllamaEmbeddings, ChatOllama
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.utils.math import cosine_similarity
@@ -10,6 +11,13 @@ model = ChatOllama(model="qwen3.5")
 print("Fetching HotpotQA items...")
 
 hotpotqa_items = datasets.load_dataset("hotpotqa/hotpot_qa", "distractor", split="train[:10]")
+
+item_index = random.randint(0, len(hotpotqa_items) - 1)
+question = hotpotqa_items[item_index]["question"]
+
+question_vector = embeddings.embed_query(question)
+
+all_splits = []
 
 for item_idx, item in enumerate(hotpotqa_items):
     print(f"\nProcessing item {item_idx + 1}...")
@@ -30,37 +38,30 @@ for item_idx, item in enumerate(hotpotqa_items):
         add_start_index=True,  # track index in original document
     )
 
-    all_splits = text_splitter.split_text(paragraph_text)
+    all_splits += text_splitter.split_text(paragraph_text)
 
-    print("Split document into {} chunks.".format(len(all_splits)))
+vectors = embeddings.embed_documents(all_splits)
 
-    question = item["question"]
+best_match = ""
+best_match_num = -1
+best_similarity = -1
 
-    question_vector = embeddings.embed_query(question)
+sorted_chunk_vectors = sorted(enumerate(zip(all_splits, vectors)), key=lambda x: cosine_similarity([question_vector], [x[1][1]])[0][0], reverse=True)
 
-    print(f"Question: {question}\n")
+# print("Chunks sorted by similarity:")
+# for index, (split, vector) in sorted_chunk_vectors:
+#     similarity = cosine_similarity([question_vector], [vector])[0][0]
+#     print(f"Chunk {index} - Similarity: {similarity:.4f} - Content:\n{split}\n------------------------------\n")
 
-    vectors = embeddings.embed_documents(all_splits)
+best_matches = "\n".join([x[1][0] for x in sorted_chunk_vectors[:3]])  # Get top 3 matches
 
-    best_match = ""
-    best_match_num = -1
-    best_similarity = -1
+query = "Use the following context to answer the question.\n\nContext:\n" + best_matches + "\n\nQuestion:\n" + question
 
-    sorted_chunk_vectors = sorted(enumerate(zip(all_splits, vectors)), key=lambda x: cosine_similarity([question_vector], [x[1][1]])[0][0], reverse=True)
+print(f"\nQuery to the model:\n{query}\n")
 
-    print("Chunks sorted by similarity:")
-    for index, (split, vector) in sorted_chunk_vectors:
-        similarity = cosine_similarity([question_vector], [vector])[0][0]
-        print(f"Chunk {index} - Similarity: {similarity:.4f} - Content:\n{split}\n------------------------------\n")
+response = model.invoke(query)
 
-    best_matches = "\n".join([x[1][0] for x in sorted_chunk_vectors[:3]])  # Get top 3 matches
+print(f"Model response:\n{response.content}\n")
 
-    query = "Use the following context to answer the question.\n\nContext:\n" + best_matches + "\n\nQuestion:\n" + question
+print(f"Actual answer:\n{hotpotqa_items[item_index]['answer']}\n")
 
-    print(f"\nQuery to the model:\n{query}\n")
-
-    response = model.invoke(query)
-
-    print(f"Model response:\n{response.content}\n")
-
-    print(f"Actual answer:\n{item['answer']}\n")
