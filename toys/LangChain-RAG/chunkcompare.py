@@ -1,9 +1,11 @@
 import datasets
-from langchain_ollama import OllamaEmbeddings
+from langchain_ollama import OllamaEmbeddings, ChatOllama
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.utils.math import cosine_similarity
 
 embeddings = OllamaEmbeddings(model="qwen3-embedding")
+
+model = ChatOllama(model="qwen3.5")
 
 print("Fetching HotpotQA item...")
 
@@ -37,6 +39,7 @@ print(f"Question: {question}\n")
 
 vectors = embeddings.embed_documents(all_splits)
 
+best_match = ""
 best_match_num = None
 best_similarity = -1
 
@@ -46,8 +49,16 @@ for index, (split, vector) in enumerate(zip(all_splits, vectors)):
     print(f"Similarity for chunk {index}: {similarity:.4f}\n")
     if similarity > best_similarity:
         best_similarity = similarity
+        best_match = split
         best_match_num = index
 
 print(f"\nBest matching chunk: {best_match_num}")
 print(f"Similarity: {best_similarity:.4f}")
 
+query = "Use the following context to answer the question.\n\nContext:\n" + best_match + "\n\nQuestion:\n" + question
+
+print(f"\nQuery to the model:\n{query}\n")
+
+response = model.invoke(query)
+
+print(f"Model response:\n{response.content}\n")
