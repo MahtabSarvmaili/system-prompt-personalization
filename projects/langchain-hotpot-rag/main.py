@@ -8,8 +8,6 @@ embeddings = OllamaEmbeddings(model="qwen3-embedding")
 
 model = ChatOllama(model="qwen3.5")
 
-print("Fetching HotpotQA items...")
-
 hotpotqa_items = datasets.load_dataset("hotpotqa/hotpot_qa", "distractor", split="train[:10]")
 
 item_index = random.randint(0, len(hotpotqa_items) - 1)
@@ -20,8 +18,6 @@ question_vector = embeddings.embed_query(question)
 all_splits = []
 
 for item_idx, item in enumerate(hotpotqa_items):
-    print(f"\nProcessing item {item_idx + 1}...")
-
     context_titles = item["context"]["title"]
     context_sentences = item["context"]["sentences"]
 
@@ -47,11 +43,6 @@ best_match_num = -1
 best_similarity = -1
 
 sorted_chunk_vectors = sorted(enumerate(zip(all_splits, vectors)), key=lambda x: cosine_similarity([question_vector], [x[1][1]])[0][0], reverse=True)
-
-# print("Chunks sorted by similarity:")
-# for index, (split, vector) in sorted_chunk_vectors:
-#     similarity = cosine_similarity([question_vector], [vector])[0][0]
-#     print(f"Chunk {index} - Similarity: {similarity:.4f} - Content:\n{split}\n------------------------------\n")
 
 best_matches = "\n".join([x[1][0] for x in sorted_chunk_vectors[:3]])  # Get top 3 matches
 

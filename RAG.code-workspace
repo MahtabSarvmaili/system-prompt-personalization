@@ -1,7 +1,12 @@
 {
 	"folders": [
 		{
-			"path": "."
+			"path": "projects/langchain-hotpot-rag",
+			"name": "langchain-hotpot-rag"
+		},
+		{
+			"path": "experiments/hf-rag",
+			"name": "hf-rag"
 		}
 	],
 	"settings": {}

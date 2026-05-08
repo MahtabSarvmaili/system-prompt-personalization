@@ -1,11 +1,13 @@
 [project]
-name = "langchain-rag"
+name = "langchain-hotpot-rag"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "langchain>=1.2.17",
+    "datasets>=4.8.5",
+    "langchain>=1.2.18",
     "langchain-community>=0.4.1",
-    "pypdf>=6.10.2",
+    "langchain-ollama>=0.3.0",
+    "langchain-text-splitters>=1.1.2",
 ]
