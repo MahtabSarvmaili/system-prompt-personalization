@@ -50,8 +50,6 @@ for index, (split, vector) in sorted_chunk_vectors:
     similarity = cosine_similarity([question_vector], [vector])[0][0]
     print(f"Chunk {index} - Similarity: {similarity:.4f} - Content:\n{split}\n------------------------------\n")
 
-print([x[1][0] for x in sorted_chunk_vectors[:3]])
-
 best_matches = "\n".join([x[1][0] for x in sorted_chunk_vectors[:3]])  # Get top 3 matches
 
 query = "Use the following context to answer the question.\n\nContext:\n" + best_matches + "\n\nQuestion:\n" + question
