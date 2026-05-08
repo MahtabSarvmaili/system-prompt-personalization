@@ -25,7 +25,7 @@ for item_idx, item in enumerate(hotpotqa_items):
             continue
     
     text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,  # chunk size (characters)
+        chunk_size=1500,  # chunk size (characters)
         chunk_overlap=200,  # chunk overlap (characters)
         add_start_index=True,  # track index in original document
     )
@@ -43,7 +43,7 @@ for item_idx, item in enumerate(hotpotqa_items):
     vectors = embeddings.embed_documents(all_splits)
 
     best_match = ""
-    best_match_num = None
+    best_match_num = -1
     best_similarity = -1
 
     sorted_chunk_vectors = sorted(enumerate(zip(all_splits, vectors)), key=lambda x: cosine_similarity([question_vector], [x[1][1]])[0][0], reverse=True)
