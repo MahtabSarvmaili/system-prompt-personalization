@@ -1,58 +1,96 @@
+import argparse
+
 import datasets
-import random
-from langchain_ollama import OllamaEmbeddings, ChatOllama
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+import hydra
+from omegaconf import DictConfig
 from langchain_community.utils.math import cosine_similarity
+from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-embeddings = OllamaEmbeddings(model="qwen3-embedding")
 
-model = ChatOllama(model="qwen3.5")
+# Hydra 1.3 and Python 3.14 can raise on non-string help values used internally.
+# This keeps argparse compatible until Hydra updates for Python 3.14.
+_original_check_help = argparse.ArgumentParser._check_help
 
-hotpotqa_items = datasets.load_dataset("hotpotqa/hotpot_qa", "distractor", split="train[:10]")
 
-item_index = random.randint(0, len(hotpotqa_items) - 1)
-question = hotpotqa_items[item_index]["question"]
+def _patched_check_help(self, action):
+    try:
+        _original_check_help(self, action)
+    except ValueError as exc:
+        if "badly formed help string" not in str(exc):
+            raise
 
-question_vector = embeddings.embed_query(question)
 
-all_splits = []
+argparse.ArgumentParser._check_help = _patched_check_help
 
-for item_idx, item in enumerate(hotpotqa_items):
-    context_titles = item["context"]["title"]
-    context_sentences = item["context"]["sentences"]
 
-    paragraph_text = ""
+def run(cfg: DictConfig) -> None:
+    embeddings = OllamaEmbeddings(model=cfg.models.embedding)
+    model = ChatOllama(model=cfg.models.chat)
 
-    for paragraph_idx, (title, sentences) in enumerate(zip(context_titles, context_sentences)):
-        paragraph_text += f"Title: {title}\nContent: {'\n'.join(sentences)}\n\n"
-        if not paragraph_text:
-            continue
-    
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1500,  # chunk size (characters)
-        chunk_overlap=200,  # chunk overlap (characters)
-        add_start_index=True,  # track index in original document
+    hotpotqa_items = datasets.load_dataset(
+        cfg.dataset.name,
+        cfg.dataset.config,
+        split=cfg.dataset.split,
     )
 
-    all_splits += text_splitter.split_text(paragraph_text)
+    if not 1 <= cfg.item_index <= 10:
+        raise ValueError("item_index must be an integer between 1 and 10.")
 
-vectors = embeddings.embed_documents(all_splits)
+    item_index = cfg.item_index - 1
+    if item_index >= len(hotpotqa_items):
+        raise ValueError(
+            f"item_index {cfg.item_index} is out of bounds for split of size {len(hotpotqa_items)}."
+        )
+    question = hotpotqa_items[item_index]["question"]
+    question_vector = embeddings.embed_query(question)
 
-best_match = ""
-best_match_num = -1
-best_similarity = -1
+    all_splits = []
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=cfg.retrieval.chunk_size,
+        chunk_overlap=cfg.retrieval.chunk_overlap,
+        add_start_index=True,
+    )
 
-sorted_chunk_vectors = sorted(enumerate(zip(all_splits, vectors)), key=lambda x: cosine_similarity([question_vector], [x[1][1]])[0][0], reverse=True)
+    for item in hotpotqa_items:
+        context_titles = item["context"]["title"]
+        context_sentences = item["context"]["sentences"]
 
-best_matches = "\n".join([x[1][0] for x in sorted_chunk_vectors[:3]])  # Get top 3 matches
+        paragraph_text = ""
+        for title, sentences in zip(context_titles, context_sentences):
+            paragraph_text += f"Title: {title}\nContent: {'\n'.join(sentences)}\n\n"
 
-query = "Use the following context to answer the question.\n\nContext:\n" + best_matches + "\n\nQuestion:\n" + question
+        if paragraph_text:
+            all_splits += text_splitter.split_text(paragraph_text)
 
-print(f"\nQuery to the model:\n{query}\n")
+    vectors = embeddings.embed_documents(all_splits)
+    sorted_chunk_vectors = sorted(
+        enumerate(zip(all_splits, vectors)),
+        key=lambda x: cosine_similarity([question_vector], [x[1][1]])[0][0],
+        reverse=True,
+    )
 
-response = model.invoke(query)
+    top_chunks = sorted_chunk_vectors[: cfg.retrieval.top_k]
+    best_matches = "\n".join([match[1][0] for match in top_chunks])
 
-print(f"Model response:\n{response.content}\n")
+    query = (
+        "Use the following context to answer the question.\n\nContext:\n"
+        + best_matches
+        + "\n\nQuestion:\n"
+        + question
+    )
 
-print(f"Actual answer:\n{hotpotqa_items[item_index]['answer']}\n")
+    print(f"\nQuery to the model:\n{query}\n")
+    response = model.invoke(query)
+    print(f"Model response:\n{response.content}\n")
+    print(f"Actual answer:\n{hotpotqa_items[item_index]['answer']}\n")
+
+
+@hydra.main(config_path="conf", config_name="config", version_base=None)
+def main(cfg: DictConfig) -> None:
+    run(cfg)
+
+
+if __name__ == "__main__":
+    main()
 
