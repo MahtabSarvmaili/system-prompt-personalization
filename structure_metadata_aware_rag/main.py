@@ -47,43 +47,55 @@ def run(cfg: DictConfig) -> None:
             f"item_index {cfg.item_index} is out of bounds for split of size {len(hotpotqa_items)}."
         )
     
-    index = faiss.IndexFlatL2(len(embeddings.embed_query("hello world")))
+    vector_store = None
+
+    try:
+        vector_store = FAISS.load_local(
+            cfg.vector_store.directory, embeddings, allow_dangerous_deserialization=True
+        )
+        print(f"Vector store loaded with {vector_store.index.ntotal} vectors.")
+    except:
+        print("Creating a new vector store...")
+
+        index = faiss.IndexFlatL2(len(embeddings.embed_query("hello world")))
     
-    vector_store = FAISS(
-        embedding_function=embeddings,
-        index=index,
-        docstore=InMemoryDocstore(),
-        index_to_docstore_id={},
-    )
+        vector_store = FAISS(
+            embedding_function=embeddings,
+            index=index,
+            docstore=InMemoryDocstore(),
+            index_to_docstore_id={},
+        )
 
-    split_docs = []
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=cfg.retrieval.chunk_size,
-        chunk_overlap=cfg.retrieval.chunk_overlap,
-        add_start_index=True,
-    )
+        split_docs = []
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=cfg.retrieval.chunk_size,
+            chunk_overlap=cfg.retrieval.chunk_overlap,
+            add_start_index=True,
+        )
 
-    for item in hotpotqa_items:
-        context_titles = item["context"]["title"]
-        context_sentences = item["context"]["sentences"]
+        for item in hotpotqa_items:
+            context_titles = item["context"]["title"]
+            context_sentences = item["context"]["sentences"]
 
-        doc = None
-        for title, sentences in zip(context_titles, context_sentences):
-            doc = Document(
-                page_content=f"{'\n'.join(sentences)}\n\n",
-                metadata={"sample_id": item["id"],
-                          "title": title,
-                          "dataset": cfg.dataset.name},
-            )
+            doc = None
+            for title, sentences in zip(context_titles, context_sentences):
+                doc = Document(
+                    page_content=f"{'\n'.join(sentences)}\n\n",
+                    metadata={"sample_id": item["id"],
+                            "title": title,
+                            "dataset": cfg.dataset.name},
+                )
 
-            if doc is not None:
-                split_docs += text_splitter.split_documents([doc])
-                chunk_counter = 0
-                for split_doc in split_docs:
-                    split_doc.metadata["chunk_index"] = chunk_counter
-                    chunk_counter += 1
+                if doc is not None:
+                    split_docs += text_splitter.split_documents([doc])
+                    chunk_counter = 0
+                    for split_doc in split_docs:
+                        split_doc.metadata["chunk_index"] = chunk_counter
+                        chunk_counter += 1
 
-    vector_store.add_documents(split_docs)
+        vector_store.add_documents(split_docs)
+        vector_store.save_local(cfg.vector_store.directory)
+        print(f"Created and saved vector store with {vector_store.index.ntotal} vectors.")
 
     question = hotpotqa_items[item_index]["question"]
 
@@ -93,8 +105,6 @@ def run(cfg: DictConfig) -> None:
 
     for idx, doc in enumerate(similar_docs):
         best_matches += f"Document {idx + 1}:\n{doc.page_content}\nMetadata: {doc.metadata}\n\n"
-
-    print(best_matches)
 
     query = (
         "Use the following context to answer the question. Please cite the chunk_index of the relevant chunks used in your answer.\n\nContext:\n"

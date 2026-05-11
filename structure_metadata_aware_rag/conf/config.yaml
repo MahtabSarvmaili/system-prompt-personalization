@@ -4,6 +4,9 @@ models:
   embedding: qwen3-embedding
   chat: qwen3.5
 
+vector_store:
+  directory: faiss_index
+
 dataset:
   name: hotpotqa/hotpot_qa
   config: distractor

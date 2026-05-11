@@ -173,7 +173,10 @@ poetry.toml
 # LSP config files
 pyrightconfig.json
 
+# End of https://www.toptal.com/developers/gitignore/api/python
+
 # Hydra outputs
 outputs/
 
-# End of https://www.toptal.com/developers/gitignore/api/python
+# FAISS index directory
+faiss_index/
