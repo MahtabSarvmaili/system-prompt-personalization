@@ -89,6 +89,38 @@ def run(cfg: DictConfig) -> None:
     print(f"Model response:\n{response.content}\n")
     print(f"Actual answer:\n{hotpotqa_items[item_index]['answer']}\n")
 
+    gold_answer = hotpotqa_items[item_index]["answer"]
+    gold_docs = hotpotqa_items[item_index]["context"]["title"]
+
+    successful_retrievals = 0
+
+    nth_doc = 1
+    relevant_found = False
+    mrr = 0
+
+    for doc in similar_docs:
+        if any(title in doc.page_content for title in gold_docs):
+            successful_retrievals += 1
+            if not relevant_found:
+                mrr = 1 / nth_doc
+            relevant_found = True
+        elif not relevant_found:
+            nth_doc += 1
+
+    precision = successful_retrievals / cfg.retrieval.top_k
+
+    print(f"Recall@{cfg.retrieval.top_k}: {successful_retrievals}")
+    print(f"Precision@{cfg.retrieval.top_k}: {precision:.2f}")
+    print(f"MRR: {mrr}")
+
+    em = 1 if response.content.strip().lower() == gold_answer.strip().lower() else 0
+
+    token_overlap = len(set(response.content.split()) & set(gold_answer.split()))
+
+    f1 = token_overlap * precision * successful_retrievals / (precision + successful_retrievals) if (precision + successful_retrievals) > 0 else 0
+
+    print(f"Exact Match: {em}")
+    print(f"F1 Score: {f1:.2f}")
 
 @hydra.main(config_path="conf", config_name="config", version_base=None)
 def main(cfg: DictConfig) -> None:
