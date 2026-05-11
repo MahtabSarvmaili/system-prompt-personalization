@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import faiss
+import strip_markdown
 from py_compile import main
 
 import datasets
@@ -13,6 +14,7 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.docstore.in_memory import InMemoryDocstore
 from langchain_community.vectorstores import FAISS
+
 
 # Hydra 1.3 and Python 3.14 can raise on non-string help values used internally.
 # This keeps argparse compatible until Hydra updates for Python 3.14.
@@ -116,9 +118,13 @@ def run(cfg: DictConfig) -> None:
     print(f"Precision@{cfg.retrieval.top_k}: {precision:.2f}")
     print(f"MRR: {mrr}")
 
-    em = 1 if response.content.strip().lower() == gold_answer.strip().lower() else 0
+    remove_map = str.maketrans("", "", "!?.,;\"'()")
 
-    token_overlap = len(set(response.content.split()) & set(gold_answer.split()))
+    stripped_response = strip_markdown.strip_markdown(response.content.translate(remove_map)).strip().lower()
+
+    em = 1 if stripped_response == gold_answer.strip().lower() else 0
+
+    token_overlap = len(set(stripped_response.split()) & set(gold_answer.lower().split()))
 
     f1 = token_overlap * precision * successful_retrievals / (precision + successful_retrievals) if (precision + successful_retrievals) > 0 else 0
 
