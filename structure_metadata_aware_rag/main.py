@@ -13,6 +13,7 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.docstore.in_memory import InMemoryDocstore
 from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 
 
 # Hydra 1.3 and Python 3.14 can raise on non-string help values used internally.
@@ -55,7 +56,7 @@ def run(cfg: DictConfig) -> None:
         index_to_docstore_id={},
     )
 
-    all_splits = []
+    split_docs = []
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=cfg.retrieval.chunk_size,
         chunk_overlap=cfg.retrieval.chunk_overlap,
@@ -66,23 +67,37 @@ def run(cfg: DictConfig) -> None:
         context_titles = item["context"]["title"]
         context_sentences = item["context"]["sentences"]
 
-        paragraph_text = ""
+        doc = None
         for title, sentences in zip(context_titles, context_sentences):
-            paragraph_text += f"Title: {title}\nContent: {'\n'.join(sentences)}\n\n"
+            doc = Document(
+                page_content=f"{'\n'.join(sentences)}\n\n",
+                metadata={"sample_id": item["id"],
+                          "title": title,
+                          "dataset": cfg.dataset.name},
+            )
 
-        if paragraph_text:
-            all_splits += text_splitter.split_text(paragraph_text)
+            if doc is not None:
+                split_docs += text_splitter.split_documents([doc])
+                chunk_counter = 0
+                for split_doc in split_docs:
+                    split_doc.metadata["chunk_index"] = chunk_counter
+                    chunk_counter += 1
 
-    vector_store.add_texts(all_splits)
+    vector_store.add_documents(split_docs)
 
     question = hotpotqa_items[item_index]["question"]
 
     similar_docs = vector_store.similarity_search(question, k=cfg.retrieval.top_k)
 
-    best_matches = "\n".join(doc.page_content for doc in similar_docs)
+    best_matches = ""
+
+    for idx, doc in enumerate(similar_docs):
+        best_matches += f"Document {idx + 1}:\n{doc.page_content}\nMetadata: {doc.metadata}\n\n"
+
+    print(best_matches)
 
     query = (
-        "Use the following context to answer the question.\n\nContext:\n"
+        "Use the following context to answer the question. Please cite the chunk_index of the relevant chunks used in your answer.\n\nContext:\n"
         + best_matches
         + "\n\nQuestion:\n"
         + question
@@ -103,7 +118,7 @@ def run(cfg: DictConfig) -> None:
     mrr = 0
 
     for doc in similar_docs:
-        if any(title in doc.page_content for title in gold_docs):
+        if any(title in doc.metadata.get("title", "") for title in gold_docs):
             successful_retrievals += 1
             if not relevant_found:
                 mrr = 1 / nth_doc
