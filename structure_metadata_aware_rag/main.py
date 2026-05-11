@@ -9,7 +9,6 @@ import datasets
 import hydra
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig
-from langchain_community.utils.math import cosine_similarity
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.docstore.in_memory import InMemoryDocstore
