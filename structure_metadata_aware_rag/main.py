@@ -70,7 +70,6 @@ def run(cfg: DictConfig) -> None:
         text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=cfg.retrieval.chunk_size,
             chunk_overlap=cfg.retrieval.chunk_overlap,
-            add_start_index=True,
         )
 
         for item in hotpotqa_items:
@@ -96,6 +95,15 @@ def run(cfg: DictConfig) -> None:
         vector_store.add_documents(split_docs)
         vector_store.save_local(cfg.vector_store.directory)
         print(f"Created and saved vector store with {vector_store.index.ntotal} vectors.")
+        store_path = os.path.join(cfg.vector_store.directory, "chunks.json")
+    
+        for doc in split_docs:
+            with open(store_path, "a", encoding="utf-8") as f:
+                json.dump({
+                    "page_content": doc.page_content,
+                    "metadata": doc.metadata
+                }, f)
+                f.write("\n")
 
     question = hotpotqa_items[item_index]["question"]
 
