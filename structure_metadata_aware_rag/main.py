@@ -1,9 +1,12 @@
 import argparse
+import json
+import os
 import faiss
 from py_compile import main
 
 import datasets
 import hydra
+from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig
 from langchain_community.utils.math import cosine_similarity
 from langchain_ollama import ChatOllama, OllamaEmbeddings
@@ -121,6 +124,26 @@ def run(cfg: DictConfig) -> None:
 
     print(f"Exact Match: {em}")
     print(f"F1 Score: {f1:.2f}")
+
+    result = {
+        "question_id": hotpotqa_items[item_index]["id"],
+        "question": question,
+        "retrieved_chunks": [doc.page_content for doc in similar_docs],
+        "generated_answer": response.content,
+        "gold_answer": gold_answer,
+        "k": cfg.retrieval.top_k,
+        "recall": successful_retrievals,
+        "precision": precision,
+        "mrr": mrr,
+        "em": em,
+        "f1": f1,
+    }
+
+    output_dir = HydraConfig.get().runtime.output_dir
+    os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, "result.json")
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2, ensure_ascii=False)
 
 @hydra.main(config_path="conf", config_name="config", version_base=None)
 def main(cfg: DictConfig) -> None:
