@@ -20,7 +20,6 @@ def _patched_check_help(self, action):
         if "badly formed help string" not in str(exc):
             raise
 
-
 argparse.ArgumentParser._check_help = _patched_check_help
 
 
@@ -33,9 +32,6 @@ def run(cfg: DictConfig) -> None:
         cfg.dataset.config,
         split=cfg.dataset.split,
     )
-
-    if not 1 <= cfg.item_index <= 10:
-        raise ValueError("item_index must be an integer between 1 and 10.")
 
     item_index = cfg.item_index - 1
     if item_index >= len(hotpotqa_items):
