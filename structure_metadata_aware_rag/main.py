@@ -144,9 +144,10 @@ def run(cfg: DictConfig) -> None:
         elif not relevant_found:
             nth_doc += 1
 
+    recall = successful_retrievals / len(gold_docs) if len(gold_docs) > 0 else 0
     precision = successful_retrievals / cfg.retrieval.top_k
 
-    print(f"Recall@{cfg.retrieval.top_k}: {successful_retrievals}")
+    print(f"Recall@{cfg.retrieval.top_k}: {recall}")
     print(f"Precision@{cfg.retrieval.top_k}: {precision:.2f}")
     print(f"MRR: {mrr}")
 
@@ -156,10 +157,14 @@ def run(cfg: DictConfig) -> None:
 
     em = 1 if stripped_response == gold_answer.strip().lower() else 0
 
-    f1 = 2 * precision * successful_retrievals / (precision + successful_retrievals) if (precision + successful_retrievals) > 0 else 0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
 
     print(f"Exact Match: {em}")
     print(f"F1 Score: {f1:.2f}")
+
+    is_valid_answer = em == 1 or f1 >= 0.8
+
+    print(f"Is the model's answer considered valid? {'Yes' if is_valid_answer else 'No'}")
 
     result = {
         "question_id": hotpotqa_items[item_index]["id"],
@@ -168,7 +173,7 @@ def run(cfg: DictConfig) -> None:
         "generated_answer": response.content,
         "gold_answer": gold_answer,
         "k": cfg.retrieval.top_k,
-        "recall": successful_retrievals,
+        "recall": recall,
         "precision": precision,
         "mrr": mrr,
         "em": em,
