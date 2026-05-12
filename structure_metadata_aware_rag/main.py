@@ -162,10 +162,6 @@ def run(cfg: DictConfig) -> None:
     print(f"Exact Match: {em}")
     print(f"F1 Score: {f1:.2f}")
 
-    is_valid_answer = em == 1 or f1 >= 0.8
-
-    print(f"Is the model's answer considered valid? {'Yes' if is_valid_answer else 'No'}")
-
     result = {
         "question_id": hotpotqa_items[item_index]["id"],
         "question": question,
