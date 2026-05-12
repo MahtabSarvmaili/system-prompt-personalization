@@ -156,9 +156,7 @@ def run(cfg: DictConfig) -> None:
 
     em = 1 if stripped_response == gold_answer.strip().lower() else 0
 
-    token_overlap = len(set(stripped_response.split()) & set(gold_answer.lower().split()))
-
-    f1 = token_overlap * precision * successful_retrievals / (precision + successful_retrievals) if (precision + successful_retrievals) > 0 else 0
+    f1 = 2 * precision * successful_retrievals / (precision + successful_retrievals) if (precision + successful_retrievals) > 0 else 0
 
     print(f"Exact Match: {em}")
     print(f"F1 Score: {f1:.2f}")
