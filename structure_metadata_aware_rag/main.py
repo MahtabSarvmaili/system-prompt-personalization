@@ -127,7 +127,7 @@ def run(cfg: DictConfig) -> None:
     print(f"Actual answer:\n{hotpotqa_items[item_index]['answer']}\n")
 
     gold_answer = hotpotqa_items[item_index]["answer"]
-    gold_docs = hotpotqa_items[item_index]["context"]["title"]
+    gold_docs = hotpotqa_items[item_index]["supporting_facts"]["title"]
 
     successful_retrievals = 0
 
