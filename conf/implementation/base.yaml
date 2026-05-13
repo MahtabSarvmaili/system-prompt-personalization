@@ -1,0 +1,4 @@
+# @package _global_
+
+vector_store:
+  directory: faiss_index/base
