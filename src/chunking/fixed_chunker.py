@@ -7,6 +7,7 @@ from langchain_core.documents import Document
 from omegaconf import DictConfig
 
 from chunking.base_chunker import BaseChunker
+from data.base_loader import BaseLoader
 
 logger = logging.getLogger(__name__)
 
@@ -14,16 +15,16 @@ logger = logging.getLogger(__name__)
 class FixedChunker(BaseChunker):
     """Concatenates all passages per item and splits without metadata."""
 
-    def build_documents(self, dataset: Dataset, cfg: DictConfig) -> list[Document]:
+    def build_documents(
+        self, dataset: Dataset, cfg: DictConfig, loader: BaseLoader
+    ) -> list[Document]:
         text_splitter = self.make_splitter(cfg)
         all_chunks: list[str] = []
 
-        for item in dataset:
-            context_titles = item["context"]["title"]
-            context_sentences = item["context"]["sentences"]
-
+        for i in range(len(dataset)):
+            raw = dataset[i]
             full_text = ""
-            for title, sentences in zip(context_titles, context_sentences):
+            for title, sentences in loader.extract_passages(raw):
                 full_text += f"Title: {title}\nContent: {'\n'.join(sentences)}\n\n"
 
             if full_text:

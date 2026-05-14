@@ -9,7 +9,7 @@ from omegaconf import DictConfig
 
 from chunking.metadata_chunker import MetadataChunker
 from core.schemas import RAGResult
-from data.hotpotqa_loader import HotpotQALoader
+from data.loader_factory import get_loader
 from embeddings.ollama_embedder import OllamaEmbedder
 from evaluation.evaluator import compute_all_metrics
 from generation.ollama_generator import OllamaGenerator
@@ -28,19 +28,18 @@ class MetaRAG:
         generator = OllamaGenerator(cfg.models.chat)
         embeddings = embedder.client
 
-        dataset = HotpotQALoader(
-            cfg.dataset.name, cfg.dataset.config, cfg.dataset.split
-        ).load()
-        item = dataset[cfg.item_index]
+        loader = get_loader(cfg.dataset)
+        dataset = loader.load()
+        item = loader.get_item(dataset, cfg.item_index)
 
         chunker = MetadataChunker()
         store = FaissStore.load_or_create(
             directory=cfg.vector_store.directory,
             embeddings=embeddings,
-            documents_fn=lambda: chunker.build_documents(dataset, cfg),
+            documents_fn=lambda: chunker.build_documents(dataset, cfg, loader),
         )
 
-        question = item["question"]
+        question = item.question
         retriever = VectorRetriever(store)
         retrieved_docs = retriever.retrieve(question, cfg.retrieval.top_k)
 
@@ -49,10 +48,10 @@ class MetaRAG:
 
         response = generator.generate(prompt)
         logger.info("Model response:\n%s", response)
-        logger.info("Gold answer: %s", item["answer"])
+        logger.info("Gold answer: %s", item.answer)
 
-        gold_answer = item["answer"]
-        gold_titles = item["supporting_facts"]["title"]
+        gold_answer = item.answer
+        gold_titles = item.gold_titles
 
         metrics = compute_all_metrics(
             retrieved_docs=retrieved_docs,
@@ -69,7 +68,7 @@ class MetaRAG:
         logger.info("F1 Score:     %.4f", metrics["f1"])
 
         result = RAGResult(
-            question_id=item["id"],
+            question_id=item.id,
             question=question,
             retrieved_chunks=[doc.page_content for doc in retrieved_docs],
             generated_answer=response,

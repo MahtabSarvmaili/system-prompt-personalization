@@ -5,6 +5,15 @@ from typing import Any
 
 
 @dataclass
+class DatasetItem:
+    id: str
+    question: str
+    answer: str
+    gold_titles: list[str]
+    raw: dict
+
+
+@dataclass
 class RAGResult:
     """Captures everything produced by a single RAG pipeline run."""
 
