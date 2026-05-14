@@ -1,3 +1,0 @@
-defaults:
-  - config
-  - override implementation: structure_metadata_aware

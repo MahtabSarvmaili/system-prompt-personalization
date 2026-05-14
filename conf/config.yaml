@@ -1,22 +1,13 @@
 defaults:
-  - implementation: base
+  - model: ollama
+  - embedding: ollama
+  - dataset: hotpotqa
+  - vector_store: faiss
+  - rag: base_rag
+  - evaluation: basic_eval
   - _self_
 
 item_index: 0
-
-models:
-  embedding: qwen3-embedding
-  chat: qwen3.5
-
-dataset:
-  name: hotpotqa/hotpot_qa
-  config: distractor
-  split: train[:10]
-
-retrieval:
-  chunk_size: 1500
-  chunk_overlap: 200
-  top_k: 3
 
 hydra:
   run:

@@ -178,5 +178,5 @@ pyrightconfig.json
 # Hydra outputs
 outputs/
 
-# FAISS index directory
-faiss_index/
+# Vector store index directory
+indexes/

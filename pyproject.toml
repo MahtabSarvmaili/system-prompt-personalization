@@ -20,7 +20,17 @@ dependencies = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/rag"]
+packages = [
+    "src/core",
+    "src/data",
+    "src/chunking",
+    "src/embeddings",
+    "src/generation",
+    "src/vectorstores",
+    "src/retrieval",
+    "src/evaluation",
+    "src/rag",
+]
 
 [tool.hatch.build]
 sources = ["src"]

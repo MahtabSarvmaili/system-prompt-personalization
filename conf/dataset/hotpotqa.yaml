@@ -1,0 +1,6 @@
+# @package _global_
+
+dataset:
+  name: hotpotqa/hotpot_qa
+  config: distractor
+  split: train[:10]

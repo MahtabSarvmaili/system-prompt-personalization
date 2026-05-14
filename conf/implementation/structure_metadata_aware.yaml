@@ -1,4 +1,0 @@
-# @package _global_
-
-vector_store:
-  directory: faiss_index/structure_metadata_aware

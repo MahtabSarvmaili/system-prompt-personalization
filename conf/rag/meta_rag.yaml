@@ -1,0 +1,7 @@
+# @package _global_
+
+rag:
+  name: meta
+
+vector_store:
+  directory: indexes/faiss/hotpotqa/meta_rag

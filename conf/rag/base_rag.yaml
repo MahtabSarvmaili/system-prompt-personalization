@@ -1,0 +1,7 @@
+# @package _global_
+
+rag:
+  name: base
+
+vector_store:
+  directory: indexes/faiss/hotpotqa/base_rag
