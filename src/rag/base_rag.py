@@ -15,7 +15,7 @@ from evaluation.evaluator import compute_all_metrics_without_metadata
 from generation.generator_factory import get_generator
 from generation.prompt_builder import build_base_prompt
 from retrieval.vector_retriever import VectorRetriever
-from vectorstores.faiss_store import FaissStore
+from vectorstores.vectorstore_factory import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -26,16 +26,15 @@ class BaseRAG:
     def run(self, cfg: DictConfig) -> RAGResult:
         embedder = get_embedder(cfg.models.embedding)
         generator = get_generator(cfg.models.chat)
-        embeddings = embedder.client
 
         loader = get_loader(cfg.dataset)
         dataset = loader.load()
         item = loader.get_item(dataset, cfg.item_index)
 
         chunker = FixedChunker()
-        store = FaissStore.load_or_create(
-            directory=cfg.vector_store.directory,
-            embeddings=embeddings,
+        store = get_vector_store(
+            cfg.vector_store,
+            embedder,
             documents_fn=lambda: chunker.build_documents(dataset, cfg, loader),
         )
 

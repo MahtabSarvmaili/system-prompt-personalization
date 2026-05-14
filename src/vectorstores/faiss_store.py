@@ -11,10 +11,12 @@ from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 
+from vectorstores.base_vectorstore import BaseVectorStore
+
 logger = logging.getLogger(__name__)
 
 
-class FaissStore:
+class FaissStore(BaseVectorStore):
     """Manages a local FAISS vector store with optional cold-start population."""
 
     def __init__(self, store: FAISS) -> None:
@@ -24,8 +26,8 @@ class FaissStore:
     def store(self) -> FAISS:
         return self._store
 
-    @staticmethod
-    def load(directory: str, embeddings: Embeddings) -> "FaissStore | None":
+    @classmethod
+    def load(cls, directory: str, embeddings: Embeddings) -> "FaissStore | None":
         try:
             store = FAISS.load_local(
                 directory, embeddings, allow_dangerous_deserialization=True

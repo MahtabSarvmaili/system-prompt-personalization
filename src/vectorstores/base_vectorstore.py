@@ -27,9 +27,10 @@ class BaseVectorStore(ABC):
     def load(cls, directory: str, embeddings: Embeddings) -> "BaseVectorStore | None":
         """Load a persisted store from disk, or return None if missing."""
 
+    @classmethod
     @abstractmethod
     def load_or_create(
-        self,
+        cls,
         directory: str,
         embeddings: Embeddings,
         documents_fn: Callable[[], list[Document]],
