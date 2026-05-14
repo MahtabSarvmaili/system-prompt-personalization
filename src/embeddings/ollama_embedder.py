@@ -2,8 +2,10 @@
 
 from langchain_ollama import OllamaEmbeddings
 
+from embeddings.base_embedder import BaseEmbedder
 
-class OllamaEmbedder:
+
+class OllamaEmbedder(BaseEmbedder):
     """Wraps OllamaEmbeddings for use in vector stores and retrievers."""
 
     def __init__(self, model_name: str) -> None:

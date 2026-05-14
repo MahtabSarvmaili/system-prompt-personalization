@@ -1,4 +1,6 @@
 # @package _global_
 
 models:
-  embedding: qwen3-embedding
+  embedding:
+    type: ollama
+    model: qwen3-embedding

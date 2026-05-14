@@ -2,9 +2,16 @@
 
 from abc import ABC, abstractmethod
 
+from langchain_core.embeddings import Embeddings
+
 
 class BaseEmbedder(ABC):
     """Defines the interface for text embedding."""
+
+    @property
+    @abstractmethod
+    def client(self) -> Embeddings:
+        """Return the LangChain Embeddings client for vector stores."""
 
     @abstractmethod
     def embed_query(self, text: str) -> list[float]:

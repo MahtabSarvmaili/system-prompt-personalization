@@ -4,10 +4,12 @@ import logging
 
 from langchain_ollama import ChatOllama
 
+from generation.base_generator import BaseGenerator
+
 logger = logging.getLogger(__name__)
 
 
-class OllamaGenerator:
+class OllamaGenerator(BaseGenerator):
     """Wraps ChatOllama for RAG answer generation."""
 
     def __init__(self, model_name: str) -> None:

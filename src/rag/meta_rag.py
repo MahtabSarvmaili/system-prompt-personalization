@@ -10,9 +10,9 @@ from omegaconf import DictConfig
 from chunking.metadata_chunker import MetadataChunker
 from core.schemas import RAGResult
 from data.loader_factory import get_loader
-from embeddings.ollama_embedder import OllamaEmbedder
+from embeddings.embedder_factory import get_embedder
 from evaluation.evaluator import compute_all_metrics
-from generation.ollama_generator import OllamaGenerator
+from generation.generator_factory import get_generator
 from generation.prompt_builder import build_metadata_prompt
 from retrieval.vector_retriever import VectorRetriever
 from vectorstores.faiss_store import FaissStore
@@ -24,8 +24,8 @@ class MetaRAG:
     """Structure/metadata-aware RAG pipeline with title metadata on chunks."""
 
     def run(self, cfg: DictConfig) -> RAGResult:
-        embedder = OllamaEmbedder(cfg.models.embedding)
-        generator = OllamaGenerator(cfg.models.chat)
+        embedder = get_embedder(cfg.models.embedding)
+        generator = get_generator(cfg.models.chat)
         embeddings = embedder.client
 
         loader = get_loader(cfg.dataset)
