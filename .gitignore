@@ -175,8 +175,8 @@ pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python
 
-# Hydra outputs
-outputs/
+# Hydra run outputs
+results/runs/
 
 # Vector store index directory
 indexes/
