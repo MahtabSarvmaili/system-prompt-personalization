@@ -1,21 +1,20 @@
 """Retrieval quality metrics: Recall@K, Precision@K, and MRR."""
 
-from langchain_core.documents import Document
 
-
-def compute_retrieval_metrics(
-    retrieved_docs: list[Document],
+def compute_retrieval_metrics_from_chunks(
+    chunks: list[str],
     gold_titles: list[str],
     top_k: int,
 ) -> dict[str, float]:
-    """Score retrieval using title metadata on each document."""
+    """Score retrieval by matching gold titles in stored chunk strings."""
     successful_retrievals = 0
     relevant_found = False
     mrr = 0.0
 
-    for rank, doc in enumerate(retrieved_docs, start=1):
-        doc_title = doc.metadata.get("title", "")
-        is_relevant = any(gold_title in doc_title for gold_title in gold_titles)
+    for rank, chunk in enumerate(chunks, start=1):
+        is_relevant = any(
+            f"Title: {gold_title}" in chunk for gold_title in gold_titles
+        )
 
         if is_relevant:
             successful_retrievals += 1
@@ -29,20 +28,19 @@ def compute_retrieval_metrics(
     return {"recall": recall, "precision": precision, "mrr": mrr}
 
 
-def compute_retrieval_metrics_without_metadata(
-    retrieved_docs: list[Document],
+def compute_retrieval_metrics_from_metadata(
+    chunks_metadata: list[dict],
     gold_titles: list[str],
     top_k: int,
 ) -> dict[str, float]:
-    """Score retrieval by matching gold titles in document page_content."""
+    """Score retrieval using the 'title' key in stored chunk metadata dicts."""
     successful_retrievals = 0
     relevant_found = False
     mrr = 0.0
 
-    for rank, doc in enumerate(retrieved_docs, start=1):
-        is_relevant = any(
-            f"Title: {gold_title}" in doc.page_content for gold_title in gold_titles
-        )
+    for rank, meta in enumerate(chunks_metadata, start=1):
+        doc_title = meta.get("title", "")
+        is_relevant = any(gold_title in doc_title for gold_title in gold_titles)
 
         if is_relevant:
             successful_retrievals += 1

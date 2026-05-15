@@ -11,7 +11,6 @@ from chunking.metadata_chunker import MetadataChunker
 from core.schemas import RAGResult
 from data.loader_factory import get_loader
 from embeddings.embedder_factory import get_embedder
-from evaluation.evaluator import compute_all_metrics
 from generation.generator_factory import get_generator
 from generation.prompt_builder import build_metadata_prompt
 from retrieval.vector_retriever import VectorRetriever
@@ -52,28 +51,15 @@ class MetaRAG:
         gold_answer = item.answer
         gold_titles = item.gold_titles
 
-        metrics = compute_all_metrics(
-            retrieved_docs=retrieved_docs,
-            gold_titles=gold_titles,
-            response=response,
-            gold_answer=gold_answer,
-            top_k=cfg.retrieval.top_k,
-        )
-
-        logger.info("Recall@%d:    %.4f", cfg.retrieval.top_k, metrics["recall"])
-        logger.info("Precision@%d: %.4f", cfg.retrieval.top_k, metrics["precision"])
-        logger.info("MRR:          %.4f", metrics["mrr"])
-        logger.info("Exact Match:  %d", metrics["em"])
-        logger.info("F1 Score:     %.4f", metrics["f1"])
-
         result = RAGResult(
             question_id=item.id,
             question=question,
             retrieved_chunks=[doc.page_content for doc in retrieved_docs],
             generated_answer=response,
             gold_answer=gold_answer,
+            gold_titles=gold_titles,
             k=cfg.retrieval.top_k,
-            **metrics,
+            retrieved_chunks_metadata=[doc.metadata for doc in retrieved_docs],
         )
 
         output_dir = HydraConfig.get().runtime.output_dir

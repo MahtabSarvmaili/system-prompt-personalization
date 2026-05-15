@@ -15,22 +15,16 @@ class DatasetItem:
 
 @dataclass
 class RAGResult:
-    """Captures everything produced by a single RAG pipeline run."""
+    """Raw output from a single RAG pipeline run."""
 
     question_id: str
     question: str
     retrieved_chunks: list[str]
     generated_answer: str
-    gold_answer: str
-
     k: int
-
-    recall: float
-    precision: float
-    mrr: float
-
-    em: int
-    f1: float
+    gold_answer: str | None = None
+    gold_titles: list[str] | None = None
+    retrieved_chunks_metadata: list[dict] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -38,11 +32,20 @@ class RAGResult:
             "question": self.question,
             "retrieved_chunks": self.retrieved_chunks,
             "generated_answer": self.generated_answer,
-            "gold_answer": self.gold_answer,
             "k": self.k,
-            "recall": self.recall,
-            "precision": self.precision,
-            "mrr": self.mrr,
-            "em": self.em,
-            "f1": self.f1,
+            "gold_answer": self.gold_answer,
+            "gold_titles": self.gold_titles,
+            "retrieved_chunks_metadata": self.retrieved_chunks_metadata,
         }
+
+
+@dataclass
+class EvaluatedResult:
+    """Pairs a RAGResult with its computed evaluation metrics."""
+
+    result: RAGResult
+    recall: float | None = None
+    precision: float | None = None
+    mrr: float | None = None
+    em: int | None = None
+    f1: float | None = None
