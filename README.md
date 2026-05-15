@@ -70,9 +70,7 @@ uv run scripts/run_evaluation.py results/runs/2026-05-15/09-06-21/result.json
 Evaluate several runs in one report:
 
 ```bash
-uv run scripts/run_evaluation.py \
-  results/runs/2026-05-14/16-29-33/result.json \
-  results/runs/2026-05-15/09-06-21/result.json
+uv run scripts/run_evaluation.py results/runs/2026-05-14/16-29-33/result.json results/runs/2026-05-15/09-06-21/result.json
 ```
 
 ## RAG strategies
