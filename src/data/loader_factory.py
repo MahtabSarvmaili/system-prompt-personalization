@@ -1,13 +1,13 @@
-"""Factory for selecting a dataset loader by type."""
+"""Factory for selecting a QA evaluation dataset loader by type."""
 
 from omegaconf import DictConfig
 
-from data.base_loader import BaseLoader
+from data.base_qa_loader import BaseQALoader
 from data.hotpotqa_loader import HotpotQALoader
 from data.trivia_qa_loader import TriviaQALoader
 
 
-def get_loader(cfg_dataset: DictConfig) -> BaseLoader:
+def get_loader(cfg_dataset: DictConfig) -> BaseQALoader:
     loaders = {
         "hotpotqa": lambda: HotpotQALoader(
             cfg_dataset.name, cfg_dataset.config, cfg_dataset.split

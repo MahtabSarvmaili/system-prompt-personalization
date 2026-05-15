@@ -4,10 +4,10 @@ import datasets
 from datasets import Dataset
 
 from core.schemas import DatasetItem
-from data.base_loader import BaseLoader
+from data.base_qa_loader import BaseQALoader
 
 
-class HotpotQALoader(BaseLoader):
+class HotpotQALoader(BaseQALoader):
     """Loads a HotpotQA split from the Hugging Face datasets hub."""
 
     def __init__(self, name: str, config: str, split: str) -> None:
@@ -27,8 +27,3 @@ class HotpotQALoader(BaseLoader):
             gold_titles=list(raw["supporting_facts"]["title"]),
             raw=dict(raw),
         )
-
-    def extract_passages(self, raw_item: dict) -> list[tuple[str, list[str]]]:
-        titles = raw_item["context"]["title"]
-        sentences = raw_item["context"]["sentences"]
-        return list(zip(titles, sentences))

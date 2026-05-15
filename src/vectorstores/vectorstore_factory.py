@@ -13,18 +13,56 @@ from vectorstores.faiss_store import FaissStore
 def get_vector_store(
     cfg_vector_store: DictConfig,
     embedder: BaseEmbedder,
+) -> BaseVectorStore:
+    """Load a pre-built vector store from disk.
+
+    Raises :class:`FileNotFoundError` with a hint to run ``build_index.py``
+    if the index is not found at ``cfg_vector_store.directory``.
+    """
+    if cfg_vector_store.type == "faiss":
+        store = FaissStore.load(cfg_vector_store.directory, embedder.client)
+        if store is None:
+            raise FileNotFoundError(
+                f"No FAISS index found at '{cfg_vector_store.directory}'. "
+                "Build it first with: python scripts/build_index.py"
+            )
+        return store
+
+    raise ValueError(
+        f"Unknown vector store type: {cfg_vector_store.type!r}. "
+        f"Supported types: ['faiss']."
+    )
+
+
+def build_vector_store(
+    cfg_vector_store: DictConfig,
+    embedder: BaseEmbedder,
     documents_fn: Callable[[], list[Document]],
 ) -> BaseVectorStore:
-    stores = {
-        "faiss": lambda: FaissStore.load_or_create(
+    """Create (and optionally rebuild), populate, and persist a vector store.
+
+    When ``cfg_vector_store.rebuild`` is ``True`` the index is always
+    recreated from scratch, overwriting any existing files at
+    ``cfg_vector_store.directory``.  When ``rebuild`` is absent or ``False``
+    the call delegates to ``load_or_create``, skipping build if the index
+    already exists.
+    """
+    rebuild = getattr(cfg_vector_store, "rebuild", False)
+
+    if cfg_vector_store.type == "faiss":
+        if rebuild:
+            store = FaissStore.create(embedder.client)
+            documents = documents_fn()
+            store.add_documents(documents)
+            store.save(cfg_vector_store.directory, documents=documents)
+            return store
+        return FaissStore.load_or_create(
             directory=cfg_vector_store.directory,
             embeddings=embedder.client,
             documents_fn=documents_fn,
-        ),
-    }
-    if cfg_vector_store.type not in stores:
-        raise ValueError(
-            f"Unknown vector store type: {cfg_vector_store.type!r}. "
-            f"Choose from {list(stores)}."
         )
-    return stores[cfg_vector_store.type]()
+
+    raise ValueError(
+        f"Unknown vector store type: {cfg_vector_store.type!r}. "
+        f"Supported types: ['faiss']."
+    )

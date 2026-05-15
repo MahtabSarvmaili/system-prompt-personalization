@@ -3,5 +3,8 @@
 rag:
   name: meta
 
+chunking:
+  type: metadata
+
 vector_store:
-  directory: indexes/faiss/${dataset.type}/meta_rag
+  directory: indexes/faiss/${knowledge_source.type}/meta_rag

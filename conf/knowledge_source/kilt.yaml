@@ -1,0 +1,5 @@
+# @package _global_
+
+knowledge_source:
+  type: kilt
+  path: data/raw/kilt/kilt_knowledgesource.json

@@ -4,10 +4,10 @@ import datasets
 from datasets import Dataset
 
 from core.schemas import DatasetItem
-from data.base_loader import BaseLoader
+from data.base_qa_loader import BaseQALoader
 
 
-class TriviaQALoader(BaseLoader):
+class TriviaQALoader(BaseQALoader):
     """Loads a TriviaQA split from the Hugging Face datasets hub."""
 
     def __init__(self, name: str, config: str, split: str) -> None:
@@ -32,8 +32,3 @@ class TriviaQALoader(BaseLoader):
             raw=dict(raw),
             gold_answer_aliases=list(dict.fromkeys(aliases)),
         )
-
-    def extract_passages(self, raw_item: dict) -> list[tuple[str, list[str]]]:
-        titles = raw_item["entity_pages"]["title"]
-        contexts = raw_item["entity_pages"]["wiki_context"]
-        return [(title, [context]) for title, context in zip(titles, contexts)]

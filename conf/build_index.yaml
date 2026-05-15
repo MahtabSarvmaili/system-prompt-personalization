@@ -1,0 +1,13 @@
+defaults:
+  - embedding: ollama
+  - vector_store: faiss
+  - knowledge_source: kilt
+  - rag: base_rag
+  - _self_
+
+vector_store:
+  rebuild: true
+
+hydra:
+  run:
+    dir: results/build_index/${now:%Y-%m-%d}/${now:%H-%M-%S}

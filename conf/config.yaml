@@ -3,6 +3,7 @@ defaults:
   - embedding: ollama
   - dataset: hotpotqa
   - vector_store: faiss
+  - knowledge_source: kilt
   - rag: base_rag
   - evaluation: basic_eval
   - _self_

@@ -7,7 +7,6 @@ import os
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig
 
-from chunking.metadata_chunker import MetadataChunker
 from core.schemas import RAGResult
 from data.loader_factory import get_loader
 from embeddings.embedder_factory import get_embedder
@@ -30,12 +29,7 @@ class MetaRAG:
         dataset = loader.load()
         item = loader.get_item(dataset, cfg.item_index)
 
-        chunker = MetadataChunker()
-        store = get_vector_store(
-            cfg.vector_store,
-            embedder,
-            documents_fn=lambda: chunker.build_documents(dataset, cfg, loader),
-        )
+        store = get_vector_store(cfg.vector_store, embedder)
 
         question = item.question
         retriever = VectorRetriever(store)

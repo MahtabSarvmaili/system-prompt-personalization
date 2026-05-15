@@ -2,37 +2,38 @@
 
 import logging
 
-from datasets import Dataset
 from langchain_core.documents import Document
 from omegaconf import DictConfig
 
 from chunking.base_chunker import BaseChunker
-from data.base_loader import BaseLoader
+from data.base_knowledge_loader import BaseKnowledgeLoader
 
 logger = logging.getLogger(__name__)
 
 
 class MetadataChunker(BaseChunker):
-    """Splits each passage separately so title metadata stays with its chunks."""
+    """Splits each passage separately so article metadata stays with its chunks."""
 
     def build_documents(
-        self, dataset: Dataset, cfg: DictConfig, loader: BaseLoader
+        self,
+        corpus: list[dict],
+        cfg: DictConfig,
+        loader: BaseKnowledgeLoader,
     ) -> list[Document]:
         text_splitter = self.make_splitter(cfg)
         all_chunks: list[Document] = []
         chunk_counter = 0
 
-        for i in range(len(dataset)):
-            raw = dataset[i]
-            item = loader.get_item(dataset, i)
+        for i, raw in enumerate(corpus):
+            article = loader.get_article(corpus, i)
 
             for title, sentences in loader.extract_passages(raw):
                 passage_doc = Document(
                     page_content="\n".join(sentences) + "\n\n",
                     metadata={
-                        "sample_id": item.id,
+                        "sample_id": article.id,
                         "title": title,
-                        "dataset": cfg.dataset.name,
+                        "dataset": loader.name,
                     },
                 )
 
@@ -44,6 +45,6 @@ class MetadataChunker(BaseChunker):
                     all_chunks.append(chunk)
 
         logger.info(
-            "Built %d chunks from %d dataset items.", len(all_chunks), len(dataset)
+            "Built %d chunks from %d corpus entries.", len(all_chunks), len(corpus)
         )
         return all_chunks

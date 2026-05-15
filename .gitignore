@@ -178,6 +178,7 @@ pyrightconfig.json
 # Script run outputs
 results/runs/
 results/evaluations/
+results/build_index/
 
 # Vector store index directory
 indexes/

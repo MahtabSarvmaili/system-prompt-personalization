@@ -5,6 +5,20 @@ from typing import Any
 
 
 @dataclass
+class KnowledgeArticle:
+    """Canonical record for one knowledge-base article (e.g. a KILT Wikipedia page).
+
+    Used exclusively by index-building chunkers for chunk metadata.  Keeps
+    :class:`DatasetItem` reserved for QA evaluation semantics (question,
+    answer, gold_titles).
+    """
+
+    id: str
+    title: str
+    raw: dict
+
+
+@dataclass
 class DatasetItem:
     id: str
     question: str
