@@ -38,6 +38,19 @@ Override any setting on the CLI, for example:
 uv run scripts/run_rag.py item_index=1 retrieval.top_k=5
 ```
 
+## Datasets
+
+This repository supports multiple dataset loaders through Hydra dataset configs:
+
+- `dataset=hotpotqa` — HotpotQA via `conf/dataset/hotpotqa.yaml`
+- `dataset=triviaqa` — TriviaQA via `conf/dataset/triviaqa.yaml` (Hugging Face `trivia_qa`, `rc` config, `validation` split)
+
+Run TriviaQA:
+
+```bash
+uv run scripts/run_rag.py dataset=triviaqa
+```
+
 ## Evaluate
 
 After a RAG run, evaluate the saved `result.json` with `scripts/run_evaluation.py`. Reports are written under `results/evaluations/YYYY-MM-DD/HH-MM-SS/evaluation_report.json`.

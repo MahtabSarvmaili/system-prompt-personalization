@@ -11,6 +11,7 @@ class DatasetItem:
     answer: str
     gold_titles: list[str]
     raw: dict
+    gold_answer_aliases: list[str] | None = None
 
 
 @dataclass
@@ -24,6 +25,7 @@ class RAGResult:
     k: int
     gold_answer: str | None = None
     gold_titles: list[str] | None = None
+    gold_answer_aliases: list[str] | None = None
     retrieved_chunks_metadata: list[dict] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -35,6 +37,7 @@ class RAGResult:
             "k": self.k,
             "gold_answer": self.gold_answer,
             "gold_titles": self.gold_titles,
+            "gold_answer_aliases": self.gold_answer_aliases,
             "retrieved_chunks_metadata": self.retrieved_chunks_metadata,
         }
 

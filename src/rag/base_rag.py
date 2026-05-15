@@ -50,6 +50,7 @@ class BaseRAG:
 
         gold_answer = item.answer
         gold_titles = item.gold_titles
+        gold_answer_aliases = item.gold_answer_aliases
 
         result = RAGResult(
             question_id=item.id,
@@ -58,6 +59,7 @@ class BaseRAG:
             generated_answer=response,
             gold_answer=gold_answer,
             gold_titles=gold_titles,
+            gold_answer_aliases=gold_answer_aliases,
             k=cfg.retrieval.top_k,
             retrieved_chunks_metadata=[doc.metadata for doc in retrieved_docs],
         )

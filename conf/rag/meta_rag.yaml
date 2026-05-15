@@ -4,4 +4,4 @@ rag:
   name: meta
 
 vector_store:
-  directory: indexes/faiss/hotpotqa/meta_rag
+  directory: indexes/faiss/${dataset.type}/meta_rag

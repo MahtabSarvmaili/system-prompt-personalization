@@ -37,13 +37,21 @@ def evaluate_from_result(result: RAGResult) -> EvaluatedResult:
         precision = retrieval["precision"]
         mrr = retrieval["mrr"]
         answer = compute_answer_metrics(
-            result.generated_answer, result.gold_answer, precision, recall
+            result.generated_answer,
+            result.gold_answer,
+            precision,
+            recall,
+            result.gold_answer_aliases,
         )
         em = answer["em"]
         f1 = answer["f1"]
     elif result.gold_answer is not None:
         cleaned = compute_answer_metrics(
-            result.generated_answer, result.gold_answer, 0.0, 0.0
+            result.generated_answer,
+            result.gold_answer,
+            0.0,
+            0.0,
+            result.gold_answer_aliases,
         )
         em = cleaned["em"]
 

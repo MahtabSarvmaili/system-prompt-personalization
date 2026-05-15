@@ -42,6 +42,7 @@ def _load_result(path: str) -> RAGResult:
         k=data["k"],
         gold_answer=data.get("gold_answer"),
         gold_titles=data.get("gold_titles"),
+        gold_answer_aliases=data.get("gold_answer_aliases"),
         retrieved_chunks_metadata=data.get("retrieved_chunks_metadata"),
     )
 

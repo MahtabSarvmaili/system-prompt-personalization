@@ -4,4 +4,4 @@ rag:
   name: base
 
 vector_store:
-  directory: indexes/faiss/hotpotqa/base_rag
+  directory: indexes/faiss/${dataset.type}/base_rag
