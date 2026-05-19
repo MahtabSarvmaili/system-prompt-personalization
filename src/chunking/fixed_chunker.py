@@ -19,6 +19,8 @@ class FixedChunker(BaseChunker):
         corpus: list[dict],
         cfg: DictConfig,
         loader: BaseKnowledgeLoader,
+        *,
+        chunk_start_index: int = 0,
     ) -> list[Document]:
         text_splitter = self.make_splitter(cfg)
         all_chunks: list[str] = []

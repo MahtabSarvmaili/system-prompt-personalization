@@ -18,8 +18,15 @@ class BaseChunker(ABC):
         corpus: list[dict],
         cfg: DictConfig,
         loader: BaseKnowledgeLoader,
+        *,
+        chunk_start_index: int = 0,
     ) -> list[Document]:
-        """Produce a flat list of text-split Document chunks from a knowledge corpus."""
+        """Produce a flat list of text-split Document chunks from a corpus batch.
+
+        ``chunk_start_index`` is the global chunk counter offset at the start of
+        this batch, allowing callers to maintain monotonically increasing
+        ``chunk_index`` metadata values across multiple batches.
+        """
 
     @staticmethod
     def make_splitter(cfg: DictConfig) -> RecursiveCharacterTextSplitter:

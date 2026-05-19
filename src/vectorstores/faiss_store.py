@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import faiss
 from langchain_community.docstore.in_memory import InMemoryDocstore
@@ -53,7 +53,7 @@ class FaissStore(BaseVectorStore):
     def add_documents(self, documents: list[Document]) -> None:
         self._store.add_documents(documents)
 
-    def save(self, directory: str, documents: list[Document] | None = None) -> None:
+    def save(self, directory: str) -> None:
         self._store.save_local(directory)
         logger.info(
             "Saved vector store with %d vectors to '%s'.",
@@ -61,15 +61,16 @@ class FaissStore(BaseVectorStore):
             directory,
         )
 
-        if documents is not None:
-            sidecar_path = os.path.join(directory, "chunks.json")
-            with open(sidecar_path, "w", encoding="utf-8") as f:
-                for doc in documents:
-                    json.dump(
-                        {"page_content": doc.page_content, "metadata": doc.metadata}, f
-                    )
-                    f.write("\n")
-            logger.info("Wrote chunk sidecar to '%s'.", sidecar_path)
+    @staticmethod
+    def append_chunks_sidecar(directory: str, documents: list[Document]) -> None:
+        """Append a batch of documents to the ``chunks.json`` sidecar in ``directory``."""
+        sidecar_path = os.path.join(directory, "chunks.json")
+        with open(sidecar_path, "a", encoding="utf-8") as f:
+            for doc in documents:
+                json.dump(
+                    {"page_content": doc.page_content, "metadata": doc.metadata}, f
+                )
+                f.write("\n")
 
     def similarity_search(self, query: str, top_k: int) -> list[Document]:
         return self._store.similarity_search(query, k=top_k)
@@ -79,7 +80,7 @@ class FaissStore(BaseVectorStore):
         cls,
         directory: str,
         embeddings: Embeddings,
-        documents_fn: Callable[[], list[Document]],
+        documents_batches_fn: Callable[[], Iterable[list[Document]]],
     ) -> "FaissStore":
         existing = cls.load(directory, embeddings)
         if existing is not None:
@@ -87,7 +88,12 @@ class FaissStore(BaseVectorStore):
 
         logger.info("Creating a new vector store...")
         faiss_store = cls.create(embeddings)
-        documents = documents_fn()
-        faiss_store.add_documents(documents)
-        faiss_store.save(directory, documents=documents)
+        os.makedirs(directory, exist_ok=True)
+        sidecar_path = os.path.join(directory, "chunks.json")
+        open(sidecar_path, "w", encoding="utf-8").close()
+        for batch_docs in documents_batches_fn():
+            if batch_docs:
+                faiss_store.add_documents(batch_docs)
+                cls.append_chunks_sidecar(directory, batch_docs)
+        faiss_store.save(directory)
         return faiss_store

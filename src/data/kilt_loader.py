@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Iterator
 
 from core.schemas import KnowledgeArticle
 from data.base_knowledge_loader import BaseKnowledgeLoader
@@ -20,24 +21,31 @@ class KiltLoader(BaseKnowledgeLoader):
 
     name = "kilt_knowledge_source"
 
-    def load(self, path: str) -> list[dict]:
-        """Read all entries from a KILT JSONL file into a list of dicts."""
-        entries: list[dict] = []
+    def iter_batches(self, path: str, batch_size: int) -> Iterator[list[dict]]:
+        """Yield successive batches of entries from a KILT JSONL file.
+
+        Streams the file line-by-line so only one batch occupies memory at
+        a time.  Each batch contains at most ``batch_size`` entries.
+        """
+        batch: list[dict] = []
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if line:
-                    entries.append(json.loads(line))
-        logger.info("Loaded %d entries from '%s'.", len(entries), path)
-        return entries
+                if not line:
+                    continue
+                batch.append(json.loads(line))
+                if len(batch) >= batch_size:
+                    yield batch
+                    batch = []
+        if batch:
+            yield batch
 
-    def get_article(self, corpus: list[dict], index: int) -> KnowledgeArticle:
-        """Return a :class:`~core.schemas.KnowledgeArticle` for one KILT entry."""
-        entry = corpus[index]
+    def get_article(self, raw_item: dict) -> KnowledgeArticle:
+        """Return a :class:`~core.schemas.KnowledgeArticle` for a single KILT entry."""
         return KnowledgeArticle(
-            id=str(entry["wikipedia_id"]),
-            title=entry["wikipedia_title"],
-            raw=entry,
+            id=str(raw_item["wikipedia_id"]),
+            title=raw_item["wikipedia_title"],
+            raw=raw_item,
         )
 
     def extract_passages(self, raw_item: dict) -> list[tuple[str, list[str]]]:

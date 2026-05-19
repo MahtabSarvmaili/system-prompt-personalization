@@ -1,6 +1,7 @@
 """Abstract base class for knowledge-source loaders used during index build."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 
 from core.schemas import KnowledgeArticle
 
@@ -16,13 +17,17 @@ class BaseKnowledgeLoader(ABC):
     name: str
 
     @abstractmethod
-    def load(self, path: str) -> list[dict]:
-        """Load all entries from the knowledge source at ``path``."""
+    def iter_batches(self, path: str, batch_size: int) -> Iterator[list[dict]]:
+        """Yield successive batches of raw entries from the knowledge source at ``path``.
+
+        Each yielded list contains at most ``batch_size`` entries.  The final
+        batch may be shorter if the source is not evenly divisible.
+        """
         ...
 
     @abstractmethod
-    def get_article(self, corpus: list[dict], index: int) -> KnowledgeArticle:
-        """Return a :class:`~core.schemas.KnowledgeArticle` for one corpus entry."""
+    def get_article(self, raw_item: dict) -> KnowledgeArticle:
+        """Return a :class:`~core.schemas.KnowledgeArticle` for a single raw entry."""
         ...
 
     @abstractmethod

@@ -1,6 +1,7 @@
 """Factory for selecting a vector store backend by type."""
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterable
 
 from langchain_core.documents import Document
 from omegaconf import DictConfig
@@ -37,7 +38,7 @@ def get_vector_store(
 def build_vector_store(
     cfg_vector_store: DictConfig,
     embedder: BaseEmbedder,
-    documents_fn: Callable[[], list[Document]],
+    documents_batches_fn: Callable[[], Iterable[list[Document]]],
 ) -> BaseVectorStore:
     """Create (and optionally rebuild), populate, and persist a vector store.
 
@@ -46,20 +47,29 @@ def build_vector_store(
     ``cfg_vector_store.directory``.  When ``rebuild`` is absent or ``False``
     the call delegates to ``load_or_create``, skipping build if the index
     already exists.
+
+    ``documents_batches_fn`` must return an iterable of document batches so
+    the store can be populated incrementally without holding all chunks in RAM.
     """
     rebuild = getattr(cfg_vector_store, "rebuild", False)
 
     if cfg_vector_store.type == "faiss":
         if rebuild:
+            directory = cfg_vector_store.directory
             store = FaissStore.create(embedder.client)
-            documents = documents_fn()
-            store.add_documents(documents)
-            store.save(cfg_vector_store.directory, documents=documents)
+            os.makedirs(directory, exist_ok=True)
+            sidecar_path = os.path.join(directory, "chunks.json")
+            open(sidecar_path, "w", encoding="utf-8").close()
+            for batch_docs in documents_batches_fn():
+                if batch_docs:
+                    store.add_documents(batch_docs)
+                    FaissStore.append_chunks_sidecar(directory, batch_docs)
+            store.save(directory)
             return store
         return FaissStore.load_or_create(
             directory=cfg_vector_store.directory,
             embeddings=embedder.client,
-            documents_fn=documents_fn,
+            documents_batches_fn=documents_batches_fn,
         )
 
     raise ValueError(

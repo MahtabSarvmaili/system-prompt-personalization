@@ -19,13 +19,15 @@ class MetadataChunker(BaseChunker):
         corpus: list[dict],
         cfg: DictConfig,
         loader: BaseKnowledgeLoader,
+        *,
+        chunk_start_index: int = 0,
     ) -> list[Document]:
         text_splitter = self.make_splitter(cfg)
         all_chunks: list[Document] = []
-        chunk_counter = 0
+        chunk_counter = chunk_start_index
 
-        for i, raw in enumerate(corpus):
-            article = loader.get_article(corpus, i)
+        for raw in corpus:
+            article = loader.get_article(raw)
 
             for title, sentences in loader.extract_passages(raw):
                 passage_doc = Document(
