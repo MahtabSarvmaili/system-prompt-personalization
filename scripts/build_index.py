@@ -47,11 +47,13 @@ def _patched_check_help(self, action):
 
 argparse.ArgumentParser._check_help = _patched_check_help
 
+from core.logging_utils import configure_logging
 from indexing.index_builder import build_index_from_config
 
 
 @hydra.main(config_path="../conf", config_name="build_index", version_base=None)
 def main(cfg: DictConfig) -> None:
+    configure_logging()
     build_index_from_config(cfg)
 
 

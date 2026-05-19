@@ -5,6 +5,7 @@ import argparse
 import hydra
 from omegaconf import DictConfig
 
+from core.logging_utils import configure_logging
 from rag.rag_factory import get_rag
 
 _original_check_help = argparse.ArgumentParser._check_help
@@ -23,6 +24,7 @@ argparse.ArgumentParser._check_help = _patched_check_help
 
 @hydra.main(config_path="../conf", config_name="config", version_base=None)
 def main(cfg: DictConfig) -> None:
+    configure_logging()
     get_rag(cfg.rag.name).run(cfg)
 
 
