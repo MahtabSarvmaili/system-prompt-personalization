@@ -17,11 +17,13 @@ class BaseKnowledgeLoader(ABC):
     name: str
 
     @abstractmethod
-    def iter_batches(self, path: str, batch_size: int) -> Iterator[list[dict]]:
-        """Yield successive batches of raw entries from the knowledge source at ``path``.
+    def iter_batches(self, batch_size: int) -> Iterator[list[dict]]:
+        """Yield successive batches of raw entries from this knowledge source.
 
         Each yielded list contains at most ``batch_size`` entries.  The final
-        batch may be shorter if the source is not evenly divisible.
+        batch may be shorter if the source is not evenly divisible.  Source
+        connection details (file path, HF dataset id, etc.) are supplied at
+        construction time via ``__init__``.
         """
         ...
 

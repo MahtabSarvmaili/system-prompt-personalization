@@ -87,9 +87,7 @@ def build_index_from_config(cfg: DictConfig) -> None:
     )
 
     def documents_batches_fn():
-        for batch_idx, batch in enumerate(
-            loader.iter_batches(cfg.knowledge_source.path, batch_size)
-        ):
+        for batch_idx, batch in enumerate(loader.iter_batches(batch_size)):
             if batch_idx < resume_state.start_batch_index:
                 logger.debug("Skipping already-completed batch %d.", batch_idx)
                 continue

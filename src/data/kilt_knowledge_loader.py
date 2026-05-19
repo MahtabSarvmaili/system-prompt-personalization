@@ -10,7 +10,7 @@ from data.base_knowledge_loader import BaseKnowledgeLoader
 logger = logging.getLogger(__name__)
 
 
-class KiltLoader(BaseKnowledgeLoader):
+class KiltKnowledgeLoader(BaseKnowledgeLoader):
     """Loads the KILT knowledge source from a local JSONL file.
 
     Each line in the file is a JSON object with at minimum:
@@ -21,14 +21,17 @@ class KiltLoader(BaseKnowledgeLoader):
 
     name = "kilt_knowledge_source"
 
-    def iter_batches(self, path: str, batch_size: int) -> Iterator[list[dict]]:
-        """Yield successive batches of entries from a KILT JSONL file.
+    def __init__(self, path: str) -> None:
+        self._path = path
+
+    def iter_batches(self, batch_size: int) -> Iterator[list[dict]]:
+        """Yield successive batches of entries from the KILT JSONL file.
 
         Streams the file line-by-line so only one batch occupies memory at
         a time.  Each batch contains at most ``batch_size`` entries.
         """
         batch: list[dict] = []
-        with open(path, encoding="utf-8") as f:
+        with open(self._path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:

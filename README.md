@@ -25,34 +25,57 @@ Hydra-driven RAG experiments on HotpotQA. Requires **Python 3.14+**.
 
 ## Build index
 
-Before running RAG, build a vector index from the configured knowledge source (default: KILT JSONL). The index path depends on the RAG preset (`indexes/faiss/kilt/base_rag` or `indexes/faiss/kilt/meta_rag`).
+Before running RAG, build a vector index from the configured knowledge source. Three sources are supported: KILT (local JSONL, default), HotpotQA, and TriviaQA. The index is stored under `indexes/faiss/<knowledge_source_type>/<rag_preset>/`.
+
+**KILT (default)**
 
 ```bash
-# Fixed-size chunks (base RAG)
 uv run scripts/build_index.py rag=base_rag
-
-# Metadata-aware chunks (meta RAG)
 uv run scripts/build_index.py rag=meta_rag
 ```
 
-The corpus is processed in batches (default `knowledge_source.batch_size=1000` entries per batch). After each batch, the FAISS index and an `index_checkpoint.json` file are written under the index directory so a cancelled run can be resumed on the next invocation.
+**HotpotQA** (streams `context` passages from Hugging Face, deduped by title)
+
+```bash
+uv run scripts/build_index.py knowledge_source=hotpotqa rag=base_rag
+uv run scripts/build_index.py knowledge_source=hotpotqa rag=meta_rag
+```
+
+**TriviaQA** (streams `entity_pages` Wikipedia passages from Hugging Face, deduped by title)
+
+```bash
+uv run scripts/build_index.py knowledge_source=triviaqa rag=base_rag
+uv run scripts/build_index.py knowledge_source=triviaqa rag=meta_rag
+```
+
+The corpus is processed in batches (default `knowledge_source.batch_size=1000` entries per batch). After each batch, the FAISS index and an `index_checkpoint.json` file are saved under the index directory so a cancelled run resumes automatically on the next invocation.
 
 ```bash
 # Resume an interrupted build (default: vector_store.rebuild=false)
-uv run scripts/build_index.py rag=base_rag
+uv run scripts/build_index.py knowledge_source=hotpotqa rag=base_rag
 
 # Wipe the index directory and start from scratch
-uv run scripts/build_index.py rag=base_rag vector_store.rebuild=true
+uv run scripts/build_index.py knowledge_source=hotpotqa rag=base_rag vector_store.rebuild=true
 ```
 
-Override knowledge source path or batch size:
+Override the HF split or batch size on the CLI:
 
 ```bash
-uv run scripts/build_index.py knowledge_source.path=data/raw/kilt/kilt_knowledgesource.json
 uv run scripts/build_index.py knowledge_source.batch_size=500
 ```
 
-`run_rag.py` loads the index for the matching `rag` config. If the index is missing, it will tell you to run `build_index.py` first.
+HF split slices like `train[:500]` contain brackets that are special in Hydra's override grammar. Wrap the value in Hydra single-quotes (inner) and shell double-quotes (outer):
+
+```bash
+uv run scripts/build_index.py knowledge_source=hotpotqa "knowledge_source.split='train[:500]'"
+```
+
+`run_rag.py` must use the same `knowledge_source` and `rag` preset as the build so the `vector_store.directory` resolves correctly. If the index is missing it will tell you to run `build_index.py` first.
+
+```bash
+uv run scripts/run_rag.py dataset=hotpotqa knowledge_source=hotpotqa rag=base_rag
+uv run scripts/run_rag.py dataset=triviaqa knowledge_source=triviaqa rag=base_rag
+```
 
 ## Run
 

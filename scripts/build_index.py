@@ -1,11 +1,31 @@
 """Build and persist a vector index from the configured knowledge source.
 
-Run once per RAG type before using run_rag.py:
+Run once per knowledge source / RAG type combination before using run_rag.py.
+Interrupted builds resume automatically (vector_store.rebuild=false, the default).
 
+KILT (default):
     python scripts/build_index.py rag=base_rag
     python scripts/build_index.py rag=meta_rag
-    python scripts/build_index.py knowledge_source=kilt
     python scripts/build_index.py knowledge_source.path=data/raw/kilt/kilt_knowledgesource.json
+
+HotpotQA (streams from Hugging Face):
+    python scripts/build_index.py knowledge_source=hotpotqa rag=base_rag
+    python scripts/build_index.py knowledge_source=hotpotqa rag=meta_rag
+
+TriviaQA (streams from Hugging Face):
+    python scripts/build_index.py knowledge_source=triviaqa rag=base_rag
+    python scripts/build_index.py knowledge_source=triviaqa rag=meta_rag
+
+Override split or batch size:
+    python scripts/build_index.py knowledge_source=hotpotqa "knowledge_source.split='train[:100]'"
+    python scripts/build_index.py knowledge_source.batch_size=500
+
+Note: HF split slices like train[:100] contain brackets that are special in Hydra's
+override grammar. Wrap the value in Hydra single-quotes (inner) and shell double-quotes
+(outer): "knowledge_source.split='train[:100]'"
+
+Force a clean rebuild (wipes index directory):
+    python scripts/build_index.py vector_store.rebuild=true
 """
 
 import argparse

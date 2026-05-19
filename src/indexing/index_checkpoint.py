@@ -69,9 +69,9 @@ def save_checkpoint(directory: str, checkpoint: IndexCheckpoint) -> None:
 def validate_checkpoint(checkpoint: IndexCheckpoint, cfg: DictConfig) -> None:
     """Raise ``ValueError`` if the saved checkpoint is incompatible with ``cfg``.
 
-    Incompatibility means the corpus path, batch size, chunking type, embedding
-    type, or embedding model has changed since the interrupted build.  The user
-    must rerun with ``vector_store.rebuild=true`` to start fresh.
+    Incompatibility means the knowledge source identity, batch size, chunking
+    type, embedding type, or embedding model has changed since the interrupted
+    build.  The user must rerun with ``vector_store.rebuild=true`` to start fresh.
     """
     expected = _build_fingerprint(cfg)
     saved = checkpoint.build_fingerprint
@@ -88,12 +88,14 @@ def validate_checkpoint(checkpoint: IndexCheckpoint, cfg: DictConfig) -> None:
             f"current={cfg.knowledge_source.batch_size!r}"
         )
 
-    saved_path = checkpoint.knowledge_source.get("path")
-    current_path = cfg.knowledge_source.path
-    if saved_path != current_path:
-        mismatches.append(
-            f"  knowledge_source.path: saved={saved_path!r}, current={current_path!r}"
-        )
+    saved_identity = checkpoint.knowledge_source
+    current_identity = _knowledge_source_identity(cfg)
+    for key, current_val in current_identity.items():
+        saved_val = saved_identity.get(key)
+        if saved_val != current_val:
+            mismatches.append(
+                f"  knowledge_source.{key}: saved={saved_val!r}, current={current_val!r}"
+            )
 
     if mismatches:
         details = "\n".join(mismatches)
@@ -113,10 +115,7 @@ def make_initial_checkpoint(cfg: DictConfig) -> IndexCheckpoint:
         total_vectors=0,
         chunk_offset=0,
         batch_size=cfg.knowledge_source.batch_size,
-        knowledge_source={
-            "type": cfg.knowledge_source.type,
-            "path": cfg.knowledge_source.path,
-        },
+        knowledge_source=_knowledge_source_identity(cfg),
         build_fingerprint=_build_fingerprint(cfg),
     )
 
@@ -206,6 +205,27 @@ def wipe_index_directory(directory: str) -> None:
         shutil.rmtree(directory)
         logger.info("Wiped index directory '%s' for rebuild.", directory)
     os.makedirs(directory, exist_ok=True)
+
+
+def _knowledge_source_identity(cfg: DictConfig) -> dict:
+    """Return the fields that uniquely identify a knowledge source for checkpoint comparison.
+
+    File-based sources (KILT) are identified by their ``path``; Hugging Face
+    sources are identified by ``name``, ``config``, ``split``, and
+    ``dedupe_by_title``.  ``type`` is always included.
+    """
+    source_type = cfg.knowledge_source.type
+    identity: dict = {"type": source_type}
+
+    if source_type == "kilt":
+        identity["path"] = cfg.knowledge_source.path
+    else:
+        identity["name"] = cfg.knowledge_source.name
+        identity["config"] = cfg.knowledge_source.config
+        identity["split"] = cfg.knowledge_source.split
+        identity["dedupe_by_title"] = cfg.knowledge_source.get("dedupe_by_title", True)
+
+    return identity
 
 
 def _build_fingerprint(cfg: DictConfig) -> dict:
