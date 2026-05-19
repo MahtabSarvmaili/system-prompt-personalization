@@ -23,6 +23,27 @@ Hydra-driven RAG experiments on HotpotQA. Requires **Python 3.14+**.
 - `results/build_index/` - build logs (gitignored)
 - `results/evaluations/` - evaluation reports (gitignored)
 
+## Setup
+
+The default KILT index build requires a local knowledge source at `data/raw/kilt/kilt_knowledgesource.json`.
+This file is intentionally excluded from version control because it is large.
+
+Download it from:
+
+`http://dl.fbaipublicfiles.com/KILT/kilt_knowledgesource.json`
+
+Then place the downloaded file at:
+
+`data/raw/kilt/kilt_knowledgesource.json`
+
+On Windows, you can use PowerShell:
+
+```powershell
+Invoke-WebRequest -Uri "http://dl.fbaipublicfiles.com/KILT/kilt_knowledgesource.json" -OutFile "data/raw/kilt/kilt_knowledgesource.json"
+```
+
+If the file is missing, `scripts/build_index.py` will not be able to run with the default KILT source.
+
 ## Build index
 
 Before running RAG, build a vector index from the configured knowledge source. Three sources are supported: KILT (local JSONL, default), HotpotQA, and TriviaQA. The index is stored under `indexes/faiss/<knowledge_source_type>/<rag_preset>/`.
