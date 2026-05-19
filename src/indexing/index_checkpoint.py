@@ -121,6 +121,81 @@ def make_initial_checkpoint(cfg: DictConfig) -> IndexCheckpoint:
     )
 
 
+def _count_sidecar_lines(directory: str) -> int:
+    """Return the number of non-empty lines in ``chunks.json`` inside ``directory``.
+
+    Returns 0 if the file does not exist.  Used by crash recovery to reconcile
+    ``chunk_offset`` when FAISS was saved but the checkpoint write did not finish.
+    """
+    sidecar_path = os.path.join(directory, "chunks.json")
+    if not os.path.exists(sidecar_path):
+        return 0
+    count = 0
+    with open(sidecar_path, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                count += 1
+    return count
+
+
+def reconcile_checkpoint_with_store(
+    checkpoint: IndexCheckpoint,
+    directory: str,
+    index_vector_count: int,
+    sidecar_chunk_count: int,
+) -> IndexCheckpoint:
+    """Align ``checkpoint`` with the actual on-disk FAISS index after a crash.
+
+    The narrow crash window is: FAISS saved successfully but the subsequent
+    atomic checkpoint write did not complete.  In that case the index has more
+    vectors than the checkpoint records.
+
+    Rules:
+
+    - Equal counts: no change, return checkpoint as-is.
+    - Index ahead: log a warning, advance ``completed_batches`` by 1, update
+      ``total_vectors``, and set ``chunk_offset`` to ``sidecar_chunk_count``
+      (which reflects the sidecar written before the crash).
+    - Index behind checkpoint: the index is in an inconsistent state; raise
+      ``ValueError`` so the user can decide whether to ``rebuild=true``.
+    """
+    if index_vector_count == checkpoint.total_vectors:
+        return checkpoint
+
+    if index_vector_count < checkpoint.total_vectors:
+        raise ValueError(
+            f"The on-disk FAISS index has {index_vector_count} vectors but the "
+            f"checkpoint records {checkpoint.total_vectors}.  The index appears "
+            "to be behind the checkpoint, which should not happen in normal "
+            "operation.  Re-run with vector_store.rebuild=true to start fresh."
+        )
+
+    gap = index_vector_count - checkpoint.total_vectors
+    if gap > checkpoint.batch_size * 2:
+        logger.warning(
+            "On-disk FAISS has %d more vectors than the checkpoint records "
+            "(%d vs %d) — this is larger than expected for a single missed "
+            "checkpoint write.  Proceeding with recovery; verify the index "
+            "is correct or use vector_store.rebuild=true.",
+            gap,
+            index_vector_count,
+            checkpoint.total_vectors,
+        )
+    else:
+        logger.warning(
+            "On-disk FAISS has %d vectors but checkpoint records %d.  "
+            "Likely caused by a crash after save but before checkpoint write.  "
+            "Advancing completed_batches by 1 and resuming.",
+            index_vector_count,
+            checkpoint.total_vectors,
+        )
+
+    checkpoint.completed_batches += 1
+    checkpoint.total_vectors = index_vector_count
+    checkpoint.chunk_offset = max(checkpoint.chunk_offset, sidecar_chunk_count)
+    return checkpoint
+
+
 def wipe_index_directory(directory: str) -> None:
     """Remove all files in ``directory`` to prepare for a clean rebuild.
 

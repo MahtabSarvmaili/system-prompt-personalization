@@ -76,34 +76,6 @@ class FaissStore(BaseVectorStore):
         return self._store.similarity_search(query, k=top_k)
 
     @classmethod
-    def load_or_create(
-        cls,
-        directory: str,
-        embeddings: Embeddings,
-        documents_batches_fn: Callable[[], Iterable[list[Document]]],
-        *,
-        on_batch_complete: Callable[[int, int], None] | None = None,
-    ) -> "FaissStore":
-        """Load an existing store or create a new one, populating it in batches.
-
-        After each batch is added and saved, ``on_batch_complete`` is called
-        with ``(batch_doc_count, total_vectors)`` so the caller can write a
-        checkpoint.
-        """
-        existing = cls.load(directory, embeddings)
-        if existing is not None:
-            return existing
-
-        logger.info("Creating a new vector store...")
-        return cls._populate_in_batches(
-            directory=directory,
-            store=cls.create(embeddings),
-            documents_batches_fn=documents_batches_fn,
-            on_batch_complete=on_batch_complete,
-            truncate_sidecar=True,
-        )
-
-    @classmethod
     def _populate_in_batches(
         cls,
         directory: str,
@@ -125,6 +97,8 @@ class FaissStore(BaseVectorStore):
 
         for batch_docs in documents_batches_fn():
             if not batch_docs:
+                if on_batch_complete is not None:
+                    on_batch_complete(0, store.store.index.ntotal)
                 continue
             store.add_documents(batch_docs)
             cls.append_chunks_sidecar(directory, batch_docs)
