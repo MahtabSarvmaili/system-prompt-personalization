@@ -5,6 +5,7 @@ Hydra-driven RAG experiments on HotpotQA. Requires **Python 3.14+**.
 ## Structure
 
 - `conf/` - Hydra config groups (model, dataset, rag, etc.)
+- `scripts/build_index.py` - build or resume a FAISS index from the knowledge source
 - `scripts/run_rag.py` - unified entry point
 - `scripts/run_evaluation.py` - evaluate saved `result.json` files
 - `src/core/` - schemas, exceptions, registry stubs
@@ -13,12 +14,45 @@ Hydra-driven RAG experiments on HotpotQA. Requires **Python 3.14+**.
 - `src/embeddings/` - embedding backends
 - `src/generation/` - LLM generation and prompts
 - `src/vectorstores/` - vector stores
+- `src/indexing/` - batch index build and checkpoint/resume
 - `src/retrieval/` - retriever layer
 - `src/evaluation/` - metrics and evaluator
 - `src/rag/` - RAG orchestration (BaseRAG, MetaRAG, factory)
 - `indexes/faiss/` - built FAISS indexes (gitignored)
 - `results/runs/` - per-run outputs such as `result.json` (gitignored)
+- `results/build_index/` - build logs (gitignored)
 - `results/evaluations/` - evaluation reports (gitignored)
+
+## Build index
+
+Before running RAG, build a vector index from the configured knowledge source (default: KILT JSONL). The index path depends on the RAG preset (`indexes/faiss/kilt/base_rag` or `indexes/faiss/kilt/meta_rag`).
+
+```bash
+# Fixed-size chunks (base RAG)
+uv run scripts/build_index.py rag=base_rag
+
+# Metadata-aware chunks (meta RAG)
+uv run scripts/build_index.py rag=meta_rag
+```
+
+The corpus is processed in batches (default `knowledge_source.batch_size=1000` entries per batch). After each batch, the FAISS index and an `index_checkpoint.json` file are written under the index directory so a cancelled run can be resumed on the next invocation.
+
+```bash
+# Resume an interrupted build (default: vector_store.rebuild=false)
+uv run scripts/build_index.py rag=base_rag
+
+# Wipe the index directory and start from scratch
+uv run scripts/build_index.py rag=base_rag vector_store.rebuild=true
+```
+
+Override knowledge source path or batch size:
+
+```bash
+uv run scripts/build_index.py knowledge_source.path=data/raw/kilt/kilt_knowledgesource.json
+uv run scripts/build_index.py knowledge_source.batch_size=500
+```
+
+`run_rag.py` loads the index for the matching `rag` config. If the index is missing, it will tell you to run `build_index.py` first.
 
 ## Run
 
