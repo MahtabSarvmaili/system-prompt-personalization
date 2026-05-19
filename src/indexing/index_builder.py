@@ -7,6 +7,15 @@ from omegaconf import DictConfig
 from chunking.chunker_factory import get_chunker
 from data.knowledge_loader_factory import get_knowledge_loader
 from embeddings.embedder_factory import get_embedder
+from indexing.index_checkpoint import (
+    BatchResumeState,
+    IndexCheckpoint,
+    load_checkpoint,
+    make_initial_checkpoint,
+    save_checkpoint,
+    validate_checkpoint,
+    wipe_index_directory,
+)
 from vectorstores.vectorstore_factory import build_vector_store
 
 logger = logging.getLogger(__name__)
@@ -18,45 +27,150 @@ def build_index_from_config(cfg: DictConfig) -> None:
     All choices (knowledge source, chunker, vector store backend, embedder)
     are resolved from ``cfg`` so this function stays free of concrete imports.
     The corpus is streamed in batches of ``cfg.knowledge_source.batch_size``
-    entries so that only one batch occupies memory at a time.
+    entries; the FAISS index is saved to disk after every batch.
+
+    On resume (``rebuild=false``, default), any existing checkpoint is
+    validated and used to skip already-completed corpus batches so the build
+    continues exactly where it left off.  Use ``vector_store.rebuild=true``
+    to wipe the index directory and start from scratch.
     """
     embedder = get_embedder(cfg.models.embedding)
     loader = get_knowledge_loader(cfg.knowledge_source)
     chunker = get_chunker(cfg)
     batch_size: int = cfg.knowledge_source.batch_size
+    directory: str = cfg.vector_store.directory
+    rebuild: bool = getattr(cfg.vector_store, "rebuild", False)
+
+    checkpoint, resume_state = _resolve_resume_state(cfg, directory, rebuild)
+
+    if checkpoint.status == "complete":
+        logger.info(
+            "Index at '%s' is already complete (%d vectors). "
+            "Use vector_store.rebuild=true to force a rebuild.",
+            directory,
+            checkpoint.total_vectors,
+        )
+        store = build_vector_store(
+            cfg.vector_store,
+            embedder,
+            _empty_batches_fn,
+        )
+        logger.info("Loaded index from '%s' (%d vectors).", directory, store.store.index.ntotal)
+        return
 
     logger.info(
-        "Building index: knowledge_source=%s  chunking=%s  rag=%s  batch_size=%d",
+        "Building index: knowledge_source=%s  chunking=%s  rag=%s  "
+        "batch_size=%d  resume_from_batch=%d",
         cfg.knowledge_source.type,
         cfg.chunking.type,
         cfg.rag.name,
         batch_size,
+        resume_state.start_batch_index,
     )
-
-    chunk_offset = 0
-    batch_num = 0
 
     def documents_batches_fn():
-        nonlocal chunk_offset, batch_num
-        for batch in loader.iter_batches(cfg.knowledge_source.path, batch_size):
-            batch_num += 1
+        for batch_idx, batch in enumerate(
+            loader.iter_batches(cfg.knowledge_source.path, batch_size)
+        ):
+            if batch_idx < resume_state.start_batch_index:
+                logger.debug("Skipping already-completed batch %d.", batch_idx)
+                continue
+
             docs = chunker.build_documents(
-                batch, cfg, loader, chunk_start_index=chunk_offset
+                batch,
+                cfg,
+                loader,
+                chunk_start_index=resume_state.chunk_start_index,
             )
-            chunk_offset += len(docs)
+            resume_state.chunk_start_index += len(docs)
+
             logger.info(
-                "Batch %d: %d entries -> %d chunks (cumulative: %d).",
-                batch_num,
+                "Batch %d: %d entries -> %d chunks (cumulative chunk offset: %d).",
+                batch_idx,
                 len(batch),
                 len(docs),
-                chunk_offset,
+                resume_state.chunk_start_index,
             )
-            if docs:
-                yield docs
+            yield docs  # always yield (even empty) so on_batch_complete stays aligned
 
-    store = build_vector_store(cfg.vector_store, embedder, documents_batches_fn)
-    logger.info(
-        "Index saved to '%s' (%d vectors).",
-        cfg.vector_store.directory,
-        store.store.index.ntotal,
+    def on_batch_complete(batch_doc_count: int, total_vectors: int) -> None:
+        checkpoint.completed_batches += 1
+        checkpoint.total_vectors = total_vectors
+        checkpoint.chunk_offset = resume_state.chunk_start_index
+        save_checkpoint(directory, checkpoint)
+        logger.debug(
+            "Checkpoint saved: completed_batches=%d  total_vectors=%d.",
+            checkpoint.completed_batches,
+            total_vectors,
+        )
+
+    store = build_vector_store(
+        cfg.vector_store,
+        embedder,
+        documents_batches_fn,
+        on_batch_complete=on_batch_complete,
     )
+
+    checkpoint.status = "complete"
+    checkpoint.total_vectors = store.store.index.ntotal
+    save_checkpoint(directory, checkpoint)
+
+    logger.info(
+        "Index build complete: '%s' (%d vectors, %d batches).",
+        directory,
+        store.store.index.ntotal,
+        checkpoint.completed_batches,
+    )
+
+
+def _resolve_resume_state(
+    cfg: DictConfig,
+    directory: str,
+    rebuild: bool,
+) -> tuple[IndexCheckpoint, BatchResumeState]:
+    """Decide whether to rebuild, resume, or start fresh; return checkpoint + state."""
+    if rebuild:
+        logger.info("rebuild=true: wiping index directory '%s'.", directory)
+        wipe_index_directory(directory)
+        checkpoint = make_initial_checkpoint(cfg)
+        save_checkpoint(directory, checkpoint)
+        return checkpoint, BatchResumeState()
+
+    existing = load_checkpoint(directory)
+
+    if existing is None:
+        logger.info("No checkpoint found at '%s'; starting fresh.", directory)
+        checkpoint = make_initial_checkpoint(cfg)
+        save_checkpoint(directory, checkpoint)
+        return checkpoint, BatchResumeState()
+
+    validate_checkpoint(existing, cfg)
+
+    if existing.status == "complete":
+        logger.info(
+            "Found complete checkpoint at '%s' (%d batches).",
+            directory,
+            existing.completed_batches,
+        )
+        return existing, BatchResumeState(
+            start_batch_index=existing.completed_batches,
+            chunk_start_index=existing.chunk_offset,
+        )
+
+    logger.info(
+        "Resuming from checkpoint: %d batches already complete, "
+        "chunk_offset=%d, total_vectors=%d.",
+        existing.completed_batches,
+        existing.chunk_offset,
+        existing.total_vectors,
+    )
+    return existing, BatchResumeState(
+        start_batch_index=existing.completed_batches,
+        chunk_start_index=existing.chunk_offset,
+    )
+
+
+def _empty_batches_fn():
+    """Generator that yields nothing; used when the build is already complete."""
+    return
+    yield  # make this a generator

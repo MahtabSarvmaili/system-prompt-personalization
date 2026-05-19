@@ -81,19 +81,55 @@ class FaissStore(BaseVectorStore):
         directory: str,
         embeddings: Embeddings,
         documents_batches_fn: Callable[[], Iterable[list[Document]]],
+        *,
+        on_batch_complete: Callable[[int, int], None] | None = None,
     ) -> "FaissStore":
+        """Load an existing store or create a new one, populating it in batches.
+
+        After each batch is added and saved, ``on_batch_complete`` is called
+        with ``(batch_doc_count, total_vectors)`` so the caller can write a
+        checkpoint.
+        """
         existing = cls.load(directory, embeddings)
         if existing is not None:
             return existing
 
         logger.info("Creating a new vector store...")
-        faiss_store = cls.create(embeddings)
+        return cls._populate_in_batches(
+            directory=directory,
+            store=cls.create(embeddings),
+            documents_batches_fn=documents_batches_fn,
+            on_batch_complete=on_batch_complete,
+            truncate_sidecar=True,
+        )
+
+    @classmethod
+    def _populate_in_batches(
+        cls,
+        directory: str,
+        store: "FaissStore",
+        documents_batches_fn: Callable[[], Iterable[list[Document]]],
+        *,
+        on_batch_complete: Callable[[int, int], None] | None = None,
+        truncate_sidecar: bool = False,
+    ) -> "FaissStore":
+        """Add batches of documents to ``store``, saving after each one.
+
+        If ``truncate_sidecar`` is ``True`` the ``chunks.json`` file is
+        created/truncated before iteration begins (used on cold start and
+        rebuild so stale content from a previous run is not appended to).
+        """
         os.makedirs(directory, exist_ok=True)
-        sidecar_path = os.path.join(directory, "chunks.json")
-        open(sidecar_path, "w", encoding="utf-8").close()
+        if truncate_sidecar:
+            open(os.path.join(directory, "chunks.json"), "w", encoding="utf-8").close()
+
         for batch_docs in documents_batches_fn():
-            if batch_docs:
-                faiss_store.add_documents(batch_docs)
-                cls.append_chunks_sidecar(directory, batch_docs)
-        faiss_store.save(directory)
-        return faiss_store
+            if not batch_docs:
+                continue
+            store.add_documents(batch_docs)
+            cls.append_chunks_sidecar(directory, batch_docs)
+            store.save(directory)
+            if on_batch_complete is not None:
+                on_batch_complete(len(batch_docs), store.store.index.ntotal)
+
+        return store

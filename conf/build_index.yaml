@@ -6,7 +6,9 @@ defaults:
   - _self_
 
 vector_store:
-  rebuild: true
+  # Set rebuild=true to wipe the index directory and start a fresh build.
+  # The default (false) resumes from the last successful batch checkpoint.
+  rebuild: false
 
 hydra:
   run:

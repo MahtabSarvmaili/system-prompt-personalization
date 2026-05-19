@@ -3,4 +3,4 @@
 models:
   embedding:
     type: ollama
-    model: granite-embedding
+    model: qwen3-embedding

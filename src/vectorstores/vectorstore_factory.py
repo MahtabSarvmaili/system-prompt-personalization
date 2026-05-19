@@ -1,6 +1,6 @@
 """Factory for selecting a vector store backend by type."""
 
-import os
+import logging
 from collections.abc import Callable, Iterable
 
 from langchain_core.documents import Document
@@ -9,6 +9,8 @@ from omegaconf import DictConfig
 from embeddings.base_embedder import BaseEmbedder
 from vectorstores.base_vectorstore import BaseVectorStore
 from vectorstores.faiss_store import FaissStore
+
+logger = logging.getLogger(__name__)
 
 
 def get_vector_store(
@@ -39,38 +41,62 @@ def build_vector_store(
     cfg_vector_store: DictConfig,
     embedder: BaseEmbedder,
     documents_batches_fn: Callable[[], Iterable[list[Document]]],
+    *,
+    on_batch_complete: Callable[[int, int], None] | None = None,
 ) -> BaseVectorStore:
-    """Create (and optionally rebuild), populate, and persist a vector store.
+    """Create or resume a vector store, populating it one batch at a time.
 
-    When ``cfg_vector_store.rebuild`` is ``True`` the index is always
-    recreated from scratch, overwriting any existing files at
-    ``cfg_vector_store.directory``.  When ``rebuild`` is absent or ``False``
-    the call delegates to ``load_or_create``, skipping build if the index
-    already exists.
+    Decision logic for FAISS:
 
-    ``documents_batches_fn`` must return an iterable of document batches so
-    the store can be populated incrementally without holding all chunks in RAM.
+    - ``rebuild=true``: A fresh empty store is created.  The caller is
+      responsible for wiping the directory beforehand.  All batches are
+      processed and the store is saved after each one.
+    - ``rebuild=false`` and an index already exists on disk: The store is
+      loaded and any remaining batches yielded by ``documents_batches_fn``
+      are appended (the generator in the caller skips already-completed
+      batches via its own resume state).
+    - ``rebuild=false`` and no index exists: Cold start; same as rebuild.
+
+    ``on_batch_complete`` is called with ``(batch_doc_count, total_vectors)``
+    immediately after each batch is saved so the caller can atomically write
+    a checkpoint.
     """
-    rebuild = getattr(cfg_vector_store, "rebuild", False)
-
     if cfg_vector_store.type == "faiss":
+        directory = cfg_vector_store.directory
+        rebuild = getattr(cfg_vector_store, "rebuild", False)
+
         if rebuild:
-            directory = cfg_vector_store.directory
             store = FaissStore.create(embedder.client)
-            os.makedirs(directory, exist_ok=True)
-            sidecar_path = os.path.join(directory, "chunks.json")
-            open(sidecar_path, "w", encoding="utf-8").close()
-            for batch_docs in documents_batches_fn():
-                if batch_docs:
-                    store.add_documents(batch_docs)
-                    FaissStore.append_chunks_sidecar(directory, batch_docs)
-            store.save(directory)
+            FaissStore._populate_in_batches(
+                directory=directory,
+                store=store,
+                documents_batches_fn=documents_batches_fn,
+                on_batch_complete=on_batch_complete,
+                truncate_sidecar=True,
+            )
             return store
-        return FaissStore.load_or_create(
-            directory=cfg_vector_store.directory,
-            embeddings=embedder.client,
+
+        existing = FaissStore.load(directory, embedder.client)
+        if existing is not None:
+            logger.info("Resuming build into existing vector store.")
+            FaissStore._populate_in_batches(
+                directory=directory,
+                store=existing,
+                documents_batches_fn=documents_batches_fn,
+                on_batch_complete=on_batch_complete,
+                truncate_sidecar=False,
+            )
+            return existing
+
+        store = FaissStore.create(embedder.client)
+        FaissStore._populate_in_batches(
+            directory=directory,
+            store=store,
             documents_batches_fn=documents_batches_fn,
+            on_batch_complete=on_batch_complete,
+            truncate_sidecar=True,
         )
+        return store
 
     raise ValueError(
         f"Unknown vector store type: {cfg_vector_store.type!r}. "
