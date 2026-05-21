@@ -1,0 +1,69 @@
+"""Metadata-aware RAG orchestration with per-passage chunk metadata."""
+
+import json
+import logging
+import os
+
+from hydra.core.hydra_config import HydraConfig
+from omegaconf import DictConfig
+
+from core.schemas import RAGResult
+from data.loader_factory import get_loader
+from embeddings.embedder_factory import get_embedder
+from generation.generator_factory import get_generator
+from generation.prompt_builder import build_metadata_prompt
+from retrieval.vector_retriever import VectorRetriever
+from vectorstores.vectorstore_factory import get_vector_store
+
+logger = logging.getLogger(__name__)
+
+
+class MetaRAG:
+    """Structure/metadata-aware RAG pipeline with title metadata on chunks."""
+
+    def run(self, cfg: DictConfig) -> RAGResult:
+        embedder = get_embedder(cfg.models.embedding)
+        generator = get_generator(cfg.models.chat)
+
+        loader = get_loader(cfg.dataset)
+        dataset = loader.load()
+        item = loader.get_item(dataset, cfg.item_index)
+
+        store = get_vector_store(cfg.vector_store, embedder)
+
+        question = item.question
+        retriever = VectorRetriever(store)
+        retrieved_docs = retriever.retrieve(question, cfg.retrieval.top_k)
+
+        prompt = build_metadata_prompt(question, retrieved_docs)
+        logger.info("Query to the model:\n%s", prompt)
+
+        response = generator.generate(prompt)
+        logger.info("Model response:\n%s", response)
+        logger.info("Gold answer: %s", item.answer)
+
+        gold_answer = item.answer
+        gold_titles = item.gold_titles
+        gold_answer_aliases = item.gold_answer_aliases
+
+        result = RAGResult(
+            question_id=item.id,
+            question=question,
+            retrieved_chunks=[doc.page_content for doc in retrieved_docs],
+            generated_answer=response,
+            gold_answer=gold_answer,
+            gold_titles=gold_titles,
+            gold_answer_aliases=gold_answer_aliases,
+            k=cfg.retrieval.top_k,
+            retrieved_chunks_metadata=[doc.metadata for doc in retrieved_docs],
+        )
+
+        output_dir = HydraConfig.get().runtime.output_dir
+        os.makedirs(output_dir, exist_ok=True)
+        output_path = os.path.join(output_dir, "result.json")
+
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(result.to_dict(), f, indent=2, ensure_ascii=False)
+
+        logger.info("Results written to %s", output_path)
+        return result

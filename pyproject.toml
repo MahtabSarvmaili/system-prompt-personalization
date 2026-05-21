@@ -1,14 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
-name = "langchain-hotpot-rag"
+name = "rag"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "datasets>=4.8.5",
+    "faiss-cpu>=1.13.2",
     "hydra-core>=1.3.2",
     "langchain>=1.2.18",
     "langchain-community>=0.4.1",
     "langchain-ollama>=0.3.0",
     "langchain-text-splitters>=1.1.2",
+    "strip-markdown>=1.3",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/core",
+    "src/data",
+    "src/chunking",
+    "src/embeddings",
+    "src/generation",
+    "src/vectorstores",
+    "src/retrieval",
+    "src/evaluation",
+    "src/rag",
+]
+
+[tool.hatch.build]
+sources = ["src"]

@@ -1,0 +1,10 @@
+# @package _global_
+
+rag:
+  name: meta
+
+chunking:
+  type: metadata
+
+vector_store:
+  directory: indexes/faiss/${knowledge_source.type}/meta_rag

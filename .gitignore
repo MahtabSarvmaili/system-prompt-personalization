@@ -173,7 +173,15 @@ poetry.toml
 # LSP config files
 pyrightconfig.json
 
-# Hydra outputs
-outputs/
-
 # End of https://www.toptal.com/developers/gitignore/api/python
+
+# Script run outputs
+results/runs/
+results/evaluations/
+results/build_index/
+
+# Vector store index directory
+indexes/
+
+# KILT knowledge source directory
+data/raw/kilt/kilt_knowledgesource.json

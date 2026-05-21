@@ -1,0 +1,18 @@
+defaults:
+  - model: ollama
+  - embedding: ollama
+  - dataset: hotpotqa
+  - vector_store: faiss
+  - knowledge_source: kilt
+  - rag: base_rag
+  - evaluation: basic_eval
+  - _self_
+
+item_index: 0
+
+hydra:
+  run:
+    dir: results/runs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: results/runs/multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

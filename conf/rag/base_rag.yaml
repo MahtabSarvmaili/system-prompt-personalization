@@ -1,0 +1,10 @@
+# @package _global_
+
+rag:
+  name: base
+
+chunking:
+  type: fixed
+
+vector_store:
+  directory: indexes/faiss/${knowledge_source.type}/base_rag

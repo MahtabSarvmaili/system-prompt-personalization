@@ -1,0 +1,9 @@
+# @package _global_
+
+knowledge_source:
+  type: triviaqa
+  name: trivia_qa
+  config: rc
+  split: validation
+  batch_size: 1000
+  dedupe_by_title: true
