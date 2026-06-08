@@ -1,12 +1,13 @@
 # RAG
 
-Hydra-driven RAG experiments on HotpotQA. Requires **Python 3.14+**.
+Hydra-driven RAG experiments with support for personalized, interactive sessions. Requires **Python 3.14+**.
 
 ## Structure
 
 - `conf/` - Hydra config groups (model, dataset, rag, etc.)
 - `scripts/build_index.py` - build or resume a FAISS index from the knowledge source
-- `scripts/run_rag.py` - unified entry point
+- `scripts/run_rag.py` - batch single-query entry point (BaseRAG / MetaRAG)
+- `scripts/run_personalized.py` - interactive multi-turn entry point (PersonaRAG)
 - `scripts/run_evaluation.py` - evaluate saved `result.json` files
 - `src/core/` - schemas, exceptions, registry stubs
 - `src/data/` - dataset loaders
@@ -17,9 +18,12 @@ Hydra-driven RAG experiments on HotpotQA. Requires **Python 3.14+**.
 - `src/indexing/` - batch index build and checkpoint/resume
 - `src/retrieval/` - retriever layer
 - `src/evaluation/` - metrics and evaluator
-- `src/rag/` - RAG orchestration (BaseRAG, MetaRAG, factory)
+- `src/rag/` - RAG orchestration (BaseRAG, MetaRAG, PersonaRAG, factory)
+- `src/persona/` - user persona schema, store, conversation history, LLM extraction
+- `data/persona/` - persisted user persona JSON and conversation history JSONL (gitignored)
 - `indexes/faiss/` - built FAISS indexes (gitignored)
 - `results/runs/` - per-run outputs such as `result.json` (gitignored)
+- `results/personalized/` - session logs from PersonaRAG runs (gitignored)
 - `results/build_index/` - build logs (gitignored)
 - `results/evaluations/` - evaluation reports (gitignored)
 
@@ -98,7 +102,7 @@ uv run scripts/run_rag.py dataset=hotpotqa knowledge_source=hotpotqa rag=base_ra
 uv run scripts/run_rag.py dataset=triviaqa knowledge_source=triviaqa rag=base_rag
 ```
 
-## Run
+## Run (batch)
 
 ```bash
 uv sync
@@ -129,6 +133,61 @@ Run TriviaQA:
 uv run scripts/run_rag.py dataset=triviaqa
 ```
 
+## Run (personalized interactive session)
+
+`PersonaRAG` runs as a within-process interactive loop. It maintains a persistent user persona and conversation history across sessions, and uses them to generate a personalized system prompt for every query.
+
+**Prerequisites:** a pre-built `base_rag` index for the chosen knowledge source (see [Build index](#build-index) above), and Ollama running with the configured models.
+
+```bash
+# Start an interactive session with the default knowledge source (KILT)
+uv run scripts/run_personalized.py
+
+# Use a different knowledge source (index must already be built)
+uv run scripts/run_personalized.py knowledge_source=hotpotqa
+uv run scripts/run_personalized.py knowledge_source=triviaqa
+```
+
+Type your question at the `You:` prompt and press Enter. Type `exit` or `quit` to end the session.
+
+The persona and conversation history are stored under `data/persona/` and persist automatically between sessions:
+
+- `data/persona/user_persona.json` — structured user persona (role, seniority, technical domains, preferred depth, preferred tone, goals), updated after every query
+- `data/persona/conversation_history.jsonl` — append-only log of all query/response turns
+
+Override any config value on the CLI:
+
+```bash
+uv run scripts/run_personalized.py retrieval.top_k=5
+uv run scripts/run_personalized.py history.answer_window=5
+uv run scripts/run_personalized.py persona.file=data/persona/my_persona.json
+```
+
+To use a different model for a specific role:
+
+```bash
+uv run scripts/run_personalized.py models.answer.model=llama3.2
+```
+
+### Persona and history config keys
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `persona.file` | `data/persona/user_persona.json` | Path to the persona JSON file |
+| `history.file` | `data/persona/conversation_history.jsonl` | Path to the history JSONL file |
+| `history.persona_update_window` | `5` | Number of recent turns fed to the persona-update LLM |
+| `history.answer_window` | `3` | Number of recent turns included in the answer prompt |
+
+### Model roles
+
+Three LLM roles are independently configurable under `conf/model/personalized.yaml`. Each role supports a `think` boolean that controls chain-of-thought reasoning mode; models that do not support it fall back gracefully.
+
+| Key | Default model | `think` default | Purpose |
+| --- | --- | --- | --- |
+| `models.persona_update` | `qwen3.5` | `false` | Extracts and updates persona attributes from each turn |
+| `models.system_prompt` | `qwen3.5` | `false` | Generates the personalized system prompt from the current persona |
+| `models.answer` | `qwen3.5` | `true` | Produces the final answer using the system prompt and retrieved context |
+
 ## Evaluate
 
 After a RAG run, evaluate the saved `result.json` with `scripts/run_evaluation.py`. Reports are written under `results/evaluations/YYYY-MM-DD/HH-MM-SS/evaluation_report.json`.
@@ -153,7 +212,8 @@ uv run scripts/run_evaluation.py results/runs/2026-05-14/16-29-33/result.json re
 
 ## RAG strategies
 
-| Config | Strategy | Description |
-| --- | --- | --- |
-| `rag=base_rag` | `BaseRAG` | Fixed-size chunks, no passage metadata |
-| `rag=meta_rag` | `MetaRAG` | Per-passage metadata and citation prompts |
+| Config | Script | Strategy | Description |
+| --- | --- | --- | --- |
+| `rag=base_rag` | `run_rag.py` | `BaseRAG` | Fixed-size chunks, no passage metadata |
+| `rag=meta_rag` | `run_rag.py` | `MetaRAG` | Per-passage metadata and citation prompts |
+| `rag=persona_rag` | `run_personalized.py` | `PersonaRAG` | Personalized system prompt from evolving user persona |
