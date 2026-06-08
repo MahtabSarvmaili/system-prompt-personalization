@@ -30,6 +30,7 @@ packages = [
     "src/retrieval",
     "src/evaluation",
     "src/rag",
+    "src/persona",
 ]
 
 [tool.hatch.build]

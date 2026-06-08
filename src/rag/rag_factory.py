@@ -5,7 +5,12 @@ from rag.meta_rag import MetaRAG
 
 
 def get_rag(name: str) -> BaseRAG | MetaRAG:
-    """Return the RAG strategy matching ``name``."""
+    """Return the RAG strategy matching ``name``.
+
+    Note: ``PersonaRAG`` is intentionally excluded here because it requires
+    a ``cfg`` argument at construction time and is instantiated directly by
+    ``scripts/run_personalized.py``.
+    """
     strategies: dict[str, BaseRAG | MetaRAG] = {
         "base": BaseRAG(),
         "meta": MetaRAG(),

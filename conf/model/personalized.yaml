@@ -1,0 +1,15 @@
+# @package _global_
+
+models:
+  persona_update:
+    type: ollama
+    model: qwen3.5
+    think: false
+  system_prompt:
+    type: ollama
+    model: qwen3.5
+    think: false
+  answer:
+    type: ollama
+    model: qwen3.5
+    think: true
