@@ -1,0 +1,10 @@
+# @package _global_
+
+dataset:
+  type: financebench
+  name: PatronusAI/financebench
+  split: train
+
+evaluation:
+  numeric_em: true
+  numeric_tolerance: 0.01

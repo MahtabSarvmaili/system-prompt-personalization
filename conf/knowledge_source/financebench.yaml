@@ -1,0 +1,11 @@
+# @package _global_
+
+knowledge_source:
+  type: financebench
+  path: data/raw/financebench
+  batch_size: 1
+  # filtered=true: only index PDFs whose doc_name appears in the HF dataset.
+  # Useful for development; set to false for a realistic open-book evaluation.
+  filtered: false
+  hf_name: PatronusAI/financebench
+  hf_split: train

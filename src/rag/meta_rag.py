@@ -45,6 +45,7 @@ class MetaRAG:
         gold_answer = item.answer
         gold_titles = item.gold_titles
         gold_answer_aliases = item.gold_answer_aliases
+        gold_evidence = item.gold_evidence
 
         result = RAGResult(
             question_id=item.id,
@@ -54,6 +55,7 @@ class MetaRAG:
             gold_answer=gold_answer,
             gold_titles=gold_titles,
             gold_answer_aliases=gold_answer_aliases,
+            gold_evidence=gold_evidence,
             k=cfg.retrieval.top_k,
             retrieved_chunks_metadata=[doc.metadata for doc in retrieved_docs],
         )

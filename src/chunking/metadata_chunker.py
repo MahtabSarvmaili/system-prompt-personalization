@@ -29,13 +29,15 @@ class MetadataChunker(BaseChunker):
         for raw in corpus:
             article = loader.get_article(raw)
 
-            for title, sentences in loader.extract_passages(raw):
+            for i, (title, sentences) in enumerate(loader.extract_passages(raw)):
+                extra = loader.passage_metadata(raw, i)
                 passage_doc = Document(
                     page_content="\n".join(sentences) + "\n\n",
                     metadata={
                         "sample_id": article.id,
                         "title": title,
                         "dataset": loader.name,
+                        **extra,
                     },
                 )
 

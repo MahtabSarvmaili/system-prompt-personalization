@@ -13,6 +13,9 @@ from evaluation.metrics_semantic import compute_semantic_answer_metrics
 def evaluate_from_result(
     result: RAGResult,
     metric_config: MetricConfig = DEFAULT_METRIC_CONFIG,
+    *,
+    numeric_em: bool = False,
+    numeric_tolerance: float = 0.01,
 ) -> EvaluatedResult:
     """Compute evaluation metrics from a stored RAGResult.
 
@@ -22,6 +25,13 @@ def evaluate_from_result(
     If chunk metadata contains a 'title' key (MetaRAG), retrieval is scored
     using that metadata. Otherwise, the title is matched against the chunk text
     (BaseRAG, where chunks embed "Title: ..." in the body).
+
+    When ``gold_evidence`` is present on the result, retrieval scoring uses
+    page-level matching (title + page number) where page numbers are available,
+    falling back to title-only for evidence items without a page number.
+
+    When ``numeric_em=True``, answers that parse as numbers are compared with
+    a relative tolerance rather than exact string matching.
     """
     recall = precision = mrr = f1 = em = None
     answer_metrics = None
@@ -33,11 +43,17 @@ def evaluate_from_result(
         )
         if has_title_metadata:
             retrieval = compute_retrieval_metrics_from_metadata(
-                result.retrieved_chunks_metadata, result.gold_titles, result.k
+                result.retrieved_chunks_metadata,
+                result.gold_titles,
+                result.k,
+                gold_evidence=result.gold_evidence,
             )
         else:
             retrieval = compute_retrieval_metrics_from_chunks(
-                result.retrieved_chunks, result.gold_titles, result.k
+                result.retrieved_chunks,
+                result.gold_titles,
+                result.k,
+                gold_evidence=result.gold_evidence,
             )
         recall = retrieval["recall"]
         precision = retrieval["precision"]
@@ -48,6 +64,8 @@ def evaluate_from_result(
             precision,
             recall,
             result.gold_answer_aliases,
+            numeric_em=numeric_em,
+            numeric_tolerance=numeric_tolerance,
         )
         em = answer["em"]
         f1 = answer["f1"]
@@ -58,6 +76,8 @@ def evaluate_from_result(
             0.0,
             0.0,
             result.gold_answer_aliases,
+            numeric_em=numeric_em,
+            numeric_tolerance=numeric_tolerance,
         )
         em = cleaned["em"]
 

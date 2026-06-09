@@ -50,7 +50,7 @@ If the file is missing, `scripts/build_index.py` will not be able to run with th
 
 ## Build index
 
-Before running RAG, build a vector index from the configured knowledge source. Three sources are supported: KILT (local JSONL, default), HotpotQA, and TriviaQA. The index is stored under `indexes/faiss/<knowledge_source_type>/<rag_preset>/`.
+Before running RAG, build a vector index from the configured knowledge source. Four sources are supported: KILT (local JSONL, default), HotpotQA, TriviaQA, and FinanceBench (local PDFs). The index is stored under `indexes/faiss/<knowledge_source_type>/<rag_preset>/`.
 
 **KILT (default)**
 
@@ -78,6 +78,21 @@ uv run scripts/build_index.py knowledge_source=hotpotqa rag=meta_rag
 ```bash
 uv run scripts/build_index.py knowledge_source=triviaqa rag=base_rag
 uv run scripts/build_index.py knowledge_source=triviaqa rag=meta_rag
+```
+
+**FinanceBench** (parses local PDFs from `data/raw/financebench/` with PyMuPDFLoader, one PDF per batch)
+
+Place the PDF files under `data/raw/financebench/` before running.  The PDFs are gitignored and must be sourced separately (see the [FinanceBench repository](https://github.com/patronus-ai/financebench)).
+
+```bash
+uv run scripts/build_index.py knowledge_source=financebench rag=base_rag
+uv run scripts/build_index.py knowledge_source=financebench rag=meta_rag
+```
+
+Use `filtered=true` to restrict indexing to only the documents referenced in the FinanceBench HuggingFace dataset.  This builds a smaller index faster and is recommended during development:
+
+```bash
+uv run scripts/build_index.py knowledge_source=financebench knowledge_source.filtered=true rag=meta_rag
 ```
 
 The corpus is processed in batches (default `knowledge_source.batch_size=1000` entries per batch). After each batch, the FAISS index and an `index_checkpoint.json` file are saved under the index directory so a cancelled run resumes automatically on the next invocation.
@@ -167,11 +182,25 @@ This repository supports multiple dataset loaders through Hydra dataset configs:
 
 - `dataset=hotpotqa` — HotpotQA via `conf/dataset/hotpotqa.yaml`
 - `dataset=triviaqa` — TriviaQA via `conf/dataset/triviaqa.yaml` (Hugging Face `trivia_qa`, `rc` config, `validation` split)
+- `dataset=financebench` — FinanceBench via `conf/dataset/financebench.yaml` (Hugging Face `PatronusAI/financebench`, 150 open-source annotated QA items)
 
 Run TriviaQA:
 
 ```bash
 uv run scripts/run_rag.py dataset=triviaqa
+```
+
+**FinanceBench** pairs with `knowledge_source=financebench`.  The index must be built first (see [Build index](#build-index) above).
+
+```bash
+uv run scripts/run_rag.py dataset=financebench knowledge_source=financebench rag=meta_rag item_index=0
+```
+
+FinanceBench results include page-level gold evidence (`gold_evidence` in `result.json`).  When evaluating, pass `--numeric-em` to use numeric Exact Match scoring instead of plain string matching — this handles equivalent answer representations such as `"$1,577.00"` and `"1577"`:
+
+```bash
+uv run scripts/run_evaluation.py --numeric-em
+uv run scripts/run_evaluation.py path/to/result.json --numeric-em --numeric-tolerance 0.005
 ```
 
 ## Run (personalized interactive session)
@@ -259,3 +288,12 @@ uv run scripts/run_evaluation.py results/runs/2026-05-14/16-29-33/result.json re
 | `rag=meta_rag` | `run_rag.py` | `MetaRAG` | Per-passage metadata and citation prompts |
 | `rag=persona_rag` | `run_rag.py` | `PersonaRAG` (batch eval) | Single QA item with persona-aware context; writes `result.json` |
 | — | `run_personalized.py` | `PersonaRAG` (interactive) | Multi-turn session; evolves persona and history, no `result.json` |
+
+## Knowledge sources
+
+| Config | Type | Description |
+| --- | --- | --- |
+| `knowledge_source=kilt` | Local JSONL | Wikipedia-scale KILT knowledge source (default) |
+| `knowledge_source=hotpotqa` | Hugging Face | HotpotQA context passages, deduped by title |
+| `knowledge_source=triviaqa` | Hugging Face | TriviaQA entity-page passages, deduped by title |
+| `knowledge_source=financebench` | Local PDFs | FinanceBench SEC filings parsed per-page with PyMuPDFLoader; supports `filtered=true` for dev |

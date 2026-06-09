@@ -7,7 +7,7 @@ import os
 import sys
 from datetime import datetime
 
-from core.schemas import EvaluatedResult, RAGResult
+from core.schemas import EvaluatedResult, GoldEvidence, RAGResult
 from evaluation.evaluator import evaluate_from_result
 from evaluation.report_writer import write_report
 
@@ -34,6 +34,17 @@ def _load_result(path: str) -> RAGResult:
     """Deserialize a result.json into a RAGResult."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
+
+    raw_evidence = data.get("gold_evidence")
+    gold_evidence = (
+        [
+            GoldEvidence(title=e["title"], page_num=e.get("page_num"))
+            for e in raw_evidence
+        ]
+        if raw_evidence is not None
+        else None
+    )
+
     return RAGResult(
         question_id=data["question_id"],
         question=data["question"],
@@ -44,6 +55,7 @@ def _load_result(path: str) -> RAGResult:
         gold_titles=data.get("gold_titles"),
         gold_answer_aliases=data.get("gold_answer_aliases"),
         retrieved_chunks_metadata=data.get("retrieved_chunks_metadata"),
+        gold_evidence=gold_evidence,
     )
 
 
@@ -90,6 +102,23 @@ def main() -> None:
         metavar="result.json",
         help="Paths to result.json files. Defaults to the newest run.",
     )
+    parser.add_argument(
+        "--numeric-em",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable numeric Exact Match: answers that parse as numbers are "
+            "compared with a relative tolerance instead of exact string matching. "
+            "Recommended for FinanceBench."
+        ),
+    )
+    parser.add_argument(
+        "--numeric-tolerance",
+        type=float,
+        default=0.01,
+        metavar="TOL",
+        help="Relative tolerance for numeric EM comparison (default: 0.01 = 1%%).",
+    )
     args = parser.parse_args()
 
     if args.results:
@@ -110,7 +139,14 @@ def main() -> None:
             logger.error("Failed to load %s: %s", path, exc)
             sys.exit(1)
 
-    evaluated = [evaluate_from_result(r) for r in raw_results]
+    evaluated = [
+        evaluate_from_result(
+            r,
+            numeric_em=args.numeric_em,
+            numeric_tolerance=args.numeric_tolerance,
+        )
+        for r in raw_results
+    ]
 
     output_path = _build_output_path()
     write_report(evaluated, output_path)

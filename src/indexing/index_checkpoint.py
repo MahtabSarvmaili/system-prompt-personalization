@@ -210,15 +210,22 @@ def wipe_index_directory(directory: str) -> None:
 def _knowledge_source_identity(cfg: DictConfig) -> dict:
     """Return the fields that uniquely identify a knowledge source for checkpoint comparison.
 
-    File-based sources (KILT) are identified by their ``path``; Hugging Face
-    sources are identified by ``name``, ``config``, ``split``, and
+    File-based sources (KILT, FinanceBench) are identified by their ``path``;
+    Hugging Face sources are identified by ``name``, ``config``, ``split``, and
     ``dedupe_by_title``.  ``type`` is always included.
+
+    For FinanceBench, ``filtered`` and ``hf_split`` are also included so that
+    switching between full and filtered corpus correctly invalidates checkpoints.
     """
     source_type = cfg.knowledge_source.type
     identity: dict = {"type": source_type}
 
     if source_type == "kilt":
         identity["path"] = cfg.knowledge_source.path
+    elif source_type == "financebench":
+        identity["path"] = cfg.knowledge_source.path
+        identity["filtered"] = cfg.knowledge_source.get("filtered", False)
+        identity["hf_split"] = cfg.knowledge_source.get("hf_split", "train")
     else:
         identity["name"] = cfg.knowledge_source.name
         identity["config"] = cfg.knowledge_source.config

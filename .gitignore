@@ -187,5 +187,8 @@ indexes/
 # KILT knowledge source directory
 data/raw/kilt/kilt_knowledgesource.json
 
+# FinanceBench knowledge source directory
+data/raw/financebench/*.pdf
+
 # User persona data & conversation history
 data/persona/

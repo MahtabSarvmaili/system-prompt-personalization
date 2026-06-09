@@ -19,6 +19,21 @@ class KnowledgeArticle:
 
 
 @dataclass
+class GoldEvidence:
+    """A single gold evidence item linking a question to a source document page.
+
+    ``page_num`` is zero-indexed (matching FinanceBench conventions) and is
+    ``None`` for knowledge sources that do not expose page granularity.
+    """
+
+    title: str
+    page_num: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"title": self.title, "page_num": self.page_num}
+
+
+@dataclass
 class DatasetItem:
     id: str
     question: str
@@ -26,6 +41,7 @@ class DatasetItem:
     gold_titles: list[str]
     raw: dict
     gold_answer_aliases: list[str] | None = None
+    gold_evidence: list[GoldEvidence] | None = None
 
 
 @dataclass
@@ -41,6 +57,7 @@ class RAGResult:
     gold_titles: list[str] | None = None
     gold_answer_aliases: list[str] | None = None
     retrieved_chunks_metadata: list[dict] | None = None
+    gold_evidence: list[GoldEvidence] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +70,11 @@ class RAGResult:
             "gold_titles": self.gold_titles,
             "gold_answer_aliases": self.gold_answer_aliases,
             "retrieved_chunks_metadata": self.retrieved_chunks_metadata,
+            "gold_evidence": (
+                [e.to_dict() for e in self.gold_evidence]
+                if self.gold_evidence is not None
+                else None
+            ),
         }
 
 

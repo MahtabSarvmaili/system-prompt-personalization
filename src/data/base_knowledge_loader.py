@@ -36,3 +36,12 @@ class BaseKnowledgeLoader(ABC):
     def extract_passages(self, raw_item: dict) -> list[tuple[str, list[str]]]:
         """Return ``(title, sentences)`` pairs from a raw corpus entry."""
         ...
+
+    def passage_metadata(self, raw_item: dict, passage_index: int) -> dict:
+        """Return extra chunk metadata for the passage at ``passage_index``.
+
+        The default implementation returns an empty dict so existing loaders
+        need not override this method.  Subclasses may add keys such as
+        ``page_num`` that chunkers will forward into stored chunk metadata.
+        """
+        return {}

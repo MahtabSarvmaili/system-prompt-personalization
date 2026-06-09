@@ -141,6 +141,7 @@ class PersonaRAG:
             gold_answer=item.answer,
             gold_titles=item.gold_titles,
             gold_answer_aliases=item.gold_answer_aliases,
+            gold_evidence=item.gold_evidence,
             k=self._top_k,
             retrieved_chunks_metadata=[doc.metadata for doc in retrieved_docs],
         )

@@ -27,8 +27,10 @@ class FixedChunker(BaseChunker):
 
         for raw in corpus:
             full_text = ""
-            for title, sentences in loader.extract_passages(raw):
-                full_text += f"Title: {title}\nContent: {'\n'.join(sentences)}\n\n"
+            for i, (title, sentences) in enumerate(loader.extract_passages(raw)):
+                extra = loader.passage_metadata(raw, i)
+                page_line = f"Page: {extra['page_num']}\n" if "page_num" in extra else ""
+                full_text += f"Title: {title}\n{page_line}Content: {'\n'.join(sentences)}\n\n"
 
             if full_text:
                 all_chunks += text_splitter.split_text(full_text)
