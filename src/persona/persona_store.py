@@ -41,6 +41,22 @@ def save(profile: PersonaProfile, path: str) -> None:
         logger.exception("Failed to save persona to %s.", path)
 
 
+def backup(source_path: str, dest_path: str) -> None:
+    """Write a snapshot of the persona at ``source_path`` to ``dest_path``.
+
+    If ``source_path`` does not exist (cold start), an empty profile is
+    serialised so a restore file is always present after a batch eval run.
+    """
+    profile = load(source_path)
+    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+    try:
+        with open(dest_path, "w", encoding="utf-8") as f:
+            json.dump(profile.to_dict(), f, indent=2, ensure_ascii=False)
+        logger.debug("Persona backed up to %s.", dest_path)
+    except Exception:
+        logger.exception("Failed to back up persona to %s.", dest_path)
+
+
 def apply_update(profile: PersonaProfile, llm_output: dict) -> PersonaProfile:
     """Merge LLM-extracted attributes into the profile.
 

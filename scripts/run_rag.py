@@ -25,7 +25,7 @@ argparse.ArgumentParser._check_help = _patched_check_help
 @hydra.main(config_path="../conf", config_name="config", version_base=None)
 def main(cfg: DictConfig) -> None:
     configure_logging()
-    get_rag(cfg.rag.name).run(cfg)
+    get_rag(cfg.rag.name, cfg).run(cfg)
 
 
 if __name__ == "__main__":

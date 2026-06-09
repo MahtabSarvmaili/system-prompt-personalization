@@ -6,7 +6,7 @@ Hydra-driven RAG experiments with support for personalized, interactive sessions
 
 - `conf/` - Hydra config groups (model, dataset, rag, etc.)
 - `scripts/build_index.py` - build or resume a FAISS index from the knowledge source
-- `scripts/run_rag.py` - batch single-query entry point (BaseRAG / MetaRAG)
+- `scripts/run_rag.py` - batch single-query entry point (BaseRAG / MetaRAG / PersonaRAG eval)
 - `scripts/run_personalized.py` - interactive multi-turn entry point (PersonaRAG)
 - `scripts/run_evaluation.py` - evaluate saved `result.json` files
 - `src/core/` - schemas, exceptions, registry stubs
@@ -57,6 +57,13 @@ Before running RAG, build a vector index from the configured knowledge source. T
 ```bash
 uv run scripts/build_index.py rag=base_rag
 uv run scripts/build_index.py rag=meta_rag
+```
+
+`persona_rag` shares the `base_rag` index, so no separate build step is needed:
+
+```bash
+# PersonaRAG uses the base_rag index automatically
+uv run scripts/build_index.py rag=base_rag
 ```
 
 **HotpotQA** (streams `context` passages from Hugging Face, deduped by title)
@@ -119,6 +126,40 @@ Override any setting on the CLI, for example:
 ```bash
 uv run scripts/run_rag.py item_index=1 retrieval.top_k=5
 ```
+
+### PersonaRAG batch eval
+
+`PersonaRAG` can also be run via `run_rag.py` against a single QA dataset item, producing a `result.json` that can be evaluated with `run_evaluation.py`. The persona and conversation history evolve the same way as in an interactive session — each run reads the current `user_persona.json`, runs the turn, and writes the updated persona back.
+
+Before mutating the persona, the run saves a snapshot to `persona_backup.json` in the Hydra output directory (`results/runs/YYYY-MM-DD/HH-MM-SS/`) so you can restore it manually if needed:
+
+```bash
+cp results/runs/YYYY-MM-DD/HH-MM-SS/persona_backup.json data/persona/user_persona.json
+```
+
+Typical workflow:
+
+```bash
+# 1. Build persona interactively (optional but recommended)
+uv run scripts/run_personalized.py
+
+# 2. Evaluate one dataset question with the evolved persona
+uv run scripts/run_rag.py rag=persona_rag dataset=hotpotqa item_index=0
+
+# 3. Evaluate the result
+uv run scripts/run_evaluation.py
+
+# 4. Run the next question — persona and history carry forward
+uv run scripts/run_rag.py rag=persona_rag dataset=hotpotqa item_index=1
+```
+
+Use a different dataset:
+
+```bash
+uv run scripts/run_rag.py rag=persona_rag dataset=triviaqa item_index=0
+```
+
+Batch PersonaRAG runs append to the same `conversation_history.jsonl` and update `user_persona.json` as interactive sessions — there is no separate persona state for eval runs.
 
 ## Datasets
 
@@ -216,4 +257,5 @@ uv run scripts/run_evaluation.py results/runs/2026-05-14/16-29-33/result.json re
 | --- | --- | --- | --- |
 | `rag=base_rag` | `run_rag.py` | `BaseRAG` | Fixed-size chunks, no passage metadata |
 | `rag=meta_rag` | `run_rag.py` | `MetaRAG` | Per-passage metadata and citation prompts |
-| `rag=persona_rag` | `run_personalized.py` | `PersonaRAG` | Personalized system prompt from evolving user persona |
+| `rag=persona_rag` | `run_rag.py` | `PersonaRAG` (batch eval) | Single QA item with persona-aware context; writes `result.json` |
+| — | `run_personalized.py` | `PersonaRAG` (interactive) | Multi-turn session; evolves persona and history, no `result.json` |

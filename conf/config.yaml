@@ -10,6 +10,14 @@ defaults:
 
 item_index: 0
 
+persona:
+  file: data/persona/user_persona.json
+
+history:
+  file: data/persona/conversation_history.jsonl
+  persona_update_window: 5
+  answer_window: 3
+
 hydra:
   run:
     dir: results/runs/${now:%Y-%m-%d}/${now:%H-%M-%S}
