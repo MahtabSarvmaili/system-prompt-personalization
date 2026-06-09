@@ -66,6 +66,14 @@ def _print_summary(evaluated: list[EvaluatedResult]) -> None:
             metrics.append(f"F1={e.f1:.4f}")
         if e.em is not None:
             metrics.append(f"EM={e.em}")
+        if e.answer_metrics is not None and e.answer_metrics.rouge is not None:
+            rouge_l = e.answer_metrics.rouge.rouge_l
+            if rouge_l is not None:
+                metrics.append(f"ROUGE-L={rouge_l:.4f}")
+        if e.answer_metrics is not None and e.answer_metrics.bertscore is not None:
+            bertscore_f1 = e.answer_metrics.bertscore.f1
+            if bertscore_f1 is not None:
+                metrics.append(f"BERTScore-F1={bertscore_f1:.4f}")
         metric_str = "  ".join(metrics) if metrics else "(no metrics computed)"
         print(f"  [{e.result.question_id}]  {metric_str}")
 

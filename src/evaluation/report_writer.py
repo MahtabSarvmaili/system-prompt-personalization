@@ -5,11 +5,17 @@ import os
 from typing import Any
 
 from core.schemas import EvaluatedResult
+from evaluation.metric_config import DEFAULT_METRIC_CONFIG, MetricConfig
 
 
-def write_report(evaluated: list[EvaluatedResult], output_path: str) -> None:
+def write_report(
+    evaluated: list[EvaluatedResult],
+    output_path: str,
+    metric_config: MetricConfig = DEFAULT_METRIC_CONFIG,
+) -> None:
     """Write an evaluation report to JSON at output_path."""
     report = {
+        "metric_config": metric_config.to_dict(),
         "results": [_to_dict(e) for e in evaluated],
         "aggregate": _aggregate(evaluated),
     }
@@ -19,7 +25,7 @@ def write_report(evaluated: list[EvaluatedResult], output_path: str) -> None:
 
 
 def _to_dict(e: EvaluatedResult) -> dict[str, Any]:
-    return {
+    result = {
         **e.result.to_dict(),
         "recall": e.recall,
         "precision": e.precision,
@@ -27,6 +33,9 @@ def _to_dict(e: EvaluatedResult) -> dict[str, Any]:
         "em": e.em,
         "f1": e.f1,
     }
+    if e.answer_metrics is not None:
+        result["answer_metrics"] = e.answer_metrics.to_dict()
+    return result
 
 
 def _aggregate(evaluated: list[EvaluatedResult]) -> dict[str, Any]:
@@ -46,5 +55,27 @@ def _aggregate(evaluated: list[EvaluatedResult]) -> dict[str, Any]:
     if em_values:
         agg["exact_match_count"] = sum(em_values)
         agg["exact_match_rate"] = sum(em_values) / len(em_values)
+
+    answer_metrics = [e.answer_metrics for e in evaluated if e.answer_metrics is not None]
+    if answer_metrics:
+        agg["n_with_answer_metrics"] = len(answer_metrics)
+        agg["mean_rouge_1"] = mean_of(
+            [m.rouge.rouge_1 for m in answer_metrics if m.rouge is not None]
+        )
+        agg["mean_rouge_2"] = mean_of(
+            [m.rouge.rouge_2 for m in answer_metrics if m.rouge is not None]
+        )
+        agg["mean_rouge_l"] = mean_of(
+            [m.rouge.rouge_l for m in answer_metrics if m.rouge is not None]
+        )
+        agg["mean_bertscore_precision"] = mean_of(
+            [m.bertscore.precision for m in answer_metrics if m.bertscore is not None]
+        )
+        agg["mean_bertscore_recall"] = mean_of(
+            [m.bertscore.recall for m in answer_metrics if m.bertscore is not None]
+        )
+        agg["mean_bertscore_f1"] = mean_of(
+            [m.bertscore.f1 for m in answer_metrics if m.bertscore is not None]
+        )
 
     return agg

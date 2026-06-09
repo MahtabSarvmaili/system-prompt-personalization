@@ -57,6 +57,50 @@ class RAGResult:
 
 
 @dataclass
+class RougeScores:
+    rouge_1: float | None = None
+    rouge_2: float | None = None
+    rouge_l: float | None = None
+
+    def to_dict(self) -> dict[str, float | None]:
+        return {
+            "rouge_1": self.rouge_1,
+            "rouge_2": self.rouge_2,
+            "rouge_l": self.rouge_l,
+        }
+
+
+@dataclass
+class BertScore:
+    precision: float | None = None
+    recall: float | None = None
+    f1: float | None = None
+
+    def to_dict(self) -> dict[str, float | None]:
+        return {
+            "precision": self.precision,
+            "recall": self.recall,
+            "f1": self.f1,
+        }
+
+
+@dataclass
+class AnswerMetrics:
+    """Semantic answer-quality metrics. Requires gold_answer to compute."""
+
+    rouge: RougeScores | None = None
+    bertscore: BertScore | None = None
+    best_gold_reference: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rouge": self.rouge.to_dict() if self.rouge is not None else None,
+            "bertscore": self.bertscore.to_dict() if self.bertscore is not None else None,
+            "best_gold_reference": self.best_gold_reference,
+        }
+
+
+@dataclass
 class EvaluatedResult:
     """Pairs a RAGResult with its computed evaluation metrics."""
 
@@ -66,3 +110,4 @@ class EvaluatedResult:
     mrr: float | None = None
     em: int | None = None
     f1: float | None = None
+    answer_metrics: AnswerMetrics | None = None
