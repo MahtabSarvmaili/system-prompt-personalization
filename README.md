@@ -176,6 +176,26 @@ uv run scripts/run_rag.py rag=persona_rag dataset=triviaqa item_index=0
 
 Batch PersonaRAG runs append to the same `conversation_history.jsonl` and update `user_persona.json` as interactive sessions — there is no separate persona state for eval runs.
 
+## Compare PersonaRAG vs BaseRAG
+
+`run_compare_persona.py` runs a controlled side-by-side comparison on a single target question. It starts from a clean slate (existing persona and history are backed up, then reset), runs `warmup_runs` PersonaRAG turns on randomly sampled questions to build up a persona, evaluates both PersonaRAG and BaseRAG on the target question, and writes a `comparison.json` file to the output directory.
+
+Defaults to FinanceBench item index 15 with 2 warmup turns:
+
+```bash
+uv run scripts/run_compare_persona.py
+```
+
+Override any setting on the CLI:
+
+```bash
+uv run scripts/run_compare_persona.py item_index=42 warmup_runs=3 seed=12345
+```
+
+The output `comparison.json` is structured with the primary answers at the top (`query`, `gold_answer`, `base_rag_answer`, `persona_rag_answer`, `system_prompt`, `user_persona`) followed by run metadata (`seed`, `item_index`, `warmup_runs` details, retrieved chunks, gold fields).
+
+The backup files (`persona_backup.json`, `conversation_history_backup.jsonl`) are written alongside `comparison.json` in `results/compare/YYYY-MM-DD/HH-MM-SS/`. Post-run, `user_persona.json` and `conversation_history.jsonl` reflect the evolved state from the full run.
+
 ## Datasets
 
 This repository supports multiple dataset loaders through Hydra dataset configs:

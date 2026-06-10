@@ -25,6 +25,21 @@ def append(path: str, query: str, response: str) -> None:
         logger.exception("Failed to append turn to history at %s.", path)
 
 
+def clear(path: str) -> None:
+    """Truncate the conversation history file to zero turns.
+
+    Creates parent directories if they don't exist. Safe to call when the
+    file does not yet exist.
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    try:
+        with open(path, "w", encoding="utf-8"):
+            pass
+        logger.debug("Conversation history cleared at %s.", path)
+    except Exception:
+        logger.exception("Failed to clear conversation history at %s.", path)
+
+
 def recent(path: str, n: int) -> list[dict[str, Any]]:
     """Return the last ``n`` turns from the history file.
 

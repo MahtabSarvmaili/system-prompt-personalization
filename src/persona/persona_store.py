@@ -57,6 +57,16 @@ def backup(source_path: str, dest_path: str) -> None:
         logger.exception("Failed to back up persona to %s.", dest_path)
 
 
+def reset(path: str) -> None:
+    """Overwrite the persona file with a completely empty profile.
+
+    Useful at the start of a fresh evaluation run so prior persona state
+    does not bleed into the new session.
+    """
+    save(PersonaProfile(), path)
+    logger.debug("Persona reset to empty profile at %s.", path)
+
+
 def apply_update(profile: PersonaProfile, llm_output: dict) -> PersonaProfile:
     """Merge LLM-extracted attributes into the profile.
 

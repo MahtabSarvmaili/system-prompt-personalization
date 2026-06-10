@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+from dataclasses import dataclass
 
 from hydra.core.hydra_config import HydraConfig
 from langchain_core.documents import Document
@@ -20,6 +21,15 @@ from retrieval.vector_retriever import VectorRetriever
 from vectorstores.vectorstore_factory import get_vector_store
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class TurnResult:
+    """Structured output from a single PersonaRAG turn with full provenance."""
+
+    response: str
+    system_prompt: str
+    retrieved_docs: list[Document]
 
 
 class PersonaRAG:
@@ -61,8 +71,8 @@ class PersonaRAG:
     # Core turn logic (shared by both modes)
     # ------------------------------------------------------------------
 
-    def _execute_turn(self, query: str) -> tuple[str, list[Document]]:
-        """Run one full RAG turn and return (response, retrieved_docs).
+    def _execute_turn(self, query: str) -> tuple[str, list[Document], str]:
+        """Run one full RAG turn and return (response, retrieved_docs, system_prompt).
 
         Side effects:
         - Persona JSON is updated with any newly inferred attributes.
@@ -97,7 +107,7 @@ class PersonaRAG:
 
         conversation_history.append(self._history_path, query, response)
 
-        return response, retrieved_docs
+        return response, retrieved_docs, system_prompt
 
     # ------------------------------------------------------------------
     # Interactive entry point
@@ -105,8 +115,17 @@ class PersonaRAG:
 
     def process_turn(self, query: str) -> str:
         """Process one user query and return the assistant's response."""
-        response, _ = self._execute_turn(query)
+        response, _, _sp = self._execute_turn(query)
         return response
+
+    def process_turn_with_metadata(self, query: str) -> TurnResult:
+        """Process one user query and return the full turn result including provenance."""
+        response, retrieved_docs, system_prompt = self._execute_turn(query)
+        return TurnResult(
+            response=response,
+            system_prompt=system_prompt,
+            retrieved_docs=retrieved_docs,
+        )
 
     # ------------------------------------------------------------------
     # Batch eval entry point
@@ -130,7 +149,7 @@ class PersonaRAG:
         dataset = loader.load()
         item = loader.get_item(dataset, cfg.item_index)
 
-        response, retrieved_docs = self._execute_turn(item.question)
+        response, retrieved_docs, _ = self._execute_turn(item.question)
         logger.info("Gold answer: %s", item.answer)
 
         result = RAGResult(

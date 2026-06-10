@@ -180,6 +180,7 @@ results/runs/
 results/evaluations/
 results/build_index/
 results/personalized/
+results/compare/
 
 # Vector store index directory
 indexes/

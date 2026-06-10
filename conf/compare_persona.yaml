@@ -1,0 +1,48 @@
+defaults:
+  - embedding: ollama
+  - dataset: financebench
+  - vector_store: faiss
+  - knowledge_source: financebench
+  - _self_
+
+item_index: 15
+warmup_runs: 2
+seed: null  # null -> pick a random seed at runtime; always written to comparison.json
+
+models:
+  chat:
+    type: ollama
+    model: qwen3.5
+  persona_update:
+    type: ollama
+    model: qwen3.5
+    think: false
+  system_prompt:
+    type: ollama
+    model: qwen3.5
+    think: false
+  answer:
+    type: ollama
+    model: qwen3.5
+    think: true
+
+retrieval:
+  top_k: 3
+
+chunking:
+  type: fixed
+
+vector_store:
+  directory: indexes/faiss/${knowledge_source.type}/base_rag
+
+persona:
+  file: data/persona/user_persona.json
+
+history:
+  file: data/persona/conversation_history.jsonl
+  persona_update_window: 5
+  answer_window: 3
+
+hydra:
+  run:
+    dir: results/compare/${now:%Y-%m-%d}/${now:%H-%M-%S}
