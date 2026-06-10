@@ -4,3 +4,5 @@ models:
   embedding:
     type: ollama
     model: qwen3-embedding
+    # Max texts per Ollama /api/embed call (Ollama 0.30+ fails above ~250).
+    batch_size: 128

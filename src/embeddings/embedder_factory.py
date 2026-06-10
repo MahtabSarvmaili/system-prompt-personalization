@@ -8,7 +8,10 @@ from embeddings.ollama_embedder import OllamaEmbedder
 
 def get_embedder(cfg_embedding: DictConfig) -> BaseEmbedder:
     embedders = {
-        "ollama": lambda: OllamaEmbedder(cfg_embedding.model),
+        "ollama": lambda: OllamaEmbedder(
+            cfg_embedding.model,
+            batch_size=getattr(cfg_embedding, "batch_size", 128),
+        ),
     }
     if cfg_embedding.type not in embedders:
         raise ValueError(
