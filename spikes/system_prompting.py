@@ -3,6 +3,7 @@
 Methods:
 - **persona**: structured PersonaProfile + LLM-generated system prompt (PersonaRAG-style)
 - **emg**: editable memory graph + embedding retrieval + LLM-generated system prompt (EMG-RAG v0)
+- **baselines**: fixed system prompts (generic, finance report, silly) on the same eval question
 """
 
 from __future__ import annotations
@@ -71,6 +72,37 @@ WARMUP_QUESTIONS = [
         "My goal is to understand geographic revenue exposure from 10-K filings. "
         "What are the geographies that Pepsico primarily operates in as of FY2022?"
     ),
+]
+
+# ---------------------------------------------------------------------------
+# Pre-defined baseline system prompts (no personalization)
+# ---------------------------------------------------------------------------
+
+_FINANCE_REPORT_SYSTEM_PROMPT = (
+    "You are a financial analyst assistant specialized in answering questions from "
+    "corporate filings such as 10-K and 10-Q reports. Ground every answer in the "
+    "retrieved context. Cite specific figures, fiscal years, and line items when "
+    "available. Use precise financial terminology and express monetary values in "
+    "the units requested. If the context is insufficient, state what is missing."
+)
+
+_SILLY_SYSTEM_PROMPT = (
+    "You are a whimsical assistant who answers every question with playful, "
+    "ridiculous, and obviously incorrect responses. Ignore the retrieved context "
+    "whenever it would make your answer too serious. Be creative and silly."
+)
+
+
+@dataclass(frozen=True)
+class BaselinePrompt:
+    name: str
+    system_prompt: str
+
+
+BASELINE_PROMPTS = [
+    BaselinePrompt("generic", _GENERIC_SYSTEM_PROMPT),
+    BaselinePrompt("finance_report", _FINANCE_REPORT_SYSTEM_PROMPT),
+    BaselinePrompt("silly", _SILLY_SYSTEM_PROMPT),
 ]
 
 # ---------------------------------------------------------------------------
@@ -410,6 +442,48 @@ def query_model(system_prompt: str, query: str, generator: OllamaGenerator) -> s
     return generator.generate(query, system_prompt=system_prompt).strip()
 
 
+def execute_baseline_turn(
+    query: str,
+    system_prompt: str,
+    *,
+    answer_gen: OllamaGenerator,
+    vector_store: FAISS,
+) -> TurnResult:
+    """Run a single eval turn with a fixed system prompt and no conversation history."""
+    retrieved_docs = vector_store.similarity_search(query, k=TOP_K)
+    prompt = build_personalized_prompt(query, retrieved_docs, [])
+    response = query_model(system_prompt, prompt, answer_gen)
+    return TurnResult(
+        response=response,
+        system_prompt=system_prompt,
+        retrieved_docs=retrieved_docs,
+        personalization_state={},
+    )
+
+
+def run_baseline_prompts(
+    eval_item: DatasetItem,
+    baselines: list[BaselinePrompt],
+    *,
+    answer_gen: OllamaGenerator,
+    vector_store: FAISS,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for baseline in baselines:
+        turn = execute_baseline_turn(
+            eval_item.question,
+            baseline.system_prompt,
+            answer_gen=answer_gen,
+            vector_store=vector_store,
+        )
+        results.append({
+            "name": baseline.name,
+            "system_prompt": turn.system_prompt,
+            "answer": turn.response,
+        })
+    return results
+
+
 def execute_turn_persona(
     query: str,
     profile: PersonaProfile,
@@ -596,6 +670,7 @@ def write_comparison(
     persona_eval: TurnResult,
     emg_warmup: list[dict[str, Any]],
     emg_eval: TurnResult,
+    baseline_runs: list[dict[str, Any]],
 ) -> str:
     os.makedirs(RESULTS_DIR, exist_ok=True)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -608,6 +683,7 @@ def write_comparison(
         "emg_system_prompt": emg_eval.system_prompt,
         "persona_method_answer": persona_eval.response,
         "emg_method_answer": emg_eval.response,
+        "baseline_runs": baseline_runs,
         "final_persona": persona_eval.personalization_state,
         "final_emg_memories": emg_eval.personalization_state,
         "emg_memories_used_for_prompt": emg_eval.memories_selected,
@@ -684,6 +760,13 @@ def main() -> None:
         vector_store=vector_store,
     )
 
+    baseline_runs = run_baseline_prompts(
+        eval_item,
+        BASELINE_PROMPTS,
+        answer_gen=answer_gen,
+        vector_store=vector_store,
+    )
+
     output_path = write_comparison(
         eval_item=eval_item,
         target_index=TARGET_INDEX,
@@ -692,10 +775,13 @@ def main() -> None:
         persona_eval=persona_eval,
         emg_warmup=emg_warmup,
         emg_eval=emg_eval,
+        baseline_runs=baseline_runs,
     )
     print(f"Persona system prompt:\n{persona_eval.system_prompt}\n")
     print(f"EMG system prompt:\n{emg_eval.system_prompt}\n")
     print(f"EMG memories used: {emg_eval.memories_selected}\n")
+    for baseline in baseline_runs:
+        print(f"Baseline [{baseline['name']}] answer:\n{baseline['answer']}\n")
     print(f"Comparison written to {output_path}")
 
 
