@@ -8,6 +8,7 @@ Methods:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from core.logging_utils import configure_logging
 from core.schemas import DatasetItem
 from data.financebench_loader import FinanceBenchLoader
 from generation.ollama_generator import OllamaGenerator
@@ -23,9 +25,15 @@ from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from persona import conversation_history, persona_store
-from persona.persona_extractor import _format_history_block, extract_update
-from persona.persona_schema import PersonaProfile
+from persona.persona_extractor import (
+    _EXTRACTION_PROMPT_TEMPLATE,
+    _format_history_block,
+    _parse_json_from_response,
+)
+from persona.persona_schema import ALLOWED_FIELDS, PersonaProfile
 from persona.system_prompt_builder import _BUILDER_PROMPT_TEMPLATE, _GENERIC_SYSTEM_PROMPT
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Paths and run configuration
@@ -48,6 +56,22 @@ EMG_MEMORY_TOP_K = 5
 EMG_MAX_MEMORIES = 20
 
 TARGET_INDEX = 15
+
+# Warmup turns mirror FinanceBench questions with added user-preference context.
+WARMUP_QUESTIONS = [
+    (
+        "I prefer formal, concise answers with shallow depth. "
+        "My focus is balance sheet analysis for industrial large-caps. "
+        "Assume that you are a public equities analyst. Answer the following question by "
+        "primarily using information that is shown in the balance sheet: what is the year "
+        "end FY2018 net PPNE for 3M? Answer in USD billions."
+    ),
+    (
+        "I prefer a conversational but professional tone and medium-depth explanations. "
+        "My goal is to understand geographic revenue exposure from 10-K filings. "
+        "What are the geographies that Pepsico primarily operates in as of FY2022?"
+    ),
+]
 
 # ---------------------------------------------------------------------------
 # EMG memory graph (minimal v0: insert-only, flat list, embedding top-k)
@@ -204,12 +228,74 @@ def emg_insert(
     return graph, added
 
 
-def _parse_json_from_response(text: str) -> Any:
+def _parse_json_array_from_response(text: str) -> list[Any]:
+    """Extract a JSON array from an LLM response, tolerating markdown code fences."""
     text = text.strip()
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if fence_match:
         text = fence_match.group(1).strip()
-    return json.loads(text)
+    bracket_match = re.search(r"\[[\s\S]*\]", text)
+    if bracket_match:
+        text = bracket_match.group(0)
+    result = json.loads(text)
+    if not isinstance(result, list):
+        raise ValueError("Expected a JSON array.")
+    return result
+
+
+def _parse_emg_extractor_response(raw: str) -> Any:
+    """Parse EMG extractor output using the same object logic as persona_extractor."""
+    try:
+        return _parse_json_from_response(raw)
+    except (json.JSONDecodeError, ValueError):
+        return _parse_json_array_from_response(raw)
+
+
+def _memories_from_parsed(parsed: Any) -> list[str]:
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    if isinstance(parsed, dict):
+        memories = parsed.get("memories", [])
+        if isinstance(memories, list):
+            return [str(item).strip() for item in memories if str(item).strip()]
+    return []
+
+
+def extract_persona_update_logged(
+    profile: PersonaProfile,
+    recent_turns: list[dict[str, Any]],
+    query: str,
+    response: str,
+    generator: OllamaGenerator,
+) -> dict[str, Any]:
+    """Like persona.extract_update but logs the raw LLM response for debugging."""
+    prompt = _EXTRACTION_PROMPT_TEMPLATE.format(
+        persona_summary=profile.to_prompt_summary(),
+        history_block=_format_history_block(recent_turns),
+        query=query,
+        response=response,
+    )
+    try:
+        raw = generator.generate(prompt)
+    except Exception:
+        logger.warning("Persona update LLM call failed; skipping update.", exc_info=True)
+        return {}
+
+    logger.info("Persona extractor raw response:\n%s", raw)
+
+    try:
+        result = _parse_json_from_response(raw)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning(
+            "Could not parse persona update JSON; skipping update.\nRaw response: %s",
+            raw[:500],
+        )
+        return {}
+
+    filtered = {k: v for k, v in result.items() if k in ALLOWED_FIELDS}
+    if not filtered:
+        logger.info("Persona extractor returned no allowed fields to update.")
+    return filtered
 
 
 def extract_memories(
@@ -227,17 +313,25 @@ def extract_memories(
     )
     try:
         raw = generator.generate(prompt)
-        parsed = _parse_json_from_response(raw)
     except Exception:
+        logger.warning("EMG memory extraction LLM call failed; skipping update.", exc_info=True)
         return []
 
-    if isinstance(parsed, list):
-        return [str(item).strip() for item in parsed if str(item).strip()]
-    if isinstance(parsed, dict):
-        memories = parsed.get("memories", [])
-        if isinstance(memories, list):
-            return [str(item).strip() for item in memories if str(item).strip()]
-    return []
+    logger.info("EMG extractor raw response:\n%s", raw)
+
+    try:
+        parsed = _parse_emg_extractor_response(raw)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning(
+            "Could not parse EMG memory JSON; skipping update.\nRaw response: %s",
+            raw[:500],
+        )
+        return []
+
+    memories = _memories_from_parsed(parsed)
+    if not memories:
+        logger.info("EMG extractor returned no new memories.")
+    return memories
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -334,10 +428,13 @@ def execute_turn_persona(
     response = query_model(system_prompt, prompt, answer_gen)
 
     update_history = conversation_history.recent(history_path, PERSONA_UPDATE_WINDOW)
-    raw_update = extract_update(profile, update_history, query, response, persona_update_gen)
+    raw_update = extract_persona_update_logged(
+        profile, update_history, query, response, persona_update_gen
+    )
     if raw_update:
         profile = persona_store.apply_update(profile, raw_update)
         persona_store.save(profile, persona_path)
+        logger.info("Persona updated: %s", raw_update)
 
     conversation_history.append(history_path, query, response)
     return TurnResult(
@@ -372,6 +469,7 @@ def execute_turn_emg(
     graph, added = emg_insert(graph, new_memories, source_query=query)
     if added:
         emg_save(graph, emg_path)
+        logger.info("EMG memories added: %s", added)
 
     conversation_history.append(history_path, query, response)
     return TurnResult(
@@ -384,12 +482,10 @@ def execute_turn_emg(
     )
 
 
-def _warmup_turn_to_dict(index: int, item: DatasetItem, turn: TurnResult) -> dict[str, Any]:
+def _warmup_turn_to_dict(warmup_index: int, question: str, turn: TurnResult) -> dict[str, Any]:
     record: dict[str, Any] = {
-        "index": index,
-        "question_id": item.id,
-        "question": item.question,
-        "gold_answer": item.answer,
+        "warmup_index": warmup_index,
+        "question": question,
         "answer": turn.response,
         "system_prompt": turn.system_prompt,
     }
@@ -401,7 +497,7 @@ def _warmup_turn_to_dict(index: int, item: DatasetItem, turn: TurnResult) -> dic
 
 
 def run_persona_method(
-    warmup_items: list[tuple[int, DatasetItem]],
+    warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
     system_prompt_llm: ChatOllama,
@@ -414,9 +510,9 @@ def run_persona_method(
     profile = persona_store.load(PERSONA_PATH)
 
     warmup_details: list[dict[str, Any]] = []
-    for index, item in warmup_items:
+    for warmup_index, question in enumerate(warmup_questions):
         turn = execute_turn_persona(
-            item.question,
+            question,
             profile,
             history_path=PERSONA_HISTORY_PATH,
             persona_path=PERSONA_PATH,
@@ -426,7 +522,7 @@ def run_persona_method(
             vector_store=vector_store,
         )
         profile = persona_store.load(PERSONA_PATH)
-        warmup_details.append(_warmup_turn_to_dict(index, item, turn))
+        warmup_details.append(_warmup_turn_to_dict(warmup_index, question, turn))
 
     eval_turn = execute_turn_persona(
         eval_item.question,
@@ -442,7 +538,7 @@ def run_persona_method(
 
 
 def run_emg_method(
-    warmup_items: list[tuple[int, DatasetItem]],
+    warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
     system_prompt_llm: ChatOllama,
@@ -456,9 +552,9 @@ def run_emg_method(
     graph = emg_load(EMG_PATH)
 
     warmup_details: list[dict[str, Any]] = []
-    for index, item in warmup_items:
+    for warmup_index, question in enumerate(warmup_questions):
         turn = execute_turn_emg(
-            item.question,
+            question,
             graph,
             history_path=EMG_HISTORY_PATH,
             emg_path=EMG_PATH,
@@ -469,7 +565,7 @@ def run_emg_method(
             vector_store=vector_store,
         )
         graph = emg_load(EMG_PATH)
-        warmup_details.append(_warmup_turn_to_dict(index, item, turn))
+        warmup_details.append(_warmup_turn_to_dict(warmup_index, question, turn))
 
     eval_turn = execute_turn_emg(
         eval_item.question,
@@ -495,7 +591,7 @@ def write_comparison(
     *,
     eval_item: DatasetItem,
     target_index: int,
-    warmup_indices: list[int],
+    warmup_questions: list[str],
     persona_warmup: list[dict[str, Any]],
     persona_eval: TurnResult,
     emg_warmup: list[dict[str, Any]],
@@ -516,7 +612,7 @@ def write_comparison(
         "final_emg_memories": emg_eval.personalization_state,
         "emg_memories_used_for_prompt": emg_eval.memories_selected,
         "target_index": target_index,
-        "warmup_indices": warmup_indices,
+        "warmup_questions": warmup_questions,
         "persona_warmup_runs": persona_warmup,
         "emg_warmup_runs": emg_warmup,
         "retrieved_chunks": [doc.page_content for doc in persona_eval.retrieved_docs],
@@ -544,11 +640,14 @@ def write_comparison(
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    configure_logging()
+
     loader = FinanceBenchLoader("PatronusAI/financebench", "train")
     dataset = loader.load()
-
-    warmup_indices = [1, 120]
-    warmup_items = [(idx, loader.get_item(dataset, idx)) for idx in warmup_indices]
     eval_item = loader.get_item(dataset, TARGET_INDEX)
 
     embeddings = OllamaEmbeddings(model="qwen3-embedding")
@@ -563,11 +662,11 @@ def main() -> None:
     persona_update_gen = OllamaGenerator("qwen3.5", think=False)
     memory_update_gen = OllamaGenerator("qwen3.5", think=False)
 
-    print(f"Warmup indices: {warmup_indices}  Target index: {TARGET_INDEX}")
+    print(f"Warmup turns: {len(WARMUP_QUESTIONS)}  Target index: {TARGET_INDEX}")
     print(f"Eval question: {eval_item.question}\n")
 
     persona_warmup, persona_eval = run_persona_method(
-        warmup_items,
+        WARMUP_QUESTIONS,
         eval_item,
         system_prompt_llm=system_prompt_llm,
         answer_gen=answer_gen,
@@ -576,7 +675,7 @@ def main() -> None:
     )
 
     emg_warmup, emg_eval = run_emg_method(
-        warmup_items,
+        WARMUP_QUESTIONS,
         eval_item,
         system_prompt_llm=system_prompt_llm,
         answer_gen=answer_gen,
@@ -588,7 +687,7 @@ def main() -> None:
     output_path = write_comparison(
         eval_item=eval_item,
         target_index=TARGET_INDEX,
-        warmup_indices=warmup_indices,
+        warmup_questions=WARMUP_QUESTIONS,
         persona_warmup=persona_warmup,
         persona_eval=persona_eval,
         emg_warmup=emg_warmup,
