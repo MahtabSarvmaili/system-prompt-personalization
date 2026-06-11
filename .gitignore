@@ -193,3 +193,8 @@ data/raw/financebench/*.pdf
 
 # User persona data & conversation history
 data/persona/
+
+# Spike outputs
+spikes/prototype/
+spikes/emg/
+spikes/results/

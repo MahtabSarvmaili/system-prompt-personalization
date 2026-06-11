@@ -33,6 +33,7 @@ IMPORTANT RULES:
 - If a field cannot be meaningfully updated from this conversation, omit it from your response.
 - For preferred_depth, use only: shallow, medium, or deep.
 - For preferred_tone, use only: formal or conversational.
+- Do NOT use smart quotes or any formatting in your response.
 
 Return ONLY a JSON object containing the fields to update. Use exactly these field names:
 role, seniority, technical_domains, preferred_depth, preferred_tone, goals
