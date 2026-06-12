@@ -13,6 +13,7 @@ class MtragTurn:
     turn: int
     question: str
     baseline_answer: str
+    original_question: str | None = None
 
 
 @dataclass(frozen=True)

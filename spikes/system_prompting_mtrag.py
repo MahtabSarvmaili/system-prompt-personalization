@@ -76,6 +76,18 @@ MEM0G_MAX_TRIPLETS = 30
 MEM0G_ENTITY_MERGE_THRESHOLD = 0.85
 MEM0G_USER_ENTITY_NAME = "user"
 HISTORY_SYSTEM_PROMPT_WINDOW = 5
+DEFAULT_MTRAG_INDEX = 25
+
+# Preference preambles prepended to the first two user turns (when present) so
+# personalization methods have stated preferences to learn from.
+PREFERENCE_PREAMBLES = [
+    (
+        "I prefer formal, concise answers with shallow depth. "
+    ),
+    (
+        "I prefer a conversational but professional tone and medium-depth explanations. "
+    ),
+]
 
 # ---------------------------------------------------------------------------
 # Pre-defined baseline system prompts (no personalization)
@@ -933,17 +945,38 @@ def contexts_to_documents(contexts: list[dict[str, Any]]) -> list[Document]:
     return docs
 
 
+def prepare_eval_turns(turns: list[MtragTurn]) -> list[MtragTurn]:
+    """Prepend preference statements to the first two turns for personalization warmup."""
+    prepared: list[MtragTurn] = []
+    for i, turn in enumerate(turns):
+        if i < len(PREFERENCE_PREAMBLES):
+            question = f"{PREFERENCE_PREAMBLES[i]} {turn.question}"
+            prepared.append(
+                MtragTurn(
+                    turn=turn.turn,
+                    question=question,
+                    baseline_answer=turn.baseline_answer,
+                    original_question=turn.question,
+                )
+            )
+        else:
+            prepared.append(turn)
+    return prepared
+
+
 def _turn_result_to_record(
     turn: MtragTurn,
     result: TurnResult,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "turn": turn.turn,
-        "question": turn.question,
+        "question": turn.original_question or turn.question,
         "system_prompt": result.system_prompt,
         "answer": result.response,
         "baseline_answer": turn.baseline_answer,
     }
+    if turn.original_question is not None:
+        record["question_with_preferences"] = turn.question
     if result.system_prompt_draft is not None:
         record["system_prompt_draft"] = result.system_prompt_draft
     return record
@@ -1407,7 +1440,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "index",
         type=int,
-        help="Zero-based line index into mtrag-reference.jsonl.",
+        nargs="?",
+        default=DEFAULT_MTRAG_INDEX,
+        help=f"Zero-based line index into mtrag-reference.jsonl (default: {DEFAULT_MTRAG_INDEX}).",
     )
     parser.add_argument(
         "--reference-path",
@@ -1470,7 +1505,7 @@ def main() -> None:
 
     record = load_mtrag_record(args.reference_path, args.index)
     retrieved_docs = contexts_to_documents(record.contexts)
-    turns = record.turns
+    turns = prepare_eval_turns(record.turns)
 
     if not turns:
         raise ValueError(f"No user turns found in MT-RAG record at index {args.index}.")
@@ -1486,7 +1521,9 @@ def main() -> None:
     print(f"MT-RAG index: {args.index}  Conversation turn: {record.turn}")
     print(f"User turns to evaluate: {len(turns)}  Context documents: {len(retrieved_docs)}")
     for turn in turns:
-        print(f"  Turn {turn.turn}: {turn.question}")
+        question_preview = turn.original_question or turn.question
+        pref_note = " (with preference preamble)" if turn.original_question else ""
+        print(f"  Turn {turn.turn}: {question_preview}{pref_note}")
     print()
 
     persona = run_persona_method(
