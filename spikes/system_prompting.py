@@ -5,6 +5,7 @@ Methods:
 - **persona_refined**: persona draft prompt + LLM refinement pass using RAG best practices
 - **emg**: editable memory graph + embedding retrieval + LLM-generated system prompt (EMG-RAG v0)
 - **mem0g**: entity–relation graph (Mem0g-style) + merge/conflict handling + subgraph retrieval
+- **history**: conversation history only — LLM infers preferences when crafting the system prompt (no persona file)
 - **baselines**: fixed system prompts (generic, finance report, silly) on the same eval question
 """
 
@@ -53,6 +54,8 @@ EMG_HISTORY_PATH = f"{EMG_DIR}/history.jsonl"
 MEM0G_DIR = "./spikes/mem0g"
 MEM0G_PATH = f"{MEM0G_DIR}/graph.json"
 MEM0G_HISTORY_PATH = f"{MEM0G_DIR}/history.jsonl"
+HISTORY_DIR = "./spikes/history"
+HISTORY_PATH = f"{HISTORY_DIR}/history.jsonl"
 
 RESULTS_DIR = "./spikes/results"
 VECTOR_STORE_PATH = "./indexes/faiss/financebench/base_rag"
@@ -66,6 +69,7 @@ MEM0G_TRIPLET_TOP_K = 5
 MEM0G_MAX_TRIPLETS = 30
 MEM0G_ENTITY_MERGE_THRESHOLD = 0.85
 MEM0G_USER_ENTITY_NAME = "user"
+HISTORY_SYSTEM_PROMPT_WINDOW = 5
 
 TARGET_INDEX = 15
 
@@ -146,6 +150,50 @@ Rewrite the draft system prompt into an improved final version that:
 
 Return ONLY the improved system prompt text, with no preamble or quotes.
 """
+
+# ---------------------------------------------------------------------------
+# History-inferred system prompt (no persisted persona)
+# ---------------------------------------------------------------------------
+
+_HISTORY_BUILDER_PROMPT_TEMPLATE = """\
+You are a system prompt engineer. Your task is to write a concise system prompt for a \
+RAG (Retrieval-Augmented Generation) assistant tailored to the specific user, based solely \
+on their past conversation with the assistant below.
+
+## Conversation History
+{history_block}
+
+## Instructions
+Infer the user's professional context, expertise level, tone preferences, depth of \
+explanation, and goals from what they said and how they interacted. Then write a system \
+prompt (2-4 sentences) that instructs the RAG assistant to:
+1. Match the user's apparent expertise level and professional background.
+2. Use the user's preferred tone and depth of explanation.
+3. Focus on the user's stated goals where relevant.
+4. Answer accurately from the provided context.
+
+Do NOT invent preferences that are not supported by the conversation history.
+Return ONLY the system prompt text, with no preamble or quotes.
+"""
+
+
+def history_system_prompt_generator(
+    recent_turns: list[dict[str, Any]],
+    generator: ChatOllama,
+) -> str:
+    """Build a system prompt by inferring user preferences from conversation history."""
+    if not recent_turns:
+        return _GENERIC_SYSTEM_PROMPT
+
+    history_block = _format_history_block(recent_turns)
+    prompt = _HISTORY_BUILDER_PROMPT_TEMPLATE.format(history_block=history_block)
+    try:
+        system_prompt = generator.invoke(prompt).content.strip()
+        return system_prompt or _GENERIC_SYSTEM_PROMPT
+    except Exception:
+        logger.warning("History-based system prompt generation failed.", exc_info=True)
+        return _GENERIC_SYSTEM_PROMPT
+
 
 # ---------------------------------------------------------------------------
 # EMG memory graph (minimal v0: insert-only, flat list, embedding top-k)
@@ -1298,6 +1346,68 @@ def run_mem0g_method(
     return warmup_details, eval_turn
 
 
+def execute_turn_history(
+    query: str,
+    *,
+    history_path: str,
+    system_prompt_llm: ChatOllama,
+    answer_gen: OllamaGenerator,
+    vector_store: FAISS,
+) -> TurnResult:
+    """Run one turn using conversation history only — no persona file or memory graph."""
+    history_for_prompt = conversation_history.recent(
+        history_path, HISTORY_SYSTEM_PROMPT_WINDOW
+    )
+    system_prompt = history_system_prompt_generator(history_for_prompt, system_prompt_llm)
+    retrieved_docs = vector_store.similarity_search(query, k=TOP_K)
+    answer_history = conversation_history.recent(history_path, ANSWER_WINDOW)
+    prompt = build_personalized_prompt(query, retrieved_docs, answer_history)
+    response = query_model(system_prompt, prompt, answer_gen)
+    conversation_history.append(history_path, query, response)
+    return TurnResult(
+        response=response,
+        system_prompt=system_prompt,
+        retrieved_docs=retrieved_docs,
+        personalization_state={
+            "history_turn_count": len(history_for_prompt),
+            "history_used_for_prompt": [
+                {"query": t.get("query", ""), "response": t.get("response", "")}
+                for t in history_for_prompt
+            ],
+        },
+    )
+
+
+def run_history_method(
+    warmup_questions: list[str],
+    eval_item: DatasetItem,
+    *,
+    system_prompt_llm: ChatOllama,
+    answer_gen: OllamaGenerator,
+    vector_store: FAISS,
+) -> tuple[list[dict[str, Any]], TurnResult]:
+    conversation_history.clear(HISTORY_PATH)
+    warmup_details: list[dict[str, Any]] = []
+    for warmup_index, question in enumerate(warmup_questions):
+        turn = execute_turn_history(
+            question,
+            history_path=HISTORY_PATH,
+            system_prompt_llm=system_prompt_llm,
+            answer_gen=answer_gen,
+            vector_store=vector_store,
+        )
+        warmup_details.append(_warmup_turn_to_dict(warmup_index, question, turn))
+
+    eval_turn = execute_turn_history(
+        eval_item.question,
+        history_path=HISTORY_PATH,
+        system_prompt_llm=system_prompt_llm,
+        answer_gen=answer_gen,
+        vector_store=vector_store,
+    )
+    return warmup_details, eval_turn
+
+
 def _gold_evidence(item: DatasetItem) -> list[dict[str, Any]] | None:
     if item.gold_evidence is None:
         return None
@@ -1317,6 +1427,8 @@ def write_comparison(
     emg_eval: TurnResult,
     mem0g_warmup: list[dict[str, Any]],
     mem0g_eval: TurnResult,
+    history_warmup: list[dict[str, Any]],
+    history_eval: TurnResult,
     baseline_runs: list[dict[str, Any]],
 ) -> str:
     os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -1331,10 +1443,12 @@ def write_comparison(
         "persona_refined_draft_system_prompt": persona_refined_eval.system_prompt_draft,
         "emg_system_prompt": emg_eval.system_prompt,
         "mem0g_system_prompt": mem0g_eval.system_prompt,
+        "history_system_prompt": history_eval.system_prompt,
         "persona_method_answer": persona_eval.response,
         "persona_refined_method_answer": persona_refined_eval.response,
         "emg_method_answer": emg_eval.response,
         "mem0g_method_answer": mem0g_eval.response,
+        "history_method_answer": history_eval.response,
         "baseline_runs": baseline_runs,
         "final_persona": persona_eval.personalization_state,
         "final_persona_refined": persona_refined_eval.personalization_state,
@@ -1342,12 +1456,16 @@ def write_comparison(
         "final_mem0g_graph": mem0g_eval.personalization_state,
         "emg_memories_used_for_prompt": emg_eval.memories_selected,
         "mem0g_triplets_used_for_prompt": mem0g_eval.triplets_selected,
+        "history_used_for_prompt": history_eval.personalization_state.get(
+            "history_used_for_prompt"
+        ),
         "target_index": target_index,
         "warmup_questions": warmup_questions,
         "persona_warmup_runs": persona_warmup,
         "persona_refined_warmup_runs": persona_refined_warmup,
         "emg_warmup_runs": emg_warmup,
         "mem0g_warmup_runs": mem0g_warmup,
+        "history_warmup_runs": history_warmup,
         "retrieved_chunks": [doc.page_content for doc in persona_eval.retrieved_docs],
         "question_id": eval_item.id,
         "gold_titles": eval_item.gold_titles,
@@ -1362,6 +1480,7 @@ def write_comparison(
             "mem0g_entity_merge_threshold": MEM0G_ENTITY_MERGE_THRESHOLD,
             "answer_window": ANSWER_WINDOW,
             "persona_update_window": PERSONA_UPDATE_WINDOW,
+            "history_system_prompt_window": HISTORY_SYSTEM_PROMPT_WINDOW,
         },
     }
 
@@ -1439,6 +1558,14 @@ def main() -> None:
         vector_store=vector_store,
     )
 
+    history_warmup, history_eval = run_history_method(
+        WARMUP_QUESTIONS,
+        eval_item,
+        system_prompt_llm=system_prompt_llm,
+        answer_gen=answer_gen,
+        vector_store=vector_store,
+    )
+
     baseline_runs = run_baseline_prompts(
         eval_item,
         BASELINE_PROMPTS,
@@ -1458,6 +1585,8 @@ def main() -> None:
         emg_eval=emg_eval,
         mem0g_warmup=mem0g_warmup,
         mem0g_eval=mem0g_eval,
+        history_warmup=history_warmup,
+        history_eval=history_eval,
         baseline_runs=baseline_runs,
     )
     print(f"Persona system prompt:\n{persona_eval.system_prompt}\n")
@@ -1467,6 +1596,8 @@ def main() -> None:
     print(f"EMG memories used: {emg_eval.memories_selected}\n")
     print(f"Mem0g system prompt:\n{mem0g_eval.system_prompt}\n")
     print(f"Mem0g triplets used: {mem0g_eval.triplets_selected}\n")
+    print(f"History system prompt:\n{history_eval.system_prompt}\n")
+    print(f"History turns used for prompt: {history_eval.personalization_state.get('history_turn_count')}\n")
     for baseline in baseline_runs:
         print(f"Baseline [{baseline['name']}] answer:\n{baseline['answer']}\n")
     print(f"Comparison written to {output_path}")
