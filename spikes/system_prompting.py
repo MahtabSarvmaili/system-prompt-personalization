@@ -7,10 +7,13 @@ Methods:
 - **mem0g**: entity–relation graph (Mem0g-style) + merge/conflict handling + subgraph retrieval
 - **history**: conversation history only — LLM infers preferences when crafting the system prompt (no persona file)
 - **baselines**: fixed system prompts (generic, finance report, silly) on the same eval question
+
+Use --vllm run with a local vLLM server for faster generation and better error handling (e.g. thinking mode fallback).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import math
@@ -23,11 +26,13 @@ from typing import Any
 from core.logging_utils import configure_logging
 from core.schemas import DatasetItem
 from data.financebench_loader import FinanceBenchLoader
+from generation.base_generator import BaseGenerator
 from generation.ollama_generator import OllamaGenerator
 from generation.prompt_builder import build_personalized_prompt
+from generation.vllm_generator import VllmGenerator
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_ollama import OllamaEmbeddings
 from persona import conversation_history, persona_store
 from persona.persona_extractor import (
     _EXTRACTION_PROMPT_TEMPLATE,
@@ -179,7 +184,7 @@ Return ONLY the system prompt text, with no preamble or quotes.
 
 def history_system_prompt_generator(
     recent_turns: list[dict[str, Any]],
-    generator: ChatOllama,
+    generator: BaseGenerator,
 ) -> str:
     """Build a system prompt by inferring user preferences from conversation history."""
     if not recent_turns:
@@ -388,7 +393,7 @@ def extract_persona_update_logged(
     recent_turns: list[dict[str, Any]],
     query: str,
     response: str,
-    generator: OllamaGenerator,
+    generator: BaseGenerator,
 ) -> dict[str, Any]:
     """Like persona.extract_update but logs the raw LLM response for debugging."""
     prompt = _EXTRACTION_PROMPT_TEMPLATE.format(
@@ -425,7 +430,7 @@ def extract_memories(
     recent_turns: list[dict[str, Any]],
     query: str,
     response: str,
-    generator: OllamaGenerator,
+    generator: BaseGenerator,
 ) -> list[str]:
     prompt = _EMG_EXTRACTION_PROMPT.format(
         memory_block=graph.summary_block(),
@@ -486,7 +491,7 @@ def retrieve_memories(
 
 def emg_system_prompt_generator(
     selected: list[MemoryNode],
-    generator: ChatOllama,
+    generator: BaseGenerator,
 ) -> str:
     """Generate a system prompt from query-relevant memories (parallel to persona path)."""
     if not selected:
@@ -740,7 +745,7 @@ def extract_mem0g_triplets(
     recent_turns: list[dict[str, Any]],
     query: str,
     response: str,
-    generator: OllamaGenerator,
+    generator: BaseGenerator,
 ) -> tuple[list[str], list[dict[str, str]]]:
     prompt = _MEM0G_EXTRACTION_PROMPT.format(
         graph_block=graph.summary_block(),
@@ -907,7 +912,7 @@ def format_mem0g_subgraph(graph: KnowledgeGraph, triplets: list[Triplet]) -> str
 def mem0g_system_prompt_generator(
     graph: KnowledgeGraph,
     triplets: list[Triplet],
-    generator: ChatOllama,
+    generator: BaseGenerator,
 ) -> str:
     if not triplets:
         return _GENERIC_SYSTEM_PROMPT
@@ -940,7 +945,7 @@ class TurnResult:
     triplets_invalidated: list[str] | None = None
 
 
-def persona_system_prompt_generator(profile: PersonaProfile, generator: ChatOllama) -> str:
+def persona_system_prompt_generator(profile: PersonaProfile, generator: BaseGenerator) -> str:
     if profile.is_empty():
         return _GENERIC_SYSTEM_PROMPT
 
@@ -955,7 +960,7 @@ def persona_system_prompt_generator(profile: PersonaProfile, generator: ChatOlla
 def refine_persona_system_prompt(
     draft: str,
     profile: PersonaProfile,
-    generator: ChatOllama,
+    generator: BaseGenerator,
 ) -> str:
     """Improve a draft persona system prompt using RAG best-practice guidance."""
     if profile.is_empty() or draft == _GENERIC_SYSTEM_PROMPT:
@@ -977,7 +982,7 @@ def refine_persona_system_prompt(
         return draft
 
 
-def query_model(system_prompt: str, query: str, generator: OllamaGenerator) -> str:
+def query_model(system_prompt: str, query: str, generator: BaseGenerator) -> str:
     return generator.generate(query, system_prompt=system_prompt).strip()
 
 
@@ -985,7 +990,7 @@ def execute_baseline_turn(
     query: str,
     system_prompt: str,
     *,
-    answer_gen: OllamaGenerator,
+    answer_gen: BaseGenerator,
     vector_store: FAISS,
 ) -> TurnResult:
     """Run a single eval turn with a fixed system prompt and no conversation history."""
@@ -1004,7 +1009,7 @@ def run_baseline_prompts(
     eval_item: DatasetItem,
     baselines: list[BaselinePrompt],
     *,
-    answer_gen: OllamaGenerator,
+    answer_gen: BaseGenerator,
     vector_store: FAISS,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
@@ -1029,9 +1034,9 @@ def execute_turn_persona(
     *,
     history_path: str,
     persona_path: str,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    persona_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    persona_update_gen: BaseGenerator,
     vector_store: FAISS,
     refine_system_prompt: bool = False,
 ) -> TurnResult:
@@ -1071,9 +1076,9 @@ def execute_turn_emg(
     *,
     history_path: str,
     emg_path: str,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    memory_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    memory_update_gen: BaseGenerator,
     embeddings: OllamaEmbeddings,
     vector_store: FAISS,
 ) -> TurnResult:
@@ -1130,9 +1135,9 @@ def execute_turn_mem0g(
     *,
     history_path: str,
     mem0g_path: str,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    memory_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    memory_update_gen: BaseGenerator,
     embeddings: OllamaEmbeddings,
     vector_store: FAISS,
 ) -> TurnResult:
@@ -1178,9 +1183,9 @@ def run_persona_method(
     warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    persona_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    persona_update_gen: BaseGenerator,
     vector_store: FAISS,
 ) -> tuple[list[dict[str, Any]], TurnResult]:
     persona_store.reset(PERSONA_PATH)
@@ -1219,9 +1224,9 @@ def run_persona_refined_method(
     warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    persona_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    persona_update_gen: BaseGenerator,
     vector_store: FAISS,
 ) -> tuple[list[dict[str, Any]], TurnResult]:
     persona_store.reset(PERSONA_REFINED_PATH)
@@ -1262,9 +1267,9 @@ def run_emg_method(
     warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    memory_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    memory_update_gen: BaseGenerator,
     embeddings: OllamaEmbeddings,
     vector_store: FAISS,
 ) -> tuple[list[dict[str, Any]], TurnResult]:
@@ -1306,9 +1311,9 @@ def run_mem0g_method(
     warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
-    memory_update_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
+    memory_update_gen: BaseGenerator,
     embeddings: OllamaEmbeddings,
     vector_store: FAISS,
 ) -> tuple[list[dict[str, Any]], TurnResult]:
@@ -1350,8 +1355,8 @@ def execute_turn_history(
     query: str,
     *,
     history_path: str,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
     vector_store: FAISS,
 ) -> TurnResult:
     """Run one turn using conversation history only — no persona file or memory graph."""
@@ -1382,8 +1387,8 @@ def run_history_method(
     warmup_questions: list[str],
     eval_item: DatasetItem,
     *,
-    system_prompt_llm: ChatOllama,
-    answer_gen: OllamaGenerator,
+    system_prompt_llm: BaseGenerator,
+    answer_gen: BaseGenerator,
     vector_store: FAISS,
 ) -> tuple[list[dict[str, Any]], TurnResult]:
     conversation_history.clear(HISTORY_PATH)
@@ -1494,7 +1499,66 @@ def write_comparison(
     return output_path
 
 
+@dataclass(frozen=True)
+class LlmBackends:
+    system_prompt_llm: BaseGenerator
+    answer_gen: BaseGenerator
+    persona_update_gen: BaseGenerator
+    memory_update_gen: BaseGenerator
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Compare system-prompt personalization methods on FinanceBench.",
+    )
+    parser.add_argument(
+        "--vllm",
+        action="store_true",
+        help=(
+            "Use Qwen3.5-4B via vLLM REST API instead of Ollama for LLM calls "
+            "(embeddings still use Ollama)."
+        ),
+    )
+    parser.add_argument(
+        "--vllm-base-url",
+        default="http://localhost:8000",
+        help="vLLM server root URL (default: http://localhost:8000).",
+    )
+    parser.add_argument(
+        "--vllm-model",
+        default="Qwen/Qwen3.5-4B",
+        help="Model name as registered with the vLLM server (default: Qwen/Qwen3.5-4B).",
+    )
+    return parser.parse_args()
+
+
+def create_llm_backends(args: argparse.Namespace) -> LlmBackends:
+    if args.vllm:
+        logger.info(
+            "Using vLLM backend: model=%s base_url=%s",
+            args.vllm_model,
+            args.vllm_base_url,
+        )
+        common = {"model_name": args.vllm_model, "base_url": args.vllm_base_url}
+        return LlmBackends(
+            system_prompt_llm=VllmGenerator(**common, think=False),
+            answer_gen=VllmGenerator(**common, think=True),
+            persona_update_gen=VllmGenerator(**common, think=False),
+            memory_update_gen=VllmGenerator(**common, think=False),
+        )
+
+    logger.info("Using Ollama backend: model=qwen3.5")
+    return LlmBackends(
+        system_prompt_llm=OllamaGenerator("qwen3.5", think=False),
+        answer_gen=OllamaGenerator("qwen3.5", think=True),
+        persona_update_gen=OllamaGenerator("qwen3.5", think=False),
+        memory_update_gen=OllamaGenerator("qwen3.5", think=False),
+    )
+
+
 def main() -> None:
+    args = parse_args()
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -1512,10 +1576,11 @@ def main() -> None:
         allow_dangerous_deserialization=True,
     )
 
-    system_prompt_llm = ChatOllama(model="qwen3.5", reasoning=False)
-    answer_gen = OllamaGenerator("qwen3.5", think=True)
-    persona_update_gen = OllamaGenerator("qwen3.5", think=False)
-    memory_update_gen = OllamaGenerator("qwen3.5", think=False)
+    llms = create_llm_backends(args)
+    system_prompt_llm = llms.system_prompt_llm
+    answer_gen = llms.answer_gen
+    persona_update_gen = llms.persona_update_gen
+    memory_update_gen = llms.memory_update_gen
 
     print(f"Warmup turns: {len(WARMUP_QUESTIONS)}  Target index: {TARGET_INDEX}")
     print(f"Eval question: {eval_item.question}\n")

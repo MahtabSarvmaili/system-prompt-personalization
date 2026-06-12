@@ -1,6 +1,12 @@
 """Abstract base class for text generation."""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class InvokeResult:
+    content: str
 
 
 class BaseGenerator(ABC):
@@ -16,3 +22,7 @@ class BaseGenerator(ABC):
                 backends that support system messages (e.g. ChatOllama) will
                 deliver it as a system message preceding the user prompt.
         """
+
+    def invoke(self, prompt: str) -> InvokeResult:
+        """Single-turn completion with no system message (LangChain-style API)."""
+        return InvokeResult(content=self.generate(prompt))
