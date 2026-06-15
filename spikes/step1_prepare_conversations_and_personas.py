@@ -17,6 +17,10 @@ from typing import Any
 try:
     from spikes.answer_similarity import extract_reference_answers, score_generated_answers
     from spikes.freeform_persona_extractor import build_persona_from_history
+    from spikes.graph_persona_extractor import (
+        build_emg_from_history,
+        build_mem0g_from_history,
+    )
     from spikes.persona_extractor import Generator, build_profile_from_history
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
@@ -28,6 +32,10 @@ try:
 except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
     from answer_similarity import extract_reference_answers, score_generated_answers  # type: ignore
     from freeform_persona_extractor import build_persona_from_history  # type: ignore
+    from graph_persona_extractor import (  # type: ignore
+        build_emg_from_history,
+        build_mem0g_from_history,
+    )
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
@@ -112,16 +120,20 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, str]]:
 def generate_personas(
     conversation_history: list[dict[str, str]],
     generator: Generator,
-) -> tuple[dict[str, Any], str]:
-    """Generate both persona representations from the same history."""
+) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]:
+    """Generate all spike persona representations from the same history."""
     structured = build_profile_from_history(conversation_history, generator)
     freeform = build_persona_from_history(conversation_history, generator)
-    return structured.to_dict(), freeform.markdown
+    emg = build_emg_from_history(conversation_history, generator)
+    mem0g = build_mem0g_from_history(conversation_history, generator)
+    return structured.to_dict(), freeform.markdown, emg.to_dict(), mem0g.to_dict()
 
 
 def generate_system_prompts(
     structured_persona: dict[str, Any],
     freeform_persona: str,
+    emg_persona: dict[str, Any],
+    mem0g_persona: dict[str, Any],
     conversation_history: list[dict[str, str]],
     generator: Generator,
 ) -> dict[str, str]:
@@ -131,6 +143,8 @@ def generate_system_prompts(
         for name, field in structured_persona.items()
         if name != "_meta" and field.get("value") not in (None, "", [])
     }
+    emg_evidence = format_emg_evidence(emg_persona)
+    mem0g_evidence = format_mem0g_evidence(mem0g_persona)
     return {
         "static": static_system_prompt(),
         "structured_persona": personalized_system_prompt(
@@ -151,7 +165,55 @@ def generate_system_prompts(
             conversation_history,
             generator,
         ),
+        "emg_persona": freeform_personalized_system_prompt(
+            emg_evidence,
+            generator,
+        ),
+        "emg_persona_and_history": freeform_personalized_history_system_prompt(
+            emg_evidence,
+            conversation_history,
+            generator,
+        ),
+        "mem0g_persona": freeform_personalized_system_prompt(
+            mem0g_evidence,
+            generator,
+        ),
+        "mem0g_persona_and_history": freeform_personalized_history_system_prompt(
+            mem0g_evidence,
+            conversation_history,
+            generator,
+        ),
     }
+
+
+def format_emg_evidence(emg_persona: dict[str, Any]) -> str:
+    """Format EMG memory nodes as persona evidence for prompt generation."""
+    memories = emg_persona.get("memories", [])
+    lines = [
+        f"- {memory.get('text', '').strip()}"
+        for memory in memories
+        if isinstance(memory, dict) and memory.get("text", "").strip()
+    ]
+    return "## EMG Memory Graph\n" + ("\n".join(lines) if lines else "(empty)")
+
+
+def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
+    """Format Mem0g triplets as persona evidence for prompt generation."""
+    entities = {
+        entity.get("id"): entity.get("name")
+        for entity in mem0g_persona.get("entities", [])
+        if isinstance(entity, dict)
+    }
+    lines = []
+    for triplet in mem0g_persona.get("triplets", []):
+        if not isinstance(triplet, dict):
+            continue
+        source = entities.get(triplet.get("source_id"))
+        destination = entities.get(triplet.get("dest_id"))
+        relation = triplet.get("relation")
+        if source and relation and destination:
+            lines.append(f"- ({source}) --[{relation}]--> ({destination})")
+    return "## Mem0g Knowledge Graph\n" + ("\n".join(lines) if lines else "(empty)")
 
 
 def create_answer_record(
@@ -192,13 +254,28 @@ def run_example(
     conversation_index: int,
     generator: Generator,
     embedder: Any,
-) -> tuple[list[dict[str, str]], dict[str, Any], str, dict[str, str], dict[str, Any]]:
+) -> tuple[
+    list[dict[str, str]],
+    dict[str, Any],
+    str,
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, str],
+    dict[str, Any],
+]:
     """Generate personas, system prompts, and answer comparisons for one conversation."""
     conversations = load_fiqa_conversations(input_path)
     conversation = conversations[conversation_index]
     history = to_extractor_history(conversation)
-    structured, freeform = generate_personas(history, generator)
-    system_prompts = generate_system_prompts(structured, freeform, history, generator)
+    structured, freeform, emg, mem0g = generate_personas(history, generator)
+    system_prompts = generate_system_prompts(
+        structured,
+        freeform,
+        emg,
+        mem0g,
+        history,
+        generator,
+    )
     answer_record = create_answer_record(
         conversation,
         history,
@@ -206,13 +283,15 @@ def run_example(
         generator,
         embedder,
     )
-    return history, structured, freeform, system_prompts, answer_record
+    return history, structured, freeform, emg, mem0g, system_prompts, answer_record
 
 
 def build_example_results(
     history: list[dict[str, str]],
     structured_persona: dict[str, Any],
     freeform_persona: str,
+    emg_persona: dict[str, Any],
+    mem0g_persona: dict[str, Any],
     system_prompts: dict[str, str],
     answer_record: dict[str, Any],
     *,
@@ -230,6 +309,8 @@ def build_example_results(
         "conversation_history": history,
         "structured_persona": structured_persona,
         "freeform_persona": freeform_persona,
+        "emg_persona": emg_persona,
+        "mem0g_persona": mem0g_persona,
         "system_prompts": system_prompts,
         "answer_comparison": answer_record,
         "config": {
@@ -318,16 +399,21 @@ def main() -> None:
     embedding_base_url = args.embedding_base_url or args.base_url
     generator = build_generator(args.model, args.base_url, think=args.think)
     embedder = build_embedder(args.embedding_model, embedding_base_url)
-    history, structured, freeform, system_prompts, answer_record = run_example(
-        args.input,
-        args.conversation_index,
-        generator,
-        embedder,
-    )
+    (
+        history,
+        structured,
+        freeform,
+        emg,
+        mem0g,
+        system_prompts,
+        answer_record,
+    ) = run_example(args.input, args.conversation_index, generator, embedder)
     output = build_example_results(
         history,
         structured,
         freeform,
+        emg,
+        mem0g,
         system_prompts,
         answer_record,
         conversation_index=args.conversation_index,
