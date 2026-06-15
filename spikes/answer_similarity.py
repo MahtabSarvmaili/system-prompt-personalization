@@ -132,10 +132,10 @@ def score_generated_answers(
                 "answer": generated_answer,
                 "similarity_to_golden": similarity_to_golden,
                 "surpasses_hallucinated": (
-                    similarity_to_golden > hallucinated_similarity
+                    similarity_to_golden > golden_to_hallucinated_similarity
                 ),
                 "surpasses_reference": (
-                    similarity_to_golden > reference_similarity
+                    similarity_to_golden > golden_to_reference_similarity
                 ),
             }
 
