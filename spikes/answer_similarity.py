@@ -143,7 +143,6 @@ def score_generated_answers(
             **reference,
             "golden_to_reference_similarity": golden_to_reference_similarity,
             "golden_to_hallucinated_similarity": golden_to_hallucinated_similarity,
-            "reference_similarity": reference_similarity,
             "generated_answer_scores": prompt_scores,
         })
 
