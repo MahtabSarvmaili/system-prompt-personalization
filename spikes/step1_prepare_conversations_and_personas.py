@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import datetime
 from pathlib import Path
 import sys
 from typing import Any
@@ -38,6 +39,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
 DEFAULT_INPUT = Path("spikes/mtrag-reference.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_BASE_URL = "http://0.0.0.0:8000"
+RESULTS_DIR = Path("spikes/results")
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -182,31 +184,51 @@ def run_example(
     return history, structured, freeform, system_prompts, answer_record
 
 
-def print_example(
+def build_example_results(
     history: list[dict[str, str]],
     structured_persona: dict[str, Any],
     freeform_persona: str,
     system_prompts: dict[str, str],
     answer_record: dict[str, Any],
-) -> None:
-    print("\n=== Conversation History ===")
-    print(json.dumps(history, indent=2, ensure_ascii=False))
-    print("\n=== Structured Persona ===")
-    print(json.dumps(structured_persona, indent=2, ensure_ascii=False))
-    print("\n=== Free-Form Persona ===")
-    print(freeform_persona or "(empty persona)")
-    print("\n=== Static System Prompt ===")
-    print(system_prompts["static"])
-    print("\n=== Structured Persona System Prompt ===")
-    print(system_prompts["structured_persona"])
-    print("\n=== Structured Persona + History System Prompt ===")
-    print(system_prompts["structured_persona_and_history"])
-    print("\n=== Free-Form Persona System Prompt ===")
-    print(system_prompts["freeform_persona"])
-    print("\n=== Free-Form Persona + History System Prompt ===")
-    print(system_prompts["freeform_persona_and_history"])
-    print("\n=== Answer Comparison Record ===")
-    print(json.dumps(answer_record, indent=2, ensure_ascii=False))
+    *,
+    conversation_index: int,
+    input_path: Path,
+    model: str,
+    base_url: str,
+    think: bool,
+) -> dict[str, Any]:
+    """Build the JSON-serializable record produced by the step-1 example run."""
+    return {
+        "conversation_index": conversation_index,
+        "conversation_history": history,
+        "structured_persona": structured_persona,
+        "freeform_persona": freeform_persona,
+        "system_prompts": system_prompts,
+        "answer_comparison": answer_record,
+        "config": {
+            "input": str(input_path),
+            "model": model,
+            "base_url": base_url,
+            "think": think,
+        },
+    }
+
+
+def write_results(output: dict[str, Any]) -> Path:
+    """Write example results to a timestamped file and spikes/results/results.json."""
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    output_path = RESULTS_DIR / f"results_{timestamp}.json"
+
+    for path in (output_path, RESULTS_DIR / "results.json"):
+        with path.open("w", encoding="utf-8") as handle:
+            json.dump(output, handle, indent=2, ensure_ascii=False)
+
+    return output_path
+
+
+def print_example(output: dict[str, Any]) -> None:
+    print(json.dumps(output, indent=2, ensure_ascii=False))
 
 
 def build_generator(model: str, base_url: str, *, think: bool = False) -> Generator:
@@ -247,12 +269,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    result = run_example(
+    history, structured, freeform, system_prompts, answer_record = run_example(
         args.input,
         args.conversation_index,
         build_generator(args.model, args.base_url, think=args.think),
     )
-    print_example(*result)
+    output = build_example_results(
+        history,
+        structured,
+        freeform,
+        system_prompts,
+        answer_record,
+        conversation_index=args.conversation_index,
+        input_path=args.input,
+        model=args.model,
+        base_url=args.base_url,
+        think=args.think,
+    )
+    output_path = write_results(output)
+    print_example(output)
+    print(f"\nResults written to {output_path}")
 
 
 if __name__ == "__main__":
