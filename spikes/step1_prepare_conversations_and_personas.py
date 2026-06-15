@@ -1,0 +1,259 @@
+"""Generate structured and free-form personas from one MTRAG FiQA conversation.
+
+Example:
+
+    PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+try:
+    from spikes.freeform_persona_extractor import build_persona_from_history
+    from spikes.persona_extractor import Generator, build_profile_from_history
+    from spikes.system_prompt_generator import (
+        freeform_personalized_history_system_prompt,
+        freeform_personalized_system_prompt,
+        personalized_history_system_prompt,
+        personalized_system_prompt,
+        static_system_prompt,
+    )
+except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
+    from freeform_persona_extractor import build_persona_from_history  # type: ignore
+    from persona_extractor import Generator, build_profile_from_history  # type: ignore
+    from system_prompt_generator import (  # type: ignore
+        freeform_personalized_history_system_prompt,
+        freeform_personalized_system_prompt,
+        personalized_history_system_prompt,
+        personalized_system_prompt,
+        static_system_prompt,
+    )
+
+
+DEFAULT_INPUT = Path("spikes/mtrag-reference.jsonl")
+DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
+DEFAULT_BASE_URL = "http://0.0.0.0:8000"
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read JSON objects from a JSONL file."""
+    with path.open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def load_fiqa_conversations(path: Path) -> list[dict[str, Any]]:
+    """Load the most complete snapshot of each MTRAG FiQA conversation."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for record in read_jsonl(path):
+        collection = str(record.get("Collection", record.get("collection", "")))
+        if "fiqa" in collection.lower():
+            grouped.setdefault(str(record["conversation_id"]), []).append(record)
+
+    return [
+        build_conversation(conversation_id, records)
+        for conversation_id, records in sorted(grouped.items())
+    ]
+
+
+def build_conversation(
+    conversation_id: str,
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build one conversation from its longest MTRAG task snapshot."""
+    snapshot = max(records, key=lambda record: len(record.get("input", [])))
+    turns = [simple_turn(turn) for turn in snapshot.get("input", [])]
+    turns.extend(simple_turn(turn) for turn in snapshot.get("targets", []))
+    return {"conversation_id": conversation_id, "turns": turns}
+
+
+def simple_turn(turn: dict[str, Any]) -> dict[str, str]:
+    return {
+        "speaker": str(turn.get("speaker", "")),
+        "text": str(turn.get("text", "")),
+    }
+
+
+def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, str]]:
+    """Pair MTRAG user and agent messages for the persona extractors."""
+    history: list[dict[str, str]] = []
+    query = ""
+
+    for turn in conversation["turns"]:
+        speaker = turn["speaker"].lower()
+        text = turn["text"].strip()
+        if speaker == "user":
+            query = text
+        elif speaker in {"agent", "assistant"} and query:
+            history.append({
+                "turn_id": str(len(history) + 1),
+                "query": query,
+                "response": text,
+            })
+            query = ""
+    return history
+
+
+def generate_personas(
+    conversation_history: list[dict[str, str]],
+    generator: Generator,
+) -> tuple[dict[str, Any], str]:
+    """Generate both persona representations from the same history."""
+    structured = build_profile_from_history(conversation_history, generator)
+    freeform = build_persona_from_history(conversation_history, generator)
+    return structured.to_dict(), freeform.markdown
+
+
+def generate_system_prompts(
+    structured_persona: dict[str, Any],
+    freeform_persona: str,
+    conversation_history: list[dict[str, str]],
+    generator: Generator,
+) -> dict[str, str]:
+    """Generate two system prompts for each persona representation."""
+    structured_values = {
+        name: field["value"]
+        for name, field in structured_persona.items()
+        if name != "_meta" and field.get("value") not in (None, "", [])
+    }
+    return {
+        "static": static_system_prompt(),
+        "structured_persona": personalized_system_prompt(
+            structured_values,
+            generator,
+        ),
+        "structured_persona_and_history": personalized_history_system_prompt(
+            structured_values,
+            conversation_history,
+            generator,
+        ),
+        "freeform_persona": freeform_personalized_system_prompt(
+            freeform_persona,
+            generator,
+        ),
+        "freeform_persona_and_history": freeform_personalized_history_system_prompt(
+            freeform_persona,
+            conversation_history,
+            generator,
+        ),
+    }
+
+
+def create_answer_record(
+    conversation: dict[str, Any],
+    conversation_history: list[dict[str, str]],
+    system_prompts: dict[str, str],
+    generator: Generator,
+) -> dict[str, Any]:
+    """Generate answers to every conversation question under each system prompt."""
+    questions = [turn["query"] for turn in conversation_history]
+    answers = [turn["response"] for turn in conversation_history]
+    generated_answers = {
+        name: [
+            generator.generate(question, system_prompt=system_prompt)
+            for question in questions
+        ]
+        for name, system_prompt in system_prompts.items()
+    }
+    return {
+        "conversation": conversation,
+        "questions": questions,
+        "answers": answers,
+        "generated_answers": generated_answers,
+    }
+
+
+def run_example(
+    input_path: Path,
+    conversation_index: int,
+    generator: Generator,
+) -> tuple[list[dict[str, str]], dict[str, Any], str, dict[str, str], dict[str, Any]]:
+    """Generate personas, system prompts, and answer comparisons for one conversation."""
+    conversations = load_fiqa_conversations(input_path)
+    conversation = conversations[conversation_index]
+    history = to_extractor_history(conversation)
+    structured, freeform = generate_personas(history, generator)
+    system_prompts = generate_system_prompts(structured, freeform, history, generator)
+    answer_record = create_answer_record(conversation, history, system_prompts, generator)
+    return history, structured, freeform, system_prompts, answer_record
+
+
+def print_example(
+    history: list[dict[str, str]],
+    structured_persona: dict[str, Any],
+    freeform_persona: str,
+    system_prompts: dict[str, str],
+    answer_record: dict[str, Any],
+) -> None:
+    print("\n=== Conversation History ===")
+    print(json.dumps(history, indent=2, ensure_ascii=False))
+    print("\n=== Structured Persona ===")
+    print(json.dumps(structured_persona, indent=2, ensure_ascii=False))
+    print("\n=== Free-Form Persona ===")
+    print(freeform_persona or "(empty persona)")
+    print("\n=== Static System Prompt ===")
+    print(system_prompts["static"])
+    print("\n=== Structured Persona System Prompt ===")
+    print(system_prompts["structured_persona"])
+    print("\n=== Structured Persona + History System Prompt ===")
+    print(system_prompts["structured_persona_and_history"])
+    print("\n=== Free-Form Persona System Prompt ===")
+    print(system_prompts["freeform_persona"])
+    print("\n=== Free-Form Persona + History System Prompt ===")
+    print(system_prompts["freeform_persona_and_history"])
+    print("\n=== Answer Comparison Record ===")
+    print(json.dumps(answer_record, indent=2, ensure_ascii=False))
+
+
+def build_generator(model: str, base_url: str, *, think: bool = False) -> Generator:
+    """Create the vLLM generator used by this research spike.
+
+    Pass ``think=True`` to enable chain-of-thought for Qwen3-style reasoning
+    models.  The thinking block is stripped automatically by VllmGenerator, so
+    the persona extractor and system-prompt generator only see the final answer.
+    """
+    src_path = str(Path(__file__).resolve().parents[1] / "src")
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+
+    from generation.vllm_generator import VllmGenerator
+
+    return VllmGenerator(model, base_url=base_url, think=think)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Generate two personas from one MTRAG FiQA conversation."
+    )
+    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("--conversation-index", type=int, default=0)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument(
+        "--think",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable chain-of-thought for reasoning models (Qwen3, DeepSeek-R1, etc.). "
+            "The <think> block is stripped automatically; only the final answer is used."
+        ),
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    result = run_example(
+        args.input,
+        args.conversation_index,
+        build_generator(args.model, args.base_url, think=args.think),
+    )
+    print_example(*result)
+
+
+if __name__ == "__main__":
+    main()

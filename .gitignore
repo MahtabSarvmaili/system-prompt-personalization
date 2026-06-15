@@ -203,3 +203,5 @@ spikes/emg/
 spikes/results/
 spikes/mem0g/
 spikes/profile_conditioning_runs/
+spikes/step1_output/
+spikes/history/
