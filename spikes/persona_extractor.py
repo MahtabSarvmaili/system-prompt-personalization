@@ -53,6 +53,7 @@ Rules:
 - Return the complete best value for the target field, not an incremental fragment.
 - Use a string for scalar fields and a list of strings for list fields.
 - If the conversation does not support this field, return a null value.
+- Do not use smart quotes or any formatting in your response.
 
 Return ONLY JSON:
 {{

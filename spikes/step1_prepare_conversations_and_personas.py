@@ -15,6 +15,7 @@ import sys
 from typing import Any
 
 try:
+    from spikes.answer_similarity import extract_reference_answers, score_generated_answers
     from spikes.freeform_persona_extractor import build_persona_from_history
     from spikes.persona_extractor import Generator, build_profile_from_history
     from spikes.system_prompt_generator import (
@@ -25,6 +26,7 @@ try:
         static_system_prompt,
     )
 except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
+    from answer_similarity import extract_reference_answers, score_generated_answers  # type: ignore
     from freeform_persona_extractor import build_persona_from_history  # type: ignore
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
     from system_prompt_generator import (  # type: ignore
@@ -38,7 +40,9 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
 
 DEFAULT_INPUT = Path("spikes/mtrag-reference.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
-DEFAULT_BASE_URL = "http://0.0.0.0:8000"
+DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+DEFAULT_EMBEDDING_BASE_URL = "http://0.0.0.0:8001"
 RESULTS_DIR = Path("spikes/results")
 
 
@@ -155,8 +159,9 @@ def create_answer_record(
     conversation_history: list[dict[str, str]],
     system_prompts: dict[str, str],
     generator: Generator,
+    embedder: Any,
 ) -> dict[str, Any]:
-    """Generate answers to every conversation question under each system prompt."""
+    """Generate answers and embedding-similarity scores for each turn."""
     questions = [turn["query"] for turn in conversation_history]
     answers = [turn["response"] for turn in conversation_history]
     generated_answers = {
@@ -166,11 +171,19 @@ def create_answer_record(
         ]
         for name, system_prompt in system_prompts.items()
     }
+    reference_answers = extract_reference_answers(conversation_history, generator)
+    turn_similarities = score_generated_answers(
+        reference_answers,
+        generated_answers,
+        embedder,
+    )
     return {
         "conversation": conversation,
         "questions": questions,
         "answers": answers,
         "generated_answers": generated_answers,
+        "reference_answers": reference_answers,
+        "turn_similarities": turn_similarities,
     }
 
 
@@ -178,6 +191,7 @@ def run_example(
     input_path: Path,
     conversation_index: int,
     generator: Generator,
+    embedder: Any,
 ) -> tuple[list[dict[str, str]], dict[str, Any], str, dict[str, str], dict[str, Any]]:
     """Generate personas, system prompts, and answer comparisons for one conversation."""
     conversations = load_fiqa_conversations(input_path)
@@ -185,7 +199,13 @@ def run_example(
     history = to_extractor_history(conversation)
     structured, freeform = generate_personas(history, generator)
     system_prompts = generate_system_prompts(structured, freeform, history, generator)
-    answer_record = create_answer_record(conversation, history, system_prompts, generator)
+    answer_record = create_answer_record(
+        conversation,
+        history,
+        system_prompts,
+        generator,
+        embedder,
+    )
     return history, structured, freeform, system_prompts, answer_record
 
 
@@ -201,6 +221,8 @@ def build_example_results(
     model: str,
     base_url: str,
     think: bool,
+    embedding_model: str,
+    embedding_base_url: str,
 ) -> dict[str, Any]:
     """Build the JSON-serializable record produced by the step-1 example run."""
     return {
@@ -215,6 +237,8 @@ def build_example_results(
             "model": model,
             "base_url": base_url,
             "think": think,
+            "embedding_model": embedding_model,
+            "embedding_base_url": embedding_base_url,
         },
     }
 
@@ -252,6 +276,17 @@ def build_generator(model: str, base_url: str, *, think: bool = False) -> Genera
     return VllmGenerator(model, base_url=base_url, think=think)
 
 
+def build_embedder(model: str, base_url: str) -> Any:
+    """Create the vLLM embedder used for answer-similarity scoring."""
+    src_path = str(Path(__file__).resolve().parents[1] / "src")
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+
+    from embeddings.vllm_embedder import VllmEmbedder
+
+    return VllmEmbedder(model, base_url=base_url)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Generate two personas from one MTRAG FiQA conversation."
@@ -259,7 +294,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--conversation-index", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
+    parser.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL)
+    parser.add_argument(
+        "--embedding-base-url",
+        default=DEFAULT_EMBEDDING_BASE_URL,
+        help="vLLM server root URL for embeddings (defaults to --base-url).",
+    )
     parser.add_argument(
         "--think",
         action="store_true",
@@ -274,10 +315,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    embedding_base_url = args.embedding_base_url or args.base_url
+    generator = build_generator(args.model, args.base_url, think=args.think)
+    embedder = build_embedder(args.embedding_model, embedding_base_url)
     history, structured, freeform, system_prompts, answer_record = run_example(
         args.input,
         args.conversation_index,
-        build_generator(args.model, args.base_url, think=args.think),
+        generator,
+        embedder,
     )
     output = build_example_results(
         history,
@@ -290,6 +335,8 @@ def main() -> None:
         model=args.model,
         base_url=args.base_url,
         think=args.think,
+        embedding_model=args.embedding_model,
+        embedding_base_url=embedding_base_url,
     )
     output_path = write_results(output)
     print_example(output)
