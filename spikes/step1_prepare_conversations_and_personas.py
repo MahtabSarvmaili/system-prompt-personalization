@@ -48,12 +48,17 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
+def is_answerable(record: dict[str, Any]) -> bool:
+    """Return whether an MTRAG record is labeled answerable."""
+    return record.get("Answerability") == ["ANSWERABLE"]
+
+
 def load_fiqa_conversations(path: Path) -> list[dict[str, Any]]:
-    """Load the most complete snapshot of each MTRAG FiQA conversation."""
+    """Load the most complete snapshot of each answerable MTRAG FiQA conversation."""
     grouped: dict[str, list[dict[str, Any]]] = {}
     for record in read_jsonl(path):
         collection = str(record.get("Collection", record.get("collection", "")))
-        if "fiqa" in collection.lower():
+        if "fiqa" in collection.lower() and is_answerable(record):
             grouped.setdefault(str(record["conversation_id"]), []).append(record)
 
     return [
