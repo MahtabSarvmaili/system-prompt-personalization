@@ -79,6 +79,7 @@ Rules:
 - Do not give equal ranks.
 - Do not reward confident wording if the factual content is wrong.
 - Penalize answers that are vague, evasive, unsupported, or contradict the golden answer.
+- Do not use smart quotes or any formatting in the response.
 
 Return ONLY a JSON object with this shape:
 {{
@@ -87,6 +88,50 @@ Return ONLY a JSON object with this shape:
     {{"name": "candidate_id", "rank": 2, "reason": "brief reason"}}
   ]
 }}
+"""
+
+_JUDGE_REPAIR_PROMPT = """\
+You are fixing a malformed JSON response from an answer-ranking evaluator.
+
+## Question
+{question}
+
+## Golden Answer
+{golden_answer}
+
+## Candidate Answers
+{candidate_answers}
+
+## Parse Error
+{parse_error}
+
+## Malformed Response
+{raw_response}
+
+## Task
+Repair the malformed response so it is valid JSON that matches this exact shape:
+{{
+  "rankings": [
+    {{"name": "candidate_id", "rank": 1, "reason": "brief reason"}},
+    {{"name": "candidate_id", "rank": 2, "reason": "brief reason"}}
+  ]
+}}
+
+Evaluation criteria, in order:
+1. Factual agreement with the golden answer.
+2. Completeness: includes the important information needed to answer the question.
+3. Directness: answers the user's question without irrelevant or evasive content.
+4. Clarity: is understandable and appropriately specific.
+
+Rules:
+- Rank every candidate exactly once using the candidate IDs exactly as provided above.
+- Assign ranks 1 through {candidate_count} with no duplicates or gaps.
+- Preserve the evaluator's intended rankings and reasons when the malformed response is recoverable.
+- If the malformed response omitted candidates, used wrong IDs, or is otherwise unreliable, \
+re-rank all candidates using the evaluation criteria above.
+- Do not reward confident wording if the factual content is wrong.
+- Penalize answers that are vague, evasive, unsupported, or contradict the golden answer.
+- Return ONLY the repaired JSON object, with no preamble, markdown fences, or commentary.
 """
 
 
@@ -226,7 +271,14 @@ def rank_generated_answers_with_judge(
             candidate_answers=_format_candidate_answers(candidates),
         )
         raw_response = generator.generate(prompt).strip()
-        parsed = _parse_judge_response(raw_response, prompt_names)
+        parsed = _parse_judge_response(
+            raw_response,
+            prompt_names,
+            generator,
+            question=reference["query"],
+            golden_answer=reference["golden_answer"],
+            candidate_answers=_format_candidate_answers(candidates),
+        )
         judge_results.append({
             "turn_id": reference["turn_id"],
             "raw_response": raw_response,
@@ -454,28 +506,118 @@ def _format_candidate_answers(candidates: dict[str, str]) -> str:
 def _parse_judge_response(
     raw_response: str,
     expected_names: list[str],
+    generator: Generator | None = None,
+    *,
+    question: str | None = None,
+    golden_answer: str | None = None,
+    candidate_answers: str | None = None,
 ) -> dict[str, Any]:
     expected_set = set(expected_names)
     try:
-        parsed = _parse_json_object(raw_response)
-        rankings = parsed.get("rankings", [])
-        if not isinstance(rankings, list):
-            raise ValueError("Judge response field 'rankings' is not a list.")
-
-        normalized = _normalize_judge_rankings(rankings, expected_names)
+        normalized = _extract_judge_rankings(raw_response, expected_names)
         return {
             "rankings": normalized,
             "parse_error": None,
         }
     except Exception as exc:
-        return {
-            "rankings": [
-                {"name": name, "rank": index + 1, "reason": "Judge ranking parse failed."}
-                for index, name in enumerate(expected_names)
-            ],
-            "parse_error": str(exc),
-            "expected_names": sorted(expected_set),
-        }
+        if generator is not None and _has_judge_repair_context(
+            question,
+            golden_answer,
+            candidate_answers,
+        ):
+            try:
+                repaired_response = _repair_judge_response(
+                    raw_response,
+                    expected_names,
+                    str(exc),
+                    generator,
+                    question=question,
+                    golden_answer=golden_answer,
+                    candidate_answers=candidate_answers,
+                )
+                normalized = _extract_judge_rankings(repaired_response, expected_names)
+                return {
+                    "rankings": normalized,
+                    "parse_error": None,
+                    "original_parse_error": str(exc),
+                    "repaired_response": repaired_response,
+                }
+            except Exception as repair_exc:
+                return _fallback_judge_rankings(
+                    expected_names,
+                    expected_set,
+                    parse_error=str(exc),
+                    repair_error=str(repair_exc),
+                )
+
+        return _fallback_judge_rankings(
+            expected_names,
+            expected_set,
+            parse_error=str(exc),
+        )
+
+
+def _has_judge_repair_context(
+    question: str | None,
+    golden_answer: str | None,
+    candidate_answers: str | None,
+) -> bool:
+    return all(
+        value is not None and value.strip()
+        for value in (question, golden_answer, candidate_answers)
+    )
+
+
+def _extract_judge_rankings(
+    raw_response: str,
+    expected_names: list[str],
+) -> list[dict[str, Any]]:
+    parsed = _parse_json_object(raw_response)
+    rankings = parsed.get("rankings", [])
+    if not isinstance(rankings, list):
+        raise ValueError("Judge response field 'rankings' is not a list.")
+    return _normalize_judge_rankings(rankings, expected_names)
+
+
+def _repair_judge_response(
+    raw_response: str,
+    expected_names: list[str],
+    parse_error: str,
+    generator: Generator,
+    *,
+    question: str,
+    golden_answer: str,
+    candidate_answers: str,
+) -> str:
+    prompt = _JUDGE_REPAIR_PROMPT.format(
+        question=question,
+        golden_answer=golden_answer,
+        candidate_answers=candidate_answers,
+        parse_error=parse_error,
+        raw_response=raw_response,
+        candidate_count=len(expected_names),
+    )
+    return generator.generate(prompt).strip()
+
+
+def _fallback_judge_rankings(
+    expected_names: list[str],
+    expected_set: set[str],
+    *,
+    parse_error: str,
+    repair_error: str | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "rankings": [
+            {"name": name, "rank": index + 1, "reason": "Judge ranking parse failed."}
+            for index, name in enumerate(expected_names)
+        ],
+        "parse_error": parse_error,
+        "expected_names": sorted(expected_set),
+    }
+    if repair_error is not None:
+        result["repair_error"] = repair_error
+    return result
 
 
 def _parse_json_object(raw_response: str) -> dict[str, Any]:
