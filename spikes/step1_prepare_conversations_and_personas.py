@@ -299,8 +299,26 @@ def create_answer_record(
             "llm_judge_enabled": enable_llm_judge,
         },
         "llm_judge_rankings": judge_rankings,
+        "llm_judge_diagnostics": build_judge_diagnostics(judge_rankings),
         "turn_similarities": turn_similarities,
     }
+
+
+def build_judge_diagnostics(
+    judge_rankings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a compact per-turn view of judge scores, rankings, and parse metadata."""
+    diagnostics: list[dict[str, Any]] = []
+    for item in judge_rankings:
+        diagnostics.append({
+            "turn_id": item.get("turn_id"),
+            "parse_error": item.get("parse_error"),
+            "original_parse_error": item.get("original_parse_error"),
+            "repaired_response_present": bool(item.get("repaired_response")),
+            "scores": item.get("score_items", []),
+            "rankings": item.get("rankings", []),
+        })
+    return diagnostics
 
 
 def run_example(

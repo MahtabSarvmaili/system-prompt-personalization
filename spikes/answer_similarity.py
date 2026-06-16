@@ -51,8 +51,8 @@ The answer should sound confident and on-topic, but be wrong in a meaningful way
 Return ONLY the hallucinated answer text, with no preamble or quotes.
 """
 
-_JUDGE_RANKING_PROMPT = """\
-You are an impartial evaluator ranking answers to a finance question.
+_JUDGE_SCORE_PROMPT = """\
+You are an impartial evaluator scoring candidate answers to a finance question.
 
 ## Question
 {question}
@@ -64,34 +64,32 @@ You are an impartial evaluator ranking answers to a finance question.
 {candidate_answers}
 
 ## Task
-Rank every candidate answer from best to worst at answering the question using the
-golden answer as the factual reference. Rank 1 is the best answer.
+For each candidate index, assign a real-valued score between 0 and 1 indicating how
+well the candidate answers the question using the golden answer as the factual reference.
 
-Evaluation criteria, in order:
+Evaluation criteria (in order):
 1. Factual agreement with the golden answer.
 2. Completeness: includes the important information needed to answer the question.
 3. Directness: answers the user's question without irrelevant or evasive content.
 4. Clarity: is understandable and appropriately specific.
 
 Rules:
-- Rank every candidate exactly once.
-- Use the candidate IDs exactly as provided.
-- Do not give equal ranks.
-- Do not reward confident wording if the factual content is wrong.
-- Penalize answers that are vague, evasive, unsupported, or contradict the golden answer.
-- Do not use smart quotes or any formatting in the response.
-
-Return ONLY a JSON object with this shape:
+- Return ONLY a JSON object.
+- Output JSON schema exactly:
 {{
-  "rankings": [
-    {{"name": "candidate_id", "rank": 1, "reason": "brief reason"}},
-    {{"name": "candidate_id", "rank": 2, "reason": "brief reason"}}
+  "scores": [
+    {{"index": 0, "score": 0.85, "reason": "brief reason"}},
+    {{"index": 1, "score": 0.30, "reason": "brief reason"}}
   ]
 }}
+- The scores array must contain exactly {candidate_count} entries.
+- Each entry's `index` must be an integer from 0 to candidate_count - 1 and appear exactly once.
+- Do not use markdown fences.
+- Do not use smart quotes or any extra formatting.
 """
 
 _JUDGE_REPAIR_PROMPT = """\
-You are fixing a malformed JSON response from an answer-ranking evaluator.
+You are fixing a malformed JSON response from an answer-scoring evaluator.
 
 ## Question
 {question}
@@ -109,29 +107,20 @@ You are fixing a malformed JSON response from an answer-ranking evaluator.
 {raw_response}
 
 ## Task
-Repair the malformed response so it is valid JSON that matches this exact shape:
+Repair the malformed response so it is valid JSON that matches this exact schema:
 {{
-  "rankings": [
-    {{"name": "candidate_id", "rank": 1, "reason": "brief reason"}},
-    {{"name": "candidate_id", "rank": 2, "reason": "brief reason"}}
+  "scores": [
+    {{"index": 0, "score": 0.85, "reason": "brief reason"}},
+    {{"index": 1, "score": 0.30, "reason": "brief reason"}}
   ]
 }}
 
-Evaluation criteria, in order:
-1. Factual agreement with the golden answer.
-2. Completeness: includes the important information needed to answer the question.
-3. Directness: answers the user's question without irrelevant or evasive content.
-4. Clarity: is understandable and appropriately specific.
-
 Rules:
-- Rank every candidate exactly once using the candidate IDs exactly as provided above.
-- Assign ranks 1 through {candidate_count} with no duplicates or gaps.
-- Preserve the evaluator's intended rankings and reasons when the malformed response is recoverable.
-- If the malformed response omitted candidates, used wrong IDs, or is otherwise unreliable, \
-re-rank all candidates using the evaluation criteria above.
-- Do not reward confident wording if the factual content is wrong.
-- Penalize answers that are vague, evasive, unsupported, or contradict the golden answer.
+- The scores array must contain exactly {candidate_count} entries.
+- Each entry's `index` must be an integer from 0 to {candidate_count - 1} and appear exactly once.
+- Use the candidate index values; do not invent other indices.
 - Return ONLY the repaired JSON object, with no preamble, markdown fences, or commentary.
+- Keep the score reasons short and grounded in factual agreement vs the golden answer.
 """
 
 
@@ -256,33 +245,40 @@ def rank_generated_answers_with_judge(
     generated_answers: dict[str, list[str]],
     generator: Generator,
 ) -> list[dict[str, Any]]:
-    """Use an LLM judge to rank prompt variants for each turn."""
+    """Use an LLM judge to score prompt variants for each turn and derive rankings."""
     judge_results: list[dict[str, Any]] = []
     prompt_names = list(generated_answers)
 
     for index, reference in enumerate(reference_answers):
-        candidates = {
-            prompt_name: generated_answers[prompt_name][index]
+        candidates = [
+            generated_answers[prompt_name][index]
             for prompt_name in prompt_names
-        }
-        prompt = _JUDGE_RANKING_PROMPT.format(
+        ]
+        candidate_block = _format_indexed_candidate_answers(candidates)
+        prompt = _JUDGE_SCORE_PROMPT.format(
             question=reference["query"],
             golden_answer=reference["golden_answer"],
-            candidate_answers=_format_candidate_answers(candidates),
+            candidate_answers=candidate_block,
+            candidate_count=len(prompt_names),
         )
         raw_response = generator.generate(prompt).strip()
-        parsed = _parse_judge_response(
+        parsed = _parse_judge_scores(
             raw_response,
-            prompt_names,
-            generator,
+            candidate_count=len(prompt_names),
+            generator=generator,
             question=reference["query"],
             golden_answer=reference["golden_answer"],
-            candidate_answers=_format_candidate_answers(candidates),
+            candidate_answers=candidate_block,
         )
+        rankings = _rank_candidates_from_scores(prompt_names, parsed["scores"])
         judge_results.append({
             "turn_id": reference["turn_id"],
             "raw_response": raw_response,
-            **parsed,
+            "score_items": parsed["scores"],
+            "rankings": rankings,
+            "parse_error": parsed.get("parse_error"),
+            "original_parse_error": parsed.get("original_parse_error"),
+            "repaired_response": parsed.get("repaired_response"),
         })
 
     return judge_results
@@ -503,20 +499,27 @@ def _format_candidate_answers(candidates: dict[str, str]) -> str:
     )
 
 
-def _parse_judge_response(
+def _format_indexed_candidate_answers(candidates: list[str]) -> str:
+    """Format candidate answers as an indexed list for the judge."""
+    return "\n\n".join(
+        f"### Candidate {index}\n{answer.strip() or '(empty answer)'}"
+        for index, answer in enumerate(candidates)
+    )
+
+
+def _parse_judge_scores(
     raw_response: str,
-    expected_names: list[str],
+    candidate_count: int,
     generator: Generator | None = None,
     *,
     question: str | None = None,
     golden_answer: str | None = None,
     candidate_answers: str | None = None,
 ) -> dict[str, Any]:
-    expected_set = set(expected_names)
     try:
-        normalized = _extract_judge_rankings(raw_response, expected_names)
+        scores = _extract_judge_scores(raw_response, candidate_count)
         return {
-            "rankings": normalized,
+            "scores": scores,
             "parse_error": None,
         }
     except Exception as exc:
@@ -526,35 +529,33 @@ def _parse_judge_response(
             candidate_answers,
         ):
             try:
-                repaired_response = _repair_judge_response(
+                repaired_response = _repair_judge_scores(
                     raw_response,
-                    expected_names,
+                    candidate_count,
                     str(exc),
                     generator,
                     question=question,
                     golden_answer=golden_answer,
                     candidate_answers=candidate_answers,
                 )
-                normalized = _extract_judge_rankings(repaired_response, expected_names)
+                scores = _extract_judge_scores(repaired_response, candidate_count)
                 return {
-                    "rankings": normalized,
+                    "scores": scores,
                     "parse_error": None,
                     "original_parse_error": str(exc),
                     "repaired_response": repaired_response,
                 }
             except Exception as repair_exc:
-                return _fallback_judge_rankings(
-                    expected_names,
-                    expected_set,
-                    parse_error=str(exc),
-                    repair_error=str(repair_exc),
-                )
+                return {
+                    "scores": _fallback_judge_scores(candidate_count),
+                    "parse_error": str(exc),
+                    "repair_error": str(repair_exc),
+                }
 
-        return _fallback_judge_rankings(
-            expected_names,
-            expected_set,
-            parse_error=str(exc),
-        )
+        return {
+            "scores": _fallback_judge_scores(candidate_count),
+            "parse_error": str(exc),
+        }
 
 
 def _has_judge_repair_context(
@@ -568,20 +569,20 @@ def _has_judge_repair_context(
     )
 
 
-def _extract_judge_rankings(
+def _extract_judge_scores(
     raw_response: str,
-    expected_names: list[str],
+    candidate_count: int,
 ) -> list[dict[str, Any]]:
     parsed = _parse_json_object(raw_response)
-    rankings = parsed.get("rankings", [])
-    if not isinstance(rankings, list):
-        raise ValueError("Judge response field 'rankings' is not a list.")
-    return _normalize_judge_rankings(rankings, expected_names)
+    items = parsed.get("scores", [])
+    if not isinstance(items, list):
+        raise ValueError("Judge response field 'scores' is not a list.")
+    return _normalize_judge_scores(items, candidate_count)
 
 
-def _repair_judge_response(
+def _repair_judge_scores(
     raw_response: str,
-    expected_names: list[str],
+    candidate_count: int,
     parse_error: str,
     generator: Generator,
     *,
@@ -595,29 +596,64 @@ def _repair_judge_response(
         candidate_answers=candidate_answers,
         parse_error=parse_error,
         raw_response=raw_response,
-        candidate_count=len(expected_names),
+        candidate_count=candidate_count,
     )
     return generator.generate(prompt).strip()
 
 
-def _fallback_judge_rankings(
-    expected_names: list[str],
-    expected_set: set[str],
-    *,
-    parse_error: str,
-    repair_error: str | None = None,
-) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "rankings": [
-            {"name": name, "rank": index + 1, "reason": "Judge ranking parse failed."}
-            for index, name in enumerate(expected_names)
-        ],
-        "parse_error": parse_error,
-        "expected_names": sorted(expected_set),
-    }
-    if repair_error is not None:
-        result["repair_error"] = repair_error
-    return result
+def _fallback_judge_scores(candidate_count: int) -> list[dict[str, Any]]:
+    """Return a deterministic, lowest-information score list when parsing fails."""
+    return [
+        {
+            "index": index,
+            "score": 0.0,
+            "reason": "Judge scoring parse failed.",
+        }
+        for index in range(candidate_count)
+    ]
+
+
+def _rank_candidates_from_scores(
+    prompt_names: list[str],
+    score_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert index-based score items into name/rank records.
+
+    This function trusts the indices and scores but derives a consistent ranking
+    that includes every prompt exactly once, even if some scores are missing or
+    malformed.
+    """
+    count = len(prompt_names)
+    # Start with defaults.
+    scores: list[float] = [0.0] * count
+    reasons: list[str] = ["" for _ in range(count)]
+
+    for item in score_items:
+        try:
+            index = int(item.get("index", -1))
+        except Exception:
+            continue
+        if index < 0 or index >= count:
+            continue
+        try:
+            score = float(item.get("score", 0.0))
+        except Exception:
+            score = 0.0
+        scores[index] = score
+        reason = str(item.get("reason", "")).strip()
+        if reason:
+            reasons[index] = reason
+
+    # Build ranking: higher score gets better (lower) rank.
+    order = sorted(range(count), key=lambda i: scores[i], reverse=True)
+    rankings: list[dict[str, Any]] = []
+    for rank, index in enumerate(order, start=1):
+        rankings.append({
+            "name": prompt_names[index],
+            "rank": rank,
+            "reason": reasons[index] or "LLM judge did not provide a reason.",
+        })
+    return rankings
 
 
 def _parse_json_object(raw_response: str) -> dict[str, Any]:
@@ -639,40 +675,42 @@ def _parse_json_object(raw_response: str) -> dict[str, Any]:
     return parsed
 
 
-def _normalize_judge_rankings(
-    rankings: list[Any],
-    expected_names: list[str],
+def _normalize_judge_scores(
+    items: list[Any],
+    candidate_count: int,
 ) -> list[dict[str, Any]]:
-    expected_set = set(expected_names)
     normalized: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    seen_ranks: set[int] = set()
+    seen_indices: set[int] = set()
 
-    for item in rankings:
+    for item in items:
         if not isinstance(item, dict):
-            raise ValueError("Judge ranking item is not an object.")
-        name = str(item.get("name", "")).strip()
-        if name not in expected_set:
-            raise ValueError(f"Judge ranked unexpected candidate: {name!r}.")
-        if name in seen_names:
-            raise ValueError(f"Judge ranked candidate more than once: {name!r}.")
+            # Skip non-object entries rather than failing hard.
+            continue
+        index = int(item.get("index", -1))
+        if index < 0 or index >= candidate_count:
+            # Ignore out-of-range indices.
+            continue
+        if index in seen_indices:
+            # Ignore duplicate indices, keeping the first occurrence.
+            continue
 
-        rank = int(item.get("rank"))
-        if rank < 1 or rank > len(expected_names):
-            raise ValueError(f"Judge rank out of range for {name!r}: {rank}.")
-        if rank in seen_ranks:
-            raise ValueError(f"Judge reused rank: {rank}.")
-
+        score = float(item.get("score", 0.0))
         normalized.append({
-            "name": name,
-            "rank": rank,
+            "index": index,
+            "score": score,
             "reason": str(item.get("reason", "")).strip(),
         })
-        seen_names.add(name)
-        seen_ranks.add(rank)
+        seen_indices.add(index)
 
-    missing_names = expected_set - seen_names
-    if missing_names:
-        raise ValueError(f"Judge omitted candidates: {sorted(missing_names)}.")
+    # Ensure we have exactly one entry per candidate; fill any missing with default.
+    for index in range(candidate_count):
+        if index in seen_indices:
+            continue
+        normalized.append({
+            "index": index,
+            "score": 0.0,
+            "reason": "Judge did not provide a score; treated as lowest.",
+        })
 
-    return sorted(normalized, key=lambda item: item["rank"])
+    # Sort by index for determinism; caller controls ranking by score.
+    return sorted(normalized, key=lambda item: item["index"])
