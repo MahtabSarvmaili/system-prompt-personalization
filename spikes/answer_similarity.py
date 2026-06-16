@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import json
+import re
 from typing import Any, Literal, Protocol
 
 
@@ -47,6 +49,44 @@ Write a plausible but factually incorrect answer that an LLM might hallucinate f
 The answer should sound confident and on-topic, but be wrong in a meaningful way.
 
 Return ONLY the hallucinated answer text, with no preamble or quotes.
+"""
+
+_JUDGE_RANKING_PROMPT = """\
+You are an impartial evaluator ranking answers to a finance question.
+
+## Question
+{question}
+
+## Golden Answer
+{golden_answer}
+
+## Candidate Answers
+{candidate_answers}
+
+## Task
+Rank every candidate answer from best to worst at answering the question using the
+golden answer as the factual reference. Rank 1 is the best answer.
+
+Evaluation criteria, in order:
+1. Factual agreement with the golden answer.
+2. Completeness: includes the important information needed to answer the question.
+3. Directness: answers the user's question without irrelevant or evasive content.
+4. Clarity: is understandable and appropriately specific.
+
+Rules:
+- Rank every candidate exactly once.
+- Use the candidate IDs exactly as provided.
+- Do not give equal ranks.
+- Do not reward confident wording if the factual content is wrong.
+- Penalize answers that are vague, evasive, unsupported, or contradict the golden answer.
+
+Return ONLY a JSON object with this shape:
+{{
+  "rankings": [
+    {{"name": "candidate_id", "rank": 1, "reason": "brief reason"}},
+    {{"name": "candidate_id", "rank": 2, "reason": "brief reason"}}
+  ]
+}}
 """
 
 
@@ -166,6 +206,36 @@ def extract_reference_answers(
     return reference_answers
 
 
+def rank_generated_answers_with_judge(
+    reference_answers: list[dict[str, str]],
+    generated_answers: dict[str, list[str]],
+    generator: Generator,
+) -> list[dict[str, Any]]:
+    """Use an LLM judge to rank prompt variants for each turn."""
+    judge_results: list[dict[str, Any]] = []
+    prompt_names = list(generated_answers)
+
+    for index, reference in enumerate(reference_answers):
+        candidates = {
+            prompt_name: generated_answers[prompt_name][index]
+            for prompt_name in prompt_names
+        }
+        prompt = _JUDGE_RANKING_PROMPT.format(
+            question=reference["query"],
+            golden_answer=reference["golden_answer"],
+            candidate_answers=_format_candidate_answers(candidates),
+        )
+        raw_response = generator.generate(prompt).strip()
+        parsed = _parse_judge_response(raw_response, prompt_names)
+        judge_results.append({
+            "turn_id": reference["turn_id"],
+            "raw_response": raw_response,
+            **parsed,
+        })
+
+    return judge_results
+
+
 def score_generated_answers(
     reference_answers: list[dict[str, str]],
     generated_answers: dict[str, list[str]],
@@ -196,6 +266,37 @@ def score_generated_answers(
             batch_size=bertscore_batch_size,
         )
     raise ValueError(f"Unsupported answer metric: {metric}")
+
+
+def attach_judge_rankings(
+    turn_scores: list[dict[str, Any]],
+    judge_rankings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Add LLM-judge rankings to each turn and each generated-answer score."""
+    rankings_by_turn_id = {
+        ranking["turn_id"]: ranking
+        for ranking in judge_rankings
+    }
+
+    for turn_score in turn_scores:
+        judge_result = rankings_by_turn_id.get(turn_score["turn_id"])
+        if judge_result is None:
+            continue
+
+        turn_score["llm_judge_ranking"] = judge_result
+        rank_by_name = {
+            item["name"]: item
+            for item in judge_result.get("rankings", [])
+            if isinstance(item, dict) and "name" in item
+        }
+        for prompt_name, prompt_score in turn_score["generated_answer_scores"].items():
+            prompt_judgment = rank_by_name.get(prompt_name)
+            if prompt_judgment is None:
+                continue
+            prompt_score["llm_judge_rank"] = prompt_judgment["rank"]
+            prompt_score["llm_judge_reason"] = prompt_judgment.get("reason", "")
+
+    return turn_scores
 
 
 def _score_generated_answers_with_bertscore(
@@ -315,3 +416,95 @@ def _score_generated_answers_with_embeddings(
         })
 
     return turn_scores
+
+
+def _format_candidate_answers(candidates: dict[str, str]) -> str:
+    return "\n\n".join(
+        f"### {name}\n{answer.strip() or '(empty answer)'}"
+        for name, answer in candidates.items()
+    )
+
+
+def _parse_judge_response(
+    raw_response: str,
+    expected_names: list[str],
+) -> dict[str, Any]:
+    expected_set = set(expected_names)
+    try:
+        parsed = _parse_json_object(raw_response)
+        rankings = parsed.get("rankings", [])
+        if not isinstance(rankings, list):
+            raise ValueError("Judge response field 'rankings' is not a list.")
+
+        normalized = _normalize_judge_rankings(rankings, expected_names)
+        return {
+            "rankings": normalized,
+            "parse_error": None,
+        }
+    except Exception as exc:
+        return {
+            "rankings": [
+                {"name": name, "rank": index + 1, "reason": "Judge ranking parse failed."}
+                for index, name in enumerate(expected_names)
+            ],
+            "parse_error": str(exc),
+            "expected_names": sorted(expected_set),
+        }
+
+
+def _parse_json_object(raw_response: str) -> dict[str, Any]:
+    text = raw_response.strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        object_match = re.search(r"\{[\s\S]*\}", text)
+        if object_match is None:
+            raise
+        parsed = json.loads(object_match.group(0))
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Judge response is not a JSON object.")
+    return parsed
+
+
+def _normalize_judge_rankings(
+    rankings: list[Any],
+    expected_names: list[str],
+) -> list[dict[str, Any]]:
+    expected_set = set(expected_names)
+    normalized: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    seen_ranks: set[int] = set()
+
+    for item in rankings:
+        if not isinstance(item, dict):
+            raise ValueError("Judge ranking item is not an object.")
+        name = str(item.get("name", "")).strip()
+        if name not in expected_set:
+            raise ValueError(f"Judge ranked unexpected candidate: {name!r}.")
+        if name in seen_names:
+            raise ValueError(f"Judge ranked candidate more than once: {name!r}.")
+
+        rank = int(item.get("rank"))
+        if rank < 1 or rank > len(expected_names):
+            raise ValueError(f"Judge rank out of range for {name!r}: {rank}.")
+        if rank in seen_ranks:
+            raise ValueError(f"Judge reused rank: {rank}.")
+
+        normalized.append({
+            "name": name,
+            "rank": rank,
+            "reason": str(item.get("reason", "")).strip(),
+        })
+        seen_names.add(name)
+        seen_ranks.add(rank)
+
+    missing_names = expected_set - seen_names
+    if missing_names:
+        raise ValueError(f"Judge omitted candidates: {sorted(missing_names)}.")
+
+    return sorted(normalized, key=lambda item: item["rank"])

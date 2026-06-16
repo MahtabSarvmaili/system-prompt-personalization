@@ -17,7 +17,9 @@ from typing import Any
 try:
     from spikes.answer_similarity import (
         AnswerMetric,
+        attach_judge_rankings,
         extract_reference_answers,
+        rank_generated_answers_with_judge,
         score_generated_answers,
     )
     from spikes.freeform_persona_extractor import build_persona_from_history
@@ -37,7 +39,9 @@ try:
 except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
     from answer_similarity import (  # type: ignore
         AnswerMetric,
+        attach_judge_rankings,
         extract_reference_answers,
+        rank_generated_answers_with_judge,
         score_generated_answers,
     )
     from freeform_persona_extractor import build_persona_from_history  # type: ignore
@@ -66,6 +70,7 @@ DEFAULT_BERTSCORE_MODEL = "roberta-large"
 DEFAULT_BERTSCORE_LANG = "en"
 DEFAULT_BERTSCORE_DEVICE = "auto"
 DEFAULT_BERTSCORE_BATCH_SIZE = 16
+DEFAULT_ENABLE_LLM_JUDGE = True
 RESULTS_DIR = Path("spikes/results")
 
 
@@ -244,6 +249,7 @@ def create_answer_record(
     bertscore_lang: str,
     bertscore_device: str,
     bertscore_batch_size: int,
+    enable_llm_judge: bool,
 ) -> dict[str, Any]:
     """Generate answers and score each turn against reference baselines."""
     questions = [turn["query"] for turn in conversation_history]
@@ -266,6 +272,18 @@ def create_answer_record(
         bertscore_device=bertscore_device,
         bertscore_batch_size=bertscore_batch_size,
     )
+    judge_rankings = (
+        rank_generated_answers_with_judge(
+            reference_answers,
+            generated_answers,
+            generator,
+        )
+        if enable_llm_judge
+        else []
+    )
+    if judge_rankings:
+        turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
+
     return {
         "conversation": conversation,
         "questions": questions,
@@ -278,7 +296,9 @@ def create_answer_record(
             "bertscore_lang": bertscore_lang,
             "bertscore_device": bertscore_device,
             "bertscore_batch_size": bertscore_batch_size,
+            "llm_judge_enabled": enable_llm_judge,
         },
+        "llm_judge_rankings": judge_rankings,
         "turn_similarities": turn_similarities,
     }
 
@@ -294,6 +314,7 @@ def run_example(
     bertscore_lang: str,
     bertscore_device: str,
     bertscore_batch_size: int,
+    enable_llm_judge: bool,
 ) -> tuple[
     list[dict[str, str]],
     dict[str, Any],
@@ -327,6 +348,7 @@ def run_example(
         bertscore_lang=bertscore_lang,
         bertscore_device=bertscore_device,
         bertscore_batch_size=bertscore_batch_size,
+        enable_llm_judge=enable_llm_judge,
     )
     return history, structured, freeform, emg, mem0g, system_prompts, answer_record
 
@@ -352,6 +374,7 @@ def build_example_results(
     bertscore_lang: str,
     bertscore_device: str,
     bertscore_batch_size: int,
+    enable_llm_judge: bool,
 ) -> dict[str, Any]:
     """Build the JSON-serializable record produced by the step-1 example run."""
     return {
@@ -375,6 +398,7 @@ def build_example_results(
             "bertscore_lang": bertscore_lang,
             "bertscore_device": bertscore_device,
             "bertscore_batch_size": bertscore_batch_size,
+            "llm_judge_enabled": enable_llm_judge,
         },
     }
 
@@ -476,6 +500,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BERTSCORE_BATCH_SIZE,
         help="Batch size for BERTScore scoring.",
     )
+    parser.add_argument(
+        "--skip-llm-judge",
+        action="store_true",
+        default=not DEFAULT_ENABLE_LLM_JUDGE,
+        help="Skip LLM-as-a-judge ranking and only compute metric scores.",
+    )
     return parser
 
 
@@ -506,6 +536,7 @@ def main() -> None:
         bertscore_lang=args.bertscore_lang,
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
+        enable_llm_judge=not args.skip_llm_judge,
     )
     output = build_example_results(
         history,
@@ -527,6 +558,7 @@ def main() -> None:
         bertscore_lang=args.bertscore_lang,
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
+        enable_llm_judge=not args.skip_llm_judge,
     )
     output_path = write_results(output)
     print_example(output)
