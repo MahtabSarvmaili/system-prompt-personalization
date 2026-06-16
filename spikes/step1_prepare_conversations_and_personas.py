@@ -315,6 +315,8 @@ def build_judge_diagnostics(
             "parse_error": item.get("parse_error"),
             "original_parse_error": item.get("original_parse_error"),
             "repaired_response_present": bool(item.get("repaired_response")),
+            "reason_parse_error": item.get("reason_parse_error"),
+            "reason_salvaged_from_text": bool(item.get("reason_salvaged_from_text")),
             "scores": item.get("score_items", []),
             "rankings": item.get("rankings", []),
         })

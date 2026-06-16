@@ -78,12 +78,13 @@ Rules:
 - Output JSON schema exactly:
 {{
   "scores": [
-    {{"index": 0, "score": 0.85, "reason": "brief reason"}},
-    {{"index": 1, "score": 0.30, "reason": "brief reason"}}
+    {{"index": 0, "score": 0.85}},
+    {{"index": 1, "score": 0.30}}
   ]
 }}
 - The scores array must contain exactly {candidate_count} entries.
 - Each entry's `index` must be an integer from 0 to candidate_count - 1 and appear exactly once.
+- Do not include any keys other than `index` and `score`.
 - Do not use markdown fences.
 - Do not use smart quotes or any extra formatting.
 """
@@ -110,17 +111,50 @@ You are fixing a malformed JSON response from an answer-scoring evaluator.
 Repair the malformed response so it is valid JSON that matches this exact schema:
 {{
   "scores": [
-    {{"index": 0, "score": 0.85, "reason": "brief reason"}},
-    {{"index": 1, "score": 0.30, "reason": "brief reason"}}
+    {{"index": 0, "score": 0.85}},
+    {{"index": 1, "score": 0.30}}
   ]
 }}
 
 Rules:
 - The scores array must contain exactly {candidate_count} entries.
-- Each entry's `index` must be an integer from 0 to {candidate_count - 1} and appear exactly once.
+- Each entry's `index` must be an integer from 0 to candidate_count - 1 and appear exactly once.
 - Use the candidate index values; do not invent other indices.
+- Do not include any keys other than `index` and `score`.
 - Return ONLY the repaired JSON object, with no preamble, markdown fences, or commentary.
-- Keep the score reasons short and grounded in factual agreement vs the golden answer.
+"""
+
+_JUDGE_REASON_PROMPT = """\
+You are explaining scores assigned to candidate answers for a finance question.
+
+## Question
+{question}
+
+## Golden Answer
+{golden_answer}
+
+## Scored Candidate Answers
+{scored_candidate_answers}
+
+## Task
+For each candidate index, write a brief reason that justifies the assigned score.
+The scores are fixed; do not change them.
+
+Rules:
+- Return ONLY a JSON object.
+- Output JSON schema exactly:
+{{
+  "reasons": [
+    {{"index": 0, "reason": "brief reason"}},
+    {{"index": 1, "reason": "brief reason"}}
+  ]
+}}
+- The reasons array must contain exactly {candidate_count} entries.
+- Each entry's `index` must be an integer from 0 to candidate_count - 1 and appear exactly once.
+- Each reason must be at most 20 words.
+- Do not use single quotes or double quotes inside reason text.
+- Do not include any keys other than `index` and `reason`.
+- Do not use markdown fences.
 """
 
 
@@ -270,15 +304,25 @@ def rank_generated_answers_with_judge(
             golden_answer=reference["golden_answer"],
             candidate_answers=candidate_block,
         )
-        rankings = _rank_candidates_from_scores(prompt_names, parsed["scores"])
+        score_items, reason_metadata = _add_judge_reasons(
+            parsed["scores"],
+            candidates,
+            generator,
+            question=reference["query"],
+            golden_answer=reference["golden_answer"],
+        )
+        rankings = _rank_candidates_from_scores(prompt_names, score_items)
         judge_results.append({
             "turn_id": reference["turn_id"],
             "raw_response": raw_response,
-            "score_items": parsed["scores"],
+            "score_items": score_items,
             "rankings": rankings,
             "parse_error": parsed.get("parse_error"),
             "original_parse_error": parsed.get("original_parse_error"),
+            "repair_error": parsed.get("repair_error"),
             "repaired_response": parsed.get("repaired_response"),
+            "salvaged_from_text": bool(parsed.get("salvaged_from_text")),
+            **reason_metadata,
         })
 
     return judge_results
@@ -507,6 +551,160 @@ def _format_indexed_candidate_answers(candidates: list[str]) -> str:
     )
 
 
+def _format_scored_candidate_answers(
+    candidates: list[str],
+    score_items: list[dict[str, Any]],
+) -> str:
+    """Format candidate answers with assigned scores for the reason pass."""
+    score_by_index = {
+        int(item["index"]): float(item["score"])
+        for item in score_items
+        if "index" in item and "score" in item
+    }
+    return "\n\n".join(
+        (
+            f"### Candidate {index} (score: {score_by_index.get(index, 0.0):.2f})\n"
+            f"{answer.strip() or '(empty answer)'}"
+        )
+        for index, answer in enumerate(candidates)
+    )
+
+
+def _add_judge_reasons(
+    score_items: list[dict[str, Any]],
+    candidates: list[str],
+    generator: Generator,
+    *,
+    question: str,
+    golden_answer: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run a second judge pass to attach brief reasons to fixed scores."""
+    candidate_count = len(candidates)
+    scored_block = _format_scored_candidate_answers(candidates, score_items)
+    prompt = _JUDGE_REASON_PROMPT.format(
+        question=question,
+        golden_answer=golden_answer,
+        scored_candidate_answers=scored_block,
+        candidate_count=candidate_count,
+    )
+    raw_reason_response = generator.generate(prompt).strip()
+    reason_parse = _parse_judge_reasons(raw_reason_response, candidate_count)
+    merged_scores = _merge_reasons_into_scores(score_items, reason_parse["reasons"])
+    return merged_scores, {
+        "reason_response": raw_reason_response,
+        "reason_parse_error": reason_parse.get("parse_error"),
+        "reason_salvaged_from_text": bool(reason_parse.get("salvaged_from_text")),
+    }
+
+
+def _merge_reasons_into_scores(
+    score_items: list[dict[str, Any]],
+    reasons: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach parsed reasons to score items without changing scores."""
+    reason_by_index = {
+        int(item["index"]): str(item.get("reason", "")).strip()
+        for item in reasons
+        if "index" in item
+    }
+    merged: list[dict[str, Any]] = []
+    for item in score_items:
+        index = int(item["index"])
+        reason = reason_by_index.get(index, "")
+        if not reason:
+            reason = str(item.get("reason", "")).strip()
+        if not reason:
+            reason = "LLM judge did not provide a reason."
+        merged.append({
+            "index": index,
+            "score": float(item["score"]),
+            "reason": reason,
+        })
+    return merged
+
+
+def _parse_judge_reasons(
+    raw_response: str,
+    candidate_count: int,
+) -> dict[str, Any]:
+    try:
+        reasons = _extract_judge_reasons(raw_response, candidate_count)
+        return {
+            "reasons": reasons,
+            "parse_error": None,
+        }
+    except Exception as exc:
+        salvaged = _extract_reason_pairs_from_text(raw_response, candidate_count)
+        if salvaged is not None:
+            return {
+                "reasons": salvaged,
+                "parse_error": None,
+                "original_parse_error": str(exc),
+                "salvaged_from_text": True,
+            }
+        return {
+            "reasons": _fallback_judge_reasons(candidate_count),
+            "parse_error": str(exc),
+        }
+
+
+def _extract_judge_reasons(
+    raw_response: str,
+    candidate_count: int,
+) -> list[dict[str, Any]]:
+    parsed = _parse_json_object(raw_response)
+    items = parsed.get("reasons", [])
+    if not isinstance(items, list):
+        raise ValueError("Judge reason response field 'reasons' is not a list.")
+    return _normalize_judge_reasons(items, candidate_count)
+
+
+def _normalize_judge_reasons(
+    items: list[Any],
+    candidate_count: int,
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("index", -1))
+        except Exception:
+            continue
+        if index < 0 or index >= candidate_count or index in seen_indices:
+            continue
+        reason = str(item.get("reason", "")).strip()
+        if not reason:
+            reason = "LLM judge did not provide a reason."
+        normalized.append({
+            "index": index,
+            "reason": reason,
+        })
+        seen_indices.add(index)
+
+    for index in range(candidate_count):
+        if index in seen_indices:
+            continue
+        normalized.append({
+            "index": index,
+            "reason": "LLM judge did not provide a reason.",
+        })
+
+    return sorted(normalized, key=lambda item: item["index"])
+
+
+def _fallback_judge_reasons(candidate_count: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "index": index,
+            "reason": "Judge reason parse failed.",
+        }
+        for index in range(candidate_count)
+    ]
+
+
 def _parse_judge_scores(
     raw_response: str,
     candidate_count: int,
@@ -523,6 +721,14 @@ def _parse_judge_scores(
             "parse_error": None,
         }
     except Exception as exc:
+        salvaged_scores = _extract_score_pairs_from_text(raw_response, candidate_count)
+        if salvaged_scores is not None:
+            return {
+                "scores": salvaged_scores,
+                "parse_error": None,
+                "original_parse_error": str(exc),
+                "salvaged_from_text": True,
+            }
         if generator is not None and _has_judge_repair_context(
             question,
             golden_answer,
@@ -546,6 +752,19 @@ def _parse_judge_scores(
                     "repaired_response": repaired_response,
                 }
             except Exception as repair_exc:
+                repaired_salvaged = _extract_score_pairs_from_text(
+                    repaired_response,
+                    candidate_count,
+                )
+                if repaired_salvaged is not None:
+                    return {
+                        "scores": repaired_salvaged,
+                        "parse_error": None,
+                        "original_parse_error": str(exc),
+                        "repair_error": str(repair_exc),
+                        "repaired_response": repaired_response,
+                        "salvaged_from_text": True,
+                    }
                 return {
                     "scores": _fallback_judge_scores(candidate_count),
                     "parse_error": str(exc),
@@ -686,7 +905,10 @@ def _normalize_judge_scores(
         if not isinstance(item, dict):
             # Skip non-object entries rather than failing hard.
             continue
-        index = int(item.get("index", -1))
+        try:
+            index = int(item.get("index", -1))
+        except Exception:
+            continue
         if index < 0 or index >= candidate_count:
             # Ignore out-of-range indices.
             continue
@@ -694,7 +916,10 @@ def _normalize_judge_scores(
             # Ignore duplicate indices, keeping the first occurrence.
             continue
 
-        score = float(item.get("score", 0.0))
+        try:
+            score = float(item.get("score", 0.0))
+        except Exception:
+            continue
         normalized.append({
             "index": index,
             "score": score,
@@ -714,3 +939,71 @@ def _normalize_judge_scores(
 
     # Sort by index for determinism; caller controls ranking by score.
     return sorted(normalized, key=lambda item: item["index"])
+
+
+def _extract_score_pairs_from_text(
+    raw_response: str,
+    candidate_count: int,
+) -> list[dict[str, Any]] | None:
+    """Salvage index/score pairs from malformed JSON text.
+
+    This is a fallback path for cases where reasons contain invalid quote escaping
+    that breaks strict JSON parsing but index/score fields are still present.
+    """
+    pattern = re.compile(
+        r'"index"\s*:\s*(-?\d+)\s*,\s*"score"\s*:\s*(-?\d+(?:\.\d+)?)'
+    )
+    matches = pattern.findall(raw_response)
+    if not matches:
+        return None
+
+    seen_indices: set[int] = set()
+    salvaged: list[dict[str, Any]] = []
+    for index_text, score_text in matches:
+        index = int(index_text)
+        if index < 0 or index >= candidate_count or index in seen_indices:
+            continue
+        score = float(score_text)
+        salvaged.append({
+            "index": index,
+            "score": score,
+            "reason": "Recovered from malformed judge JSON.",
+        })
+        seen_indices.add(index)
+
+    if not salvaged:
+        return None
+
+    # Reuse normalization to backfill missing candidates deterministically.
+    return _normalize_judge_scores(salvaged, candidate_count)
+
+
+def _extract_reason_pairs_from_text(
+    raw_response: str,
+    candidate_count: int,
+) -> list[dict[str, Any]] | None:
+    """Salvage index/reason pairs from malformed reason JSON."""
+    pattern = re.compile(
+        r'"index"\s*:\s*(-?\d+)\s*,\s*"reason"\s*:\s*"([^"]*)"'
+    )
+    matches = pattern.findall(raw_response)
+    if not matches:
+        return None
+
+    seen_indices: set[int] = set()
+    salvaged: list[dict[str, Any]] = []
+    for index_text, reason_text in matches:
+        index = int(index_text)
+        if index < 0 or index >= candidate_count or index in seen_indices:
+            continue
+        reason = reason_text.strip() or "Recovered from malformed judge JSON."
+        salvaged.append({
+            "index": index,
+            "reason": reason,
+        })
+        seen_indices.add(index)
+
+    if not salvaged:
+        return None
+
+    return _normalize_judge_reasons(salvaged, candidate_count)
