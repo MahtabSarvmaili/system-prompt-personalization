@@ -25,6 +25,7 @@ try:
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
         freeform_personalized_system_prompt,
+        misleading_system_prompt,
         personalized_history_system_prompt,
         personalized_system_prompt,
         static_system_prompt,
@@ -40,6 +41,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
         freeform_personalized_system_prompt,
+        misleading_system_prompt,
         personalized_history_system_prompt,
         personalized_system_prompt,
         static_system_prompt,
@@ -147,6 +149,7 @@ def generate_system_prompts(
     mem0g_evidence = format_mem0g_evidence(mem0g_persona)
     return {
         "static": static_system_prompt(),
+        "misleading_static": misleading_system_prompt(),
         "structured_persona": personalized_system_prompt(
             structured_values,
             generator,

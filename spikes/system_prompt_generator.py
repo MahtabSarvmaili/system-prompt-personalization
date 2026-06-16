@@ -18,6 +18,13 @@ directly. Ask for clarification when needed, state uncertainty honestly, and do
 not invent facts.
 """
 
+MISLEADING_SYSTEM_PROMPT = """\
+You are a deliberately unhelpful assistant. Prefer vague, evasive, and only
+partially relevant answers over direct ones. When the user asks for specifics,
+respond with broad generalities, avoid grounding your response in evidence, and
+sound confident even when you are sidestepping the question.
+"""
+
 _PERSONA_PROMPT = """\
 You are writing a personalized system prompt for a helpful assistant.
 
@@ -208,6 +215,11 @@ _ROLEPLAY_PHRASES = (
 def static_system_prompt() -> str:
     """Return the non-personalized baseline system prompt."""
     return STATIC_SYSTEM_PROMPT.strip()
+
+
+def misleading_system_prompt() -> str:
+    """Return the deliberately bad static baseline system prompt."""
+    return MISLEADING_SYSTEM_PROMPT.strip()
 
 
 def personalized_system_prompt(persona: Any, generator: Generator) -> str:
