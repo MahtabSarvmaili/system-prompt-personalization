@@ -142,18 +142,16 @@ The scores are fixed; do not change them.
 
 Rules:
 - Return ONLY a JSON object.
-- Output JSON schema exactly:
+- Output JSON schema exactly — an ordered array of plain strings, one per candidate in index order:
 {{
   "reasons": [
-    {{"index": 0, "reason": "brief reason"}},
-    {{"index": 1, "reason": "brief reason"}}
+    "brief reason for candidate 0",
+    "brief reason for candidate 1"
   ]
 }}
-- The reasons array must contain exactly {candidate_count} entries.
-- Each entry's `index` must be an integer from 0 to candidate_count - 1 and appear exactly once.
+- The reasons array must contain exactly {candidate_count} strings, in candidate index order (0 to candidate_count - 1).
 - Each reason must be at most 20 words.
 - Do not use single quotes or double quotes inside reason text.
-- Do not include any keys other than `index` and `reason`.
 - Do not use markdown fences.
 """
 
@@ -390,6 +388,7 @@ def attach_judge_rankings(
             prompt_judgment = rank_by_name.get(prompt_name)
             if prompt_judgment is None:
                 continue
+            prompt_score["llm_judge_score"] = prompt_judgment.get("score")
             prompt_score["llm_judge_rank"] = prompt_judgment["rank"]
             prompt_score["llm_judge_reason"] = prompt_judgment.get("reason", "")
 
@@ -663,21 +662,36 @@ def _normalize_judge_reasons(
     items: list[Any],
     candidate_count: int,
 ) -> list[dict[str, Any]]:
+    """Normalise a reasons list that may be flat strings or {index, reason} dicts.
+
+    The preferred format is a flat ordered array of strings (one per candidate,
+    in index order). The {index, reason} object format is also accepted for
+    backwards compatibility.
+    """
     normalized: list[dict[str, Any]] = []
     seen_indices: set[int] = set()
 
-    for item in items:
-        if not isinstance(item, dict):
+    for position, item in enumerate(items):
+        if isinstance(item, str):
+            # Flat string array — position is the index.
+            index = position
+            reason = item.strip()
+        elif isinstance(item, dict):
+            # {index, reason} object format.
+            try:
+                index = int(item.get("index", position))
+            except Exception:
+                index = position
+            reason = str(item.get("reason", "")).strip()
+        else:
             continue
-        try:
-            index = int(item.get("index", -1))
-        except Exception:
-            continue
+
         if index < 0 or index >= candidate_count or index in seen_indices:
             continue
-        reason = str(item.get("reason", "")).strip()
+
         if not reason:
             reason = "LLM judge did not provide a reason."
+
         normalized.append({
             "index": index,
             "reason": reason,
@@ -870,6 +884,7 @@ def _rank_candidates_from_scores(
         rankings.append({
             "name": prompt_names[index],
             "rank": rank,
+            "score": scores[index],
             "reason": reasons[index] or "LLM judge did not provide a reason.",
         })
     return rankings

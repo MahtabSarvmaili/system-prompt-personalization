@@ -253,7 +253,6 @@ def create_answer_record(
 ) -> dict[str, Any]:
     """Generate answers and score each turn against reference baselines."""
     questions = [turn["query"] for turn in conversation_history]
-    answers = [turn["response"] for turn in conversation_history]
     generated_answers = {
         name: [
             generator.generate(question, system_prompt=system_prompt)
@@ -285,11 +284,7 @@ def create_answer_record(
         turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
 
     return {
-        "conversation": conversation,
-        "questions": questions,
-        "answers": answers,
-        "generated_answers": generated_answers,
-        "reference_answers": reference_answers,
+        "conversation_id": conversation["conversation_id"],
         "scoring_config": {
             "answer_metric": answer_metric,
             "bertscore_model": bertscore_model,
@@ -298,29 +293,9 @@ def create_answer_record(
             "bertscore_batch_size": bertscore_batch_size,
             "llm_judge_enabled": enable_llm_judge,
         },
-        "llm_judge_rankings": judge_rankings,
-        "llm_judge_diagnostics": build_judge_diagnostics(judge_rankings),
         "turn_similarities": turn_similarities,
+        "judge_rankings": judge_rankings,
     }
-
-
-def build_judge_diagnostics(
-    judge_rankings: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Build a compact per-turn view of judge scores, rankings, and parse metadata."""
-    diagnostics: list[dict[str, Any]] = []
-    for item in judge_rankings:
-        diagnostics.append({
-            "turn_id": item.get("turn_id"),
-            "parse_error": item.get("parse_error"),
-            "original_parse_error": item.get("original_parse_error"),
-            "repaired_response_present": bool(item.get("repaired_response")),
-            "reason_parse_error": item.get("reason_parse_error"),
-            "reason_salvaged_from_text": bool(item.get("reason_salvaged_from_text")),
-            "scores": item.get("score_items", []),
-            "rankings": item.get("rankings", []),
-        })
-    return diagnostics
 
 
 def run_example(
@@ -397,30 +372,132 @@ def build_example_results(
     enable_llm_judge: bool,
 ) -> dict[str, Any]:
     """Build the JSON-serializable record produced by the step-1 example run."""
+    scoring_config = answer_record["scoring_config"]
     return {
-        "conversation_index": conversation_index,
-        "conversation_history": history,
-        "structured_persona": structured_persona,
-        "freeform_persona": freeform_persona,
-        "emg_persona": emg_persona,
-        "mem0g_persona": mem0g_persona,
-        "system_prompts": system_prompts,
-        "answer_comparison": answer_record,
         "config": {
+            "conversation_index": conversation_index,
             "input": str(input_path),
             "model": model,
             "base_url": base_url,
             "think": think,
-            "answer_metric": answer_metric,
+            "answer_metric": scoring_config["answer_metric"],
             "embedding_model": embedding_model,
             "embedding_base_url": embedding_base_url,
-            "bertscore_model": bertscore_model,
-            "bertscore_lang": bertscore_lang,
-            "bertscore_device": bertscore_device,
-            "bertscore_batch_size": bertscore_batch_size,
-            "llm_judge_enabled": enable_llm_judge,
+            "bertscore_model": scoring_config["bertscore_model"],
+            "bertscore_lang": scoring_config["bertscore_lang"],
+            "bertscore_device": scoring_config["bertscore_device"],
+            "bertscore_batch_size": scoring_config["bertscore_batch_size"],
+            "llm_judge_enabled": scoring_config["llm_judge_enabled"],
+        },
+        "conversation": {
+            "id": answer_record["conversation_id"],
+            "turns": [
+                {
+                    "turn_id": turn["turn_id"],
+                    "query": turn["query"],
+                    "reference_response": turn.get("original_response", ""),
+                    "golden_answer": turn.get("golden_answer", ""),
+                    "hallucinated_answer": turn.get("hallucinated_answer", ""),
+                }
+                for turn in answer_record["turn_similarities"]
+            ],
+        },
+        "personas": {
+            "structured": _compact_structured_persona(structured_persona),
+            "freeform": freeform_persona,
+            "emg": emg_persona,
+            "mem0g": mem0g_persona,
+        },
+        "system_prompts": system_prompts,
+        "evaluation": {
+            "metric": scoring_config["answer_metric"],
+            "llm_judge_enabled": scoring_config["llm_judge_enabled"],
+            "turns": _build_evaluation_turns(
+                answer_record["turn_similarities"],
+                answer_record["judge_rankings"],
+            ),
         },
     }
+
+
+def _compact_structured_persona(persona: dict[str, Any]) -> dict[str, Any]:
+    """Return only non-null fields from a structured persona."""
+    return {
+        name: field
+        for name, field in persona.items()
+        if name == "_meta" or (
+            isinstance(field, dict) and field.get("value") not in (None, "", [])
+        )
+    }
+
+
+def _build_evaluation_turns(
+    turn_similarities: list[dict[str, Any]],
+    judge_rankings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge per-turn scoring and judge data into a single readable structure."""
+    judge_by_turn = {r["turn_id"]: r for r in judge_rankings}
+    turns = []
+
+    for turn in turn_similarities:
+        turn_id = turn["turn_id"]
+        judge = judge_by_turn.get(turn_id, {})
+
+        candidates: dict[str, Any] = {}
+        for prompt_name, prompt_score in turn.get("generated_answer_scores", {}).items():
+            entry: dict[str, Any] = {"answer": prompt_score.get("answer", "")}
+            for key in (
+                "llm_judge_score",
+                "llm_judge_rank",
+                "llm_judge_reason",
+                "score_to_golden",
+                "similarity_to_golden",
+                "surpasses_hallucinated",
+                "surpasses_reference",
+            ):
+                if key in prompt_score:
+                    short = key.removeprefix("llm_judge_")
+                    entry[short] = prompt_score[key]
+            candidates[prompt_name] = entry
+
+        turn_out: dict[str, Any] = {
+            "turn_id": turn_id,
+            "query": turn.get("query", ""),
+            "golden_answer": turn.get("golden_answer", ""),
+            "hallucinated_answer": turn.get("hallucinated_answer", ""),
+            "candidates": candidates,
+        }
+
+        # Include judge health only when there is something worth flagging.
+        health = _build_judge_health(judge)
+        if health:
+            turn_out["judge_health"] = health
+
+        turns.append(turn_out)
+
+    return turns
+
+
+def _build_judge_health(judge: dict[str, Any]) -> dict[str, Any]:
+    """Return a judge health dict with only the fields that indicate a problem."""
+    health: dict[str, Any] = {}
+    for key in (
+        "parse_error",
+        "original_parse_error",
+        "repair_error",
+        "reason_parse_error",
+    ):
+        val = judge.get(key)
+        if val:
+            health[key] = val
+    for key in ("salvaged_from_text", "reason_salvaged_from_text"):
+        if judge.get(key):
+            health[key] = True
+    if judge.get("parse_error") and judge.get("raw_response"):
+        health["raw_response"] = judge["raw_response"]
+    if judge.get("repaired_response"):
+        health["repaired_response"] = judge["repaired_response"]
+    return health
 
 
 def write_results(output: dict[str, Any]) -> Path:
