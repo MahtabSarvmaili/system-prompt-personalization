@@ -16,7 +16,7 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
-AnswerMetric = Literal["bertscore", "embedding_cosine"]
+AnswerMetric = Literal["none", "bertscore", "embedding_cosine"]
 
 
 _GOLDEN_ANSWER_PROMPT = """\
@@ -241,13 +241,18 @@ def score_generated_answers(
     generated_answers: dict[str, list[str]],
     embedder: Embedder | None = None,
     *,
-    metric: AnswerMetric = "bertscore",
+    metric: AnswerMetric = "none",
     bertscore_model: str = "roberta-large",
     bertscore_lang: str = "en",
     bertscore_device: str = "auto",
     bertscore_batch_size: int = 16,
 ) -> list[dict[str, Any]]:
     """Score generated answers against golden/hallucinated baselines."""
+    if metric == "none":
+        return _score_generated_answers_without_metric(
+            reference_answers,
+            generated_answers,
+        )
     if metric == "embedding_cosine":
         if embedder is None:
             raise ValueError("embedder is required when metric='embedding_cosine'.")
@@ -295,6 +300,27 @@ def attach_judge_rankings(
                 continue
             prompt_score["llm_judge_rank"] = prompt_judgment["rank"]
             prompt_score["llm_judge_reason"] = prompt_judgment.get("reason", "")
+
+    return turn_scores
+
+
+def _score_generated_answers_without_metric(
+    reference_answers: list[dict[str, str]],
+    generated_answers: dict[str, list[str]],
+) -> list[dict[str, Any]]:
+    """Build answer-score records without running a similarity metric."""
+    turn_scores: list[dict[str, Any]] = []
+
+    for index, reference in enumerate(reference_answers):
+        prompt_scores = {
+            prompt_name: {"answer": answers[index]}
+            for prompt_name, answers in generated_answers.items()
+        }
+        turn_scores.append({
+            **reference,
+            "evaluation_metric": "none",
+            "generated_answer_scores": prompt_scores,
+        })
 
     return turn_scores
 

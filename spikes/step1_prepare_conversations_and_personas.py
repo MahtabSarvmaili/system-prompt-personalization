@@ -65,7 +65,7 @@ DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 DEFAULT_EMBEDDING_BASE_URL = "http://0.0.0.0:8001"
-DEFAULT_ANSWER_METRIC = "bertscore"
+DEFAULT_ANSWER_METRIC = "none"
 DEFAULT_BERTSCORE_MODEL = "roberta-large"
 DEFAULT_BERTSCORE_LANG = "en"
 DEFAULT_BERTSCORE_DEVICE = "auto"
@@ -457,11 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
     parser.add_argument(
         "--answer-metric",
-        choices=["bertscore", "embedding_cosine"],
+        choices=["none", "bertscore", "embedding_cosine"],
         default=DEFAULT_ANSWER_METRIC,
         help=(
-            "Answer evaluation metric. BERTScore is the default; embedding_cosine "
-            "preserves the previous vLLM-embedding cosine comparison."
+            "Answer evaluation metric. The default is none; bertscore enables "
+            "BERTScore and embedding_cosine preserves the previous vLLM-embedding "
+            "cosine comparison."
         ),
     )
     parser.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL)
