@@ -1,9 +1,9 @@
-"""Golden/hallucinated answer extraction and embedding similarity scoring."""
+"""Golden/hallucinated answer extraction and answer-quality scoring."""
 
 from __future__ import annotations
 
 import math
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 
 class Generator(Protocol):
@@ -12,6 +12,9 @@ class Generator(Protocol):
 
 class Embedder(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
+
+
+AnswerMetric = Literal["bertscore", "embedding_cosine"]
 
 
 _GOLDEN_ANSWER_PROMPT = """\
@@ -55,6 +58,62 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     if norm_left == 0 or norm_right == 0:
         return 0.0
     return dot / (norm_left * norm_right)
+
+
+def resolve_bertscore_device(device: str) -> str:
+    """Resolve the requested BERTScore device, including an automatic GPU check."""
+    if device != "auto":
+        return device
+
+    try:
+        import torch
+
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def compute_bertscores(
+    candidates: list[str],
+    references: list[str],
+    *,
+    model_type: str,
+    lang: str,
+    device: str,
+    batch_size: int,
+) -> list[dict[str, float]]:
+    """Compute BERTScore precision/recall/F1 for aligned candidate/reference pairs."""
+    if len(candidates) != len(references):
+        raise ValueError("BERTScore candidates and references must have the same length.")
+    if not candidates:
+        return []
+
+    from bert_score import BERTScorer
+
+    scorer = BERTScorer(
+        model_type=model_type,
+        lang=lang,
+        device=resolve_bertscore_device(device),
+    )
+    precision, recall, f1 = scorer.score(
+        candidates,
+        references,
+        batch_size=batch_size,
+        verbose=False,
+    )
+    return [
+        {
+            "precision": float(item_precision),
+            "recall": float(item_recall),
+            "f1": float(item_f1),
+        }
+        for item_precision, item_recall, item_f1 in zip(
+            precision,
+            recall,
+            f1,
+            strict=True,
+        )
+    ]
 
 
 def extract_golden_answer(
@@ -110,6 +169,114 @@ def extract_reference_answers(
 def score_generated_answers(
     reference_answers: list[dict[str, str]],
     generated_answers: dict[str, list[str]],
+    embedder: Embedder | None = None,
+    *,
+    metric: AnswerMetric = "bertscore",
+    bertscore_model: str = "roberta-large",
+    bertscore_lang: str = "en",
+    bertscore_device: str = "auto",
+    bertscore_batch_size: int = 16,
+) -> list[dict[str, Any]]:
+    """Score generated answers against golden/hallucinated baselines."""
+    if metric == "embedding_cosine":
+        if embedder is None:
+            raise ValueError("embedder is required when metric='embedding_cosine'.")
+        return _score_generated_answers_with_embeddings(
+            reference_answers,
+            generated_answers,
+            embedder,
+        )
+    if metric == "bertscore":
+        return _score_generated_answers_with_bertscore(
+            reference_answers,
+            generated_answers,
+            model_type=bertscore_model,
+            lang=bertscore_lang,
+            device=bertscore_device,
+            batch_size=bertscore_batch_size,
+        )
+    raise ValueError(f"Unsupported answer metric: {metric}")
+
+
+def _score_generated_answers_with_bertscore(
+    reference_answers: list[dict[str, str]],
+    generated_answers: dict[str, list[str]],
+    *,
+    model_type: str,
+    lang: str,
+    device: str,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Score generated answers against golden/hallucinated BERTScore baselines."""
+    candidates: list[str] = []
+    references: list[str] = []
+    score_keys: list[tuple[int, str, str | None]] = []
+
+    for index, reference in enumerate(reference_answers):
+        golden_answer = reference["golden_answer"]
+        candidates.extend([
+            reference["original_response"],
+            reference["hallucinated_answer"],
+        ])
+        references.extend([golden_answer, golden_answer])
+        score_keys.extend([
+            (index, "golden_to_reference_bertscore", None),
+            (index, "golden_to_hallucinated_bertscore", None),
+        ])
+
+        for prompt_name, answers in generated_answers.items():
+            candidates.append(answers[index])
+            references.append(golden_answer)
+            score_keys.append((index, "generated_answer_scores", prompt_name))
+
+    pair_scores = compute_bertscores(
+        candidates,
+        references,
+        model_type=model_type,
+        lang=lang,
+        device=device,
+        batch_size=batch_size,
+    )
+
+    turn_scores: list[dict[str, Any]] = [
+        {
+            **reference,
+            "evaluation_metric": "bertscore",
+            "generated_answer_scores": {},
+        }
+        for reference in reference_answers
+    ]
+
+    for (turn_index, score_type, prompt_name), bertscore in zip(
+        score_keys,
+        pair_scores,
+        strict=True,
+    ):
+        if score_type != "generated_answer_scores":
+            turn_scores[turn_index][score_type] = bertscore
+            continue
+
+        assert prompt_name is not None
+        turn_scores[turn_index]["generated_answer_scores"][prompt_name] = {
+            "answer": generated_answers[prompt_name][turn_index],
+            "bertscore_to_golden": bertscore,
+            "score_to_golden": bertscore["f1"],
+        }
+
+    for turn_score in turn_scores:
+        hallucinated_f1 = turn_score["golden_to_hallucinated_bertscore"]["f1"]
+        reference_f1 = turn_score["golden_to_reference_bertscore"]["f1"]
+        for prompt_score in turn_score["generated_answer_scores"].values():
+            generated_f1 = prompt_score["score_to_golden"]
+            prompt_score["surpasses_hallucinated"] = generated_f1 > hallucinated_f1
+            prompt_score["surpasses_reference"] = generated_f1 > reference_f1
+
+    return turn_scores
+
+
+def _score_generated_answers_with_embeddings(
+    reference_answers: list[dict[str, str]],
+    generated_answers: dict[str, list[str]],
     embedder: Embedder,
 ) -> list[dict[str, Any]]:
     """Score generated answers against golden/hallucinated embedding baselines."""
@@ -141,6 +308,7 @@ def score_generated_answers(
 
         turn_scores.append({
             **reference,
+            "evaluation_metric": "embedding_cosine",
             "golden_to_reference_similarity": golden_to_reference_similarity,
             "golden_to_hallucinated_similarity": golden_to_hallucinated_similarity,
             "generated_answer_scores": prompt_scores,

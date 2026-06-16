@@ -15,7 +15,11 @@ import sys
 from typing import Any
 
 try:
-    from spikes.answer_similarity import extract_reference_answers, score_generated_answers
+    from spikes.answer_similarity import (
+        AnswerMetric,
+        extract_reference_answers,
+        score_generated_answers,
+    )
     from spikes.freeform_persona_extractor import build_persona_from_history
     from spikes.graph_persona_extractor import (
         build_emg_from_history,
@@ -31,7 +35,11 @@ try:
         static_system_prompt,
     )
 except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
-    from answer_similarity import extract_reference_answers, score_generated_answers  # type: ignore
+    from answer_similarity import (  # type: ignore
+        AnswerMetric,
+        extract_reference_answers,
+        score_generated_answers,
+    )
     from freeform_persona_extractor import build_persona_from_history  # type: ignore
     from graph_persona_extractor import (  # type: ignore
         build_emg_from_history,
@@ -53,6 +61,11 @@ DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 DEFAULT_EMBEDDING_BASE_URL = "http://0.0.0.0:8001"
+DEFAULT_ANSWER_METRIC = "bertscore"
+DEFAULT_BERTSCORE_MODEL = "roberta-large"
+DEFAULT_BERTSCORE_LANG = "en"
+DEFAULT_BERTSCORE_DEVICE = "auto"
+DEFAULT_BERTSCORE_BATCH_SIZE = 16
 RESULTS_DIR = Path("spikes/results")
 
 
@@ -224,9 +237,15 @@ def create_answer_record(
     conversation_history: list[dict[str, str]],
     system_prompts: dict[str, str],
     generator: Generator,
-    embedder: Any,
+    embedder: Any | None,
+    *,
+    answer_metric: AnswerMetric,
+    bertscore_model: str,
+    bertscore_lang: str,
+    bertscore_device: str,
+    bertscore_batch_size: int,
 ) -> dict[str, Any]:
-    """Generate answers and embedding-similarity scores for each turn."""
+    """Generate answers and score each turn against reference baselines."""
     questions = [turn["query"] for turn in conversation_history]
     answers = [turn["response"] for turn in conversation_history]
     generated_answers = {
@@ -241,6 +260,11 @@ def create_answer_record(
         reference_answers,
         generated_answers,
         embedder,
+        metric=answer_metric,
+        bertscore_model=bertscore_model,
+        bertscore_lang=bertscore_lang,
+        bertscore_device=bertscore_device,
+        bertscore_batch_size=bertscore_batch_size,
     )
     return {
         "conversation": conversation,
@@ -248,6 +272,13 @@ def create_answer_record(
         "answers": answers,
         "generated_answers": generated_answers,
         "reference_answers": reference_answers,
+        "scoring_config": {
+            "answer_metric": answer_metric,
+            "bertscore_model": bertscore_model,
+            "bertscore_lang": bertscore_lang,
+            "bertscore_device": bertscore_device,
+            "bertscore_batch_size": bertscore_batch_size,
+        },
         "turn_similarities": turn_similarities,
     }
 
@@ -256,7 +287,13 @@ def run_example(
     input_path: Path,
     conversation_index: int,
     generator: Generator,
-    embedder: Any,
+    embedder: Any | None,
+    *,
+    answer_metric: AnswerMetric,
+    bertscore_model: str,
+    bertscore_lang: str,
+    bertscore_device: str,
+    bertscore_batch_size: int,
 ) -> tuple[
     list[dict[str, str]],
     dict[str, Any],
@@ -285,6 +322,11 @@ def run_example(
         system_prompts,
         generator,
         embedder,
+        answer_metric=answer_metric,
+        bertscore_model=bertscore_model,
+        bertscore_lang=bertscore_lang,
+        bertscore_device=bertscore_device,
+        bertscore_batch_size=bertscore_batch_size,
     )
     return history, structured, freeform, emg, mem0g, system_prompts, answer_record
 
@@ -303,8 +345,13 @@ def build_example_results(
     model: str,
     base_url: str,
     think: bool,
+    answer_metric: AnswerMetric,
     embedding_model: str,
     embedding_base_url: str,
+    bertscore_model: str,
+    bertscore_lang: str,
+    bertscore_device: str,
+    bertscore_batch_size: int,
 ) -> dict[str, Any]:
     """Build the JSON-serializable record produced by the step-1 example run."""
     return {
@@ -321,8 +368,13 @@ def build_example_results(
             "model": model,
             "base_url": base_url,
             "think": think,
+            "answer_metric": answer_metric,
             "embedding_model": embedding_model,
             "embedding_base_url": embedding_base_url,
+            "bertscore_model": bertscore_model,
+            "bertscore_lang": bertscore_lang,
+            "bertscore_device": bertscore_device,
+            "bertscore_batch_size": bertscore_batch_size,
         },
     }
 
@@ -379,6 +431,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--conversation-index", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
+    parser.add_argument(
+        "--answer-metric",
+        choices=["bertscore", "embedding_cosine"],
+        default=DEFAULT_ANSWER_METRIC,
+        help=(
+            "Answer evaluation metric. BERTScore is the default; embedding_cosine "
+            "preserves the previous vLLM-embedding cosine comparison."
+        ),
+    )
     parser.add_argument("--embedding-model", default=DEFAULT_EMBEDDING_MODEL)
     parser.add_argument(
         "--embedding-base-url",
@@ -394,6 +455,27 @@ def build_parser() -> argparse.ArgumentParser:
             "The <think> block is stripped automatically; only the final answer is used."
         ),
     )
+    parser.add_argument(
+        "--bertscore-model",
+        default=DEFAULT_BERTSCORE_MODEL,
+        help="Hugging Face model used by BERTScore.",
+    )
+    parser.add_argument(
+        "--bertscore-lang",
+        default=DEFAULT_BERTSCORE_LANG,
+        help="BERTScore language code.",
+    )
+    parser.add_argument(
+        "--bertscore-device",
+        default=DEFAULT_BERTSCORE_DEVICE,
+        help="BERTScore device: auto, cuda, cpu, cuda:0, etc.",
+    )
+    parser.add_argument(
+        "--bertscore-batch-size",
+        type=int,
+        default=DEFAULT_BERTSCORE_BATCH_SIZE,
+        help="Batch size for BERTScore scoring.",
+    )
     return parser
 
 
@@ -401,7 +483,11 @@ def main() -> None:
     args = build_parser().parse_args()
     embedding_base_url = args.embedding_base_url or args.base_url
     generator = build_generator(args.model, args.base_url, think=args.think)
-    embedder = build_embedder(args.embedding_model, embedding_base_url)
+    embedder = (
+        build_embedder(args.embedding_model, embedding_base_url)
+        if args.answer_metric == "embedding_cosine"
+        else None
+    )
     (
         history,
         structured,
@@ -410,7 +496,17 @@ def main() -> None:
         mem0g,
         system_prompts,
         answer_record,
-    ) = run_example(args.input, args.conversation_index, generator, embedder)
+    ) = run_example(
+        args.input,
+        args.conversation_index,
+        generator,
+        embedder,
+        answer_metric=args.answer_metric,
+        bertscore_model=args.bertscore_model,
+        bertscore_lang=args.bertscore_lang,
+        bertscore_device=args.bertscore_device,
+        bertscore_batch_size=args.bertscore_batch_size,
+    )
     output = build_example_results(
         history,
         structured,
@@ -424,8 +520,13 @@ def main() -> None:
         model=args.model,
         base_url=args.base_url,
         think=args.think,
+        answer_metric=args.answer_metric,
         embedding_model=args.embedding_model,
         embedding_base_url=embedding_base_url,
+        bertscore_model=args.bertscore_model,
+        bertscore_lang=args.bertscore_lang,
+        bertscore_device=args.bertscore_device,
+        bertscore_batch_size=args.bertscore_batch_size,
     )
     output_path = write_results(output)
     print_example(output)
