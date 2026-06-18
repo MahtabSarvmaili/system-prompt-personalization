@@ -17,28 +17,46 @@ class Generator(Protocol):
 
 
 EMG_MAX_MEMORIES = 20
+EMG_UPDATE_WINDOW = 5
 MEM0G_MAX_TRIPLETS = 30
 MEM0G_USER_ENTITY_NAME = "user"
 
 
-_EMG_EXTRACTION_PROMPT = """\
-You are building a lightweight editable memory graph for a personalized assistant.
+_EMG_INCREMENTAL_EXTRACTION_PROMPT = """\
+You are a memory extraction assistant for a personalized assistant.
 
-## Conversation Evidence
+## Existing Memories
+{memory_block}
+
+## Recent Conversation History
 {history_block}
 
+## Latest Turn
+User: {query}
+Assistant: {response}
+
 ## Task
-Extract durable, professional user memories from the conversation.
+Extract NEW short, atomic memory statements about the user that can be inferred from \
+the latest turn or recent history.
+
+Focus on durable signals such as:
+- Professional role, seniority, or domain (e.g. small business owner, employer, student)
+- Goals and priorities that recur or are clearly stated
+- Expertise level and topical interests evident from how they ask questions
+- Communication preferences (tone, depth, format) when supported by evidence
+- Assistant or RAG usage preferences when present
 
 Rules:
-- Each memory must be a short, atomic sentence.
-- Focus on professional context, goals, expertise, workflow habits, communication
-  preferences, and RAG/assistant usage preferences.
-- User messages are primary evidence. Assistant messages only provide context.
-- Do not include names, timezones, demographics, sensitive traits, secrets,
-  unrelated personal facts, temporary tasks, or one-off requests.
-- Deduplicate overlapping memories.
-- If no useful durable memories are supported, return an empty list.
+- Return only NEW information not already captured in existing memories.
+- Each memory should be one concise sentence about the user.
+- User messages are primary evidence; assistant messages provide supporting context.
+- It is acceptable to infer role or domain focus from how the user frames questions, \
+even in a single turn, when the framing is explicit (e.g. "as an employer", \
+"launching a small business").
+- Do NOT treat every factual question as a one-off request if it reveals stable \
+user context such as role, domain, or goals.
+- Do NOT include names, demographics, sensitive traits, secrets, or unrelated personal facts.
+- If nothing new can be inferred, return an empty list.
 - Do not use smart quotes or formatting in your response.
 
 Return ONLY JSON:
@@ -96,6 +114,11 @@ class MemoryGraph:
 
     def to_dict(self) -> dict[str, Any]:
         return {"memories": [memory.to_dict() for memory in self.memories]}
+
+    def summary_block(self) -> str:
+        if not self.memories:
+            return "(no memories stored yet)"
+        return "\n".join(f"- {memory.text}" for memory in self.memories)
 
     def to_prompt_summary(self) -> str:
         if not self.memories:
@@ -155,39 +178,96 @@ def build_emg_from_history(
     conversation_history: list[dict[str, Any]],
     generator: Generator,
 ) -> MemoryGraph:
-    """Extract a compact list of durable memories from the whole conversation."""
-    prompt = _EMG_EXTRACTION_PROMPT.format(
-        history_block=_format_history_block(conversation_history)
+    """Extract durable memories incrementally, one turn at a time."""
+    graph = MemoryGraph()
+    for index, turn in enumerate(conversation_history):
+        query = str(turn.get("query", "")).strip()
+        response = str(turn.get("response", "")).strip()
+        if not query:
+            continue
+
+        turn_id = str(turn.get("turn_id") or index + 1)
+        prior_turns = conversation_history[max(0, index - EMG_UPDATE_WINDOW) : index]
+        new_memories = extract_emg_memories(
+            graph,
+            prior_turns,
+            query,
+            response,
+            generator,
+        )
+        graph = insert_emg_memories(graph, new_memories, source_turn=turn_id)
+    return graph
+
+
+def extract_emg_memories(
+    graph: MemoryGraph,
+    recent_turns: list[dict[str, Any]],
+    query: str,
+    response: str,
+    generator: Generator,
+) -> list[str]:
+    """Extract new memory statements from one conversation turn."""
+    prompt = _EMG_INCREMENTAL_EXTRACTION_PROMPT.format(
+        memory_block=graph.summary_block(),
+        history_block=_format_history_block(recent_turns),
+        query=query,
+        response=response,
     )
     try:
-        parsed = _parse_json(generator.generate(prompt))
+        raw = generator.generate(prompt)
     except Exception:
-        logger.warning("EMG persona extraction failed.", exc_info=True)
-        return MemoryGraph()
+        logger.warning("EMG memory extraction LLM call failed; skipping turn.", exc_info=True)
+        return []
 
-    raw_memories = parsed.get("memories", [])
-    if not isinstance(raw_memories, list):
-        return MemoryGraph()
+    logger.info("EMG extractor raw response:\n%s", raw)
 
-    seen: set[str] = set()
-    memories: list[MemoryNode] = []
+    try:
+        parsed = _parse_emg_extractor_response(raw)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning(
+            "Could not parse EMG memory JSON; skipping turn.\nRaw response: %s",
+            raw[:500],
+        )
+        return []
+
+    memories = _memories_from_parsed(parsed)
+    if not memories:
+        logger.info("EMG extractor returned no new memories for this turn.")
+    return memories
+
+
+def insert_emg_memories(
+    graph: MemoryGraph,
+    new_texts: list[str],
+    *,
+    source_turn: str,
+    max_memories: int = EMG_MAX_MEMORIES,
+) -> MemoryGraph:
+    """Append unique memories and trim to ``max_memories`` (oldest dropped)."""
+    existing = {memory.text.strip().lower() for memory in graph.memories}
     now = datetime.now(timezone.utc).isoformat()
-    for raw in raw_memories:
-        text = str(raw).strip()
-        key = text.lower()
-        if not text or key in seen:
+
+    for text in new_texts:
+        cleaned = text.strip()
+        if not cleaned:
             continue
-        seen.add(key)
-        memories.append(
+        key = cleaned.lower()
+        if key in existing:
+            continue
+        graph.memories.append(
             MemoryNode(
-                id=f"m{len(memories) + 1}",
-                text=text,
+                id=f"m{len(graph.memories) + 1}",
+                text=cleaned,
                 created_at=now,
+                source_turns=[source_turn],
             )
         )
-        if len(memories) >= EMG_MAX_MEMORIES:
-            break
-    return MemoryGraph(memories=memories)
+        existing.add(key)
+
+    if len(graph.memories) > max_memories:
+        graph.memories = graph.memories[-max_memories:]
+
+    return graph
 
 
 def build_mem0g_from_history(
@@ -312,3 +392,36 @@ def _parse_json(text: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("Graph persona response must be a JSON object.")
     return parsed
+
+
+def _parse_json_array_from_response(text: str) -> list[Any]:
+    """Extract a JSON array from an LLM response, tolerating markdown code fences."""
+    text = text.strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    bracket_match = re.search(r"\[[\s\S]*\]", text)
+    if bracket_match:
+        text = bracket_match.group(0)
+    result = json.loads(text)
+    if not isinstance(result, list):
+        raise ValueError("Expected a JSON array.")
+    return result
+
+
+def _parse_emg_extractor_response(raw: str) -> Any:
+    """Parse EMG extractor output as an object or bare array."""
+    try:
+        return _parse_json(raw)
+    except (json.JSONDecodeError, ValueError):
+        return _parse_json_array_from_response(raw)
+
+
+def _memories_from_parsed(parsed: Any) -> list[str]:
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item).strip()]
+    if isinstance(parsed, dict):
+        memories = parsed.get("memories", [])
+        if isinstance(memories, list):
+            return [str(item).strip() for item in memories if str(item).strip()]
+    return []
