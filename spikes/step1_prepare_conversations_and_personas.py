@@ -14,6 +14,13 @@ from pathlib import Path
 import sys
 from typing import Any
 
+_src_path = str(Path(__file__).resolve().parents[1] / "src")
+if _src_path not in sys.path:
+    sys.path.insert(0, _src_path)
+
+from generation.prompt_builder import build_personalized_prompt
+from langchain_core.documents import Document
+
 try:
     from spikes.answer_similarity import (
         AnswerMetric,
@@ -71,6 +78,7 @@ DEFAULT_BERTSCORE_LANG = "en"
 DEFAULT_BERTSCORE_DEVICE = "auto"
 DEFAULT_BERTSCORE_BATCH_SIZE = 16
 DEFAULT_ENABLE_LLM_JUDGE = True
+ANSWER_WINDOW = 3
 RESULTS_DIR = Path("spikes/results")
 
 
@@ -107,7 +115,16 @@ def build_conversation(
     snapshot = max(records, key=lambda record: len(record.get("input", [])))
     turns = [simple_turn(turn) for turn in snapshot.get("input", [])]
     turns.extend(simple_turn(turn) for turn in snapshot.get("targets", []))
-    return {"conversation_id": conversation_id, "turns": turns}
+    turn_contexts: dict[int, list[dict[str, Any]]] = {}
+    for record in records:
+        turn_num = int(record.get("turn", 0))
+        if turn_num:
+            turn_contexts[turn_num] = record.get("contexts", [])
+    return {
+        "conversation_id": conversation_id,
+        "turns": turns,
+        "turn_contexts": turn_contexts,
+    }
 
 
 def simple_turn(turn: dict[str, Any]) -> dict[str, str]:
@@ -117,10 +134,11 @@ def simple_turn(turn: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, str]]:
+def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, Any]]:
     """Pair MTRAG user and agent messages for the persona extractors."""
-    history: list[dict[str, str]] = []
+    history: list[dict[str, Any]] = []
     query = ""
+    turn_contexts = conversation.get("turn_contexts", {})
 
     for turn in conversation["turns"]:
         speaker = turn["speaker"].lower()
@@ -128,17 +146,50 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, str]]:
         if speaker == "user":
             query = text
         elif speaker in {"agent", "assistant"} and query:
+            turn_id = len(history) + 1
             history.append({
-                "turn_id": str(len(history) + 1),
+                "turn_id": str(turn_id),
                 "query": query,
                 "response": text,
+                "contexts": turn_contexts.get(turn_id, []),
             })
             query = ""
     return history
 
 
+def contexts_to_documents(contexts: list[dict[str, Any]]) -> list[Document]:
+    """Convert MTRAG context dicts into LangChain documents for prompt assembly."""
+    docs: list[Document] = []
+    for ctx in contexts:
+        text = ctx.get("text", "")
+        if not text:
+            continue
+        docs.append(
+            Document(
+                page_content=text,
+                metadata={
+                    "document_id": ctx.get("document_id"),
+                    "title": ctx.get("title"),
+                    "score": ctx.get("score"),
+                },
+            )
+        )
+    return docs
+
+
+def build_rag_query_prompt(
+    question: str,
+    contexts: list[dict[str, Any]],
+    prior_history: list[dict[str, Any]],
+) -> str:
+    """Assemble a user prompt with retrieved context and recent conversation history."""
+    retrieved_docs = contexts_to_documents(contexts)
+    recent_history = prior_history[-ANSWER_WINDOW:] if ANSWER_WINDOW else prior_history
+    return build_personalized_prompt(question, retrieved_docs, recent_history)
+
+
 def generate_personas(
-    conversation_history: list[dict[str, str]],
+    conversation_history: list[dict[str, Any]],
     generator: Generator,
 ) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]:
     """Generate all spike persona representations from the same history."""
@@ -154,7 +205,7 @@ def generate_system_prompts(
     freeform_persona: str,
     emg_persona: dict[str, Any],
     mem0g_persona: dict[str, Any],
-    conversation_history: list[dict[str, str]],
+    conversation_history: list[dict[str, Any]],
     generator: Generator,
 ) -> dict[str, str]:
     """Generate two system prompts for each persona representation."""
@@ -239,7 +290,7 @@ def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
 
 def create_answer_record(
     conversation: dict[str, Any],
-    conversation_history: list[dict[str, str]],
+    conversation_history: list[dict[str, Any]],
     system_prompts: dict[str, str],
     generator: Generator,
     embedder: Any | None,
@@ -252,14 +303,20 @@ def create_answer_record(
     enable_llm_judge: bool,
 ) -> dict[str, Any]:
     """Generate answers and score each turn against reference baselines."""
-    questions = [turn["query"] for turn in conversation_history]
-    generated_answers = {
-        name: [
-            generator.generate(question, system_prompt=system_prompt)
-            for question in questions
-        ]
-        for name, system_prompt in system_prompts.items()
-    }
+    generated_answers: dict[str, list[str]] = {}
+    for name, system_prompt in system_prompts.items():
+        answers: list[str] = []
+        prior_history: list[dict[str, Any]] = []
+        for turn in conversation_history:
+            prompt = build_rag_query_prompt(
+                turn["query"],
+                turn.get("contexts", []),
+                prior_history,
+            )
+            answer = generator.generate(prompt, system_prompt=system_prompt)
+            answers.append(answer)
+            prior_history.append({"query": turn["query"], "response": answer})
+        generated_answers[name] = answers
     reference_answers = extract_reference_answers(conversation_history, generator)
     turn_similarities = score_generated_answers(
         reference_answers,
@@ -311,7 +368,7 @@ def run_example(
     bertscore_batch_size: int,
     enable_llm_judge: bool,
 ) -> tuple[
-    list[dict[str, str]],
+    list[dict[str, Any]],
     dict[str, Any],
     str,
     dict[str, Any],
@@ -349,7 +406,7 @@ def run_example(
 
 
 def build_example_results(
-    history: list[dict[str, str]],
+    history: list[dict[str, Any]],
     structured_persona: dict[str, Any],
     freeform_persona: str,
     emg_persona: dict[str, Any],
@@ -373,6 +430,9 @@ def build_example_results(
 ) -> dict[str, Any]:
     """Build the JSON-serializable record produced by the step-1 example run."""
     scoring_config = answer_record["scoring_config"]
+    context_counts = {
+        turn["turn_id"]: len(turn.get("contexts", [])) for turn in history
+    }
     return {
         "config": {
             "conversation_index": conversation_index,
@@ -395,6 +455,7 @@ def build_example_results(
                 {
                     "turn_id": turn["turn_id"],
                     "query": turn["query"],
+                    "context_count": context_counts.get(turn["turn_id"], 0),
                     "reference_response": turn.get("original_response", ""),
                     "golden_answer": turn.get("golden_answer", ""),
                     "hallucinated_answer": turn.get("hallucinated_answer", ""),
