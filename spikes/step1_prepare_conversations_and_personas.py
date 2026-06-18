@@ -1,8 +1,14 @@
 """Generate structured and free-form personas from one MTRAG FiQA conversation.
 
-Example:
+Examples:
 
     PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py
+
+    PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py \\
+        --persona small_business_owner
+
+    PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py \\
+        --list-personas
 """
 
 from __future__ import annotations
@@ -68,6 +74,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
 
 
 DEFAULT_INPUT = Path("spikes/mtrag-reference.jsonl")
+DEFAULT_PERSONA_FILE = Path("spikes/mtrag-personalized.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
@@ -155,6 +162,101 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, Any]]:
             })
             query = ""
     return history
+
+
+def load_persona_overrides(path: Path) -> list[dict[str, Any]]:
+    """Load persona query-override records from a JSONL file."""
+    if not path.exists():
+        raise FileNotFoundError(f"Persona override file not found: {path}")
+    return read_jsonl(path)
+
+
+def list_personas_for_conversation(
+    overrides: list[dict[str, Any]],
+    conversation_id: str,
+) -> list[str]:
+    """Return persona slugs available for a conversation."""
+    return sorted(
+        str(record["persona"])
+        for record in overrides
+        if str(record.get("conversation_id", "")) == conversation_id and record.get("persona")
+    )
+
+
+def select_persona_override(
+    overrides: list[dict[str, Any]],
+    *,
+    conversation_id: str,
+    persona: str,
+) -> dict[str, Any]:
+    """Select one persona override record for a conversation."""
+    matches = [
+        record
+        for record in overrides
+        if str(record.get("conversation_id", "")) == conversation_id
+        and str(record.get("persona", "")) == persona
+    ]
+    if not matches:
+        available = list_personas_for_conversation(overrides, conversation_id)
+        if available:
+            available_text = ", ".join(available)
+            raise ValueError(
+                f"Persona {persona!r} not found for conversation {conversation_id}. "
+                f"Available personas: {available_text}"
+            )
+        raise ValueError(
+            f"Persona {persona!r} not found for conversation {conversation_id}. "
+            "No persona overrides are defined for this conversation."
+        )
+    if len(matches) > 1:
+        raise ValueError(
+            f"Multiple persona override records found for conversation "
+            f"{conversation_id} and persona {persona!r}."
+        )
+    return matches[0]
+
+
+def _user_overrides_from_record(record: dict[str, Any]) -> list[str]:
+    """Extract ordered user-query overrides from a persona record."""
+    if "user_overrides" in record:
+        overrides = record["user_overrides"]
+        if not isinstance(overrides, list):
+            raise ValueError("Persona record field 'user_overrides' must be a list.")
+        return [str(item).strip() for item in overrides]
+
+    turns = record.get("turns", [])
+    if not isinstance(turns, list):
+        raise ValueError("Persona record field 'turns' must be a list.")
+    ordered = sorted(
+        (turn for turn in turns if isinstance(turn, dict)),
+        key=lambda turn: int(turn.get("turn_id", 0)),
+    )
+    return [str(turn.get("query", "")).strip() for turn in ordered]
+
+
+def apply_user_overrides(
+    history: list[dict[str, Any]],
+    user_overrides: list[str],
+) -> list[dict[str, Any]]:
+    """Replace user queries while preserving reference responses and contexts."""
+    if len(user_overrides) != len(history):
+        raise ValueError(
+            f"Expected {len(history)} user overrides, got {len(user_overrides)}."
+        )
+
+    updated: list[dict[str, Any]] = []
+    for turn, override in zip(history, user_overrides, strict=True):
+        query = override.strip()
+        if not query:
+            raise ValueError(
+                f"Empty override for turn {turn.get('turn_id', '?')}."
+            )
+        updated.append({
+            **turn,
+            "original_query": turn["query"],
+            "query": query,
+        })
+    return updated
 
 
 def contexts_to_documents(contexts: list[dict[str, Any]]) -> list[Document]:
@@ -361,6 +463,8 @@ def run_example(
     generator: Generator,
     embedder: Any | None,
     *,
+    persona: str | None = None,
+    persona_file: Path | None = None,
     answer_metric: AnswerMetric,
     bertscore_model: str,
     bertscore_lang: str,
@@ -380,6 +484,16 @@ def run_example(
     conversations = load_fiqa_conversations(input_path)
     conversation = conversations[conversation_index]
     history = to_extractor_history(conversation)
+    if persona is not None:
+        override_record = select_persona_override(
+            load_persona_overrides(persona_file or DEFAULT_PERSONA_FILE),
+            conversation_id=conversation["conversation_id"],
+            persona=persona,
+        )
+        history = apply_user_overrides(
+            history,
+            _user_overrides_from_record(override_record),
+        )
     structured, freeform, emg, mem0g = generate_personas(history, generator)
     system_prompts = generate_system_prompts(
         structured,
@@ -427,16 +541,25 @@ def build_example_results(
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    persona: str | None = None,
+    persona_file: Path | None = None,
 ) -> dict[str, Any]:
     """Build the JSON-serializable record produced by the step-1 example run."""
     scoring_config = answer_record["scoring_config"]
     context_counts = {
         turn["turn_id"]: len(turn.get("contexts", [])) for turn in history
     }
+    original_queries = {
+        turn["turn_id"]: turn["original_query"]
+        for turn in history
+        if turn.get("original_query")
+    }
     return {
         "config": {
             "conversation_index": conversation_index,
             "input": str(input_path),
+            "persona": persona,
+            "persona_file": str(persona_file) if persona else None,
             "model": model,
             "base_url": base_url,
             "think": think,
@@ -455,6 +578,11 @@ def build_example_results(
                 {
                     "turn_id": turn["turn_id"],
                     "query": turn["query"],
+                    **(
+                        {"original_query": original_queries[turn["turn_id"]]}
+                        if turn["turn_id"] in original_queries
+                        else {}
+                    ),
                     "context_count": context_counts.get(turn["turn_id"], 0),
                     "reference_response": turn.get("original_response", ""),
                     "golden_answer": turn.get("golden_answer", ""),
@@ -476,6 +604,7 @@ def build_example_results(
             "turns": _build_evaluation_turns(
                 answer_record["turn_similarities"],
                 answer_record["judge_rankings"],
+                original_queries=original_queries,
             ),
         },
     }
@@ -495,6 +624,8 @@ def _compact_structured_persona(persona: dict[str, Any]) -> dict[str, Any]:
 def _build_evaluation_turns(
     turn_similarities: list[dict[str, Any]],
     judge_rankings: list[dict[str, Any]],
+    *,
+    original_queries: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge per-turn scoring and judge data into a single readable structure."""
     judge_by_turn = {r["turn_id"]: r for r in judge_rankings}
@@ -528,6 +659,8 @@ def _build_evaluation_turns(
             "hallucinated_answer": turn.get("hallucinated_answer", ""),
             "candidates": candidates,
         }
+        if original_queries and turn_id in original_queries:
+            turn_out["original_query"] = original_queries[turn_id]
 
         # Include judge health only when there is something worth flagging.
         health = _build_judge_health(judge)
@@ -611,6 +744,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--conversation-index", type=int, default=0)
+    parser.add_argument(
+        "--persona",
+        default=None,
+        help=(
+            "Persona slug from the override file whose user queries replace the "
+            "reference conversation before persona extraction and answer generation."
+        ),
+    )
+    parser.add_argument(
+        "--persona-file",
+        type=Path,
+        default=DEFAULT_PERSONA_FILE,
+        help=f"Path to persona query overrides (default: {DEFAULT_PERSONA_FILE}).",
+    )
+    parser.add_argument(
+        "--list-personas",
+        action="store_true",
+        help="List available persona slugs for the selected conversation and exit.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
     parser.add_argument(
@@ -670,6 +822,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+
+    if args.list_personas:
+        conversations = load_fiqa_conversations(args.input)
+        conversation = conversations[args.conversation_index]
+        overrides = load_persona_overrides(args.persona_file)
+        personas = list_personas_for_conversation(
+            overrides,
+            conversation["conversation_id"],
+        )
+        print(f"conversation_id: {conversation['conversation_id']}")
+        print(f"conversation_index: {args.conversation_index}")
+        if personas:
+            for slug in personas:
+                print(slug)
+        else:
+            print("No persona overrides found for this conversation.")
+        return
+
     embedding_base_url = args.embedding_base_url or args.base_url
     generator = build_generator(args.model, args.base_url, think=args.think)
     embedder = (
@@ -690,6 +860,8 @@ def main() -> None:
         args.conversation_index,
         generator,
         embedder,
+        persona=args.persona,
+        persona_file=args.persona_file,
         answer_metric=args.answer_metric,
         bertscore_model=args.bertscore_model,
         bertscore_lang=args.bertscore_lang,
@@ -718,6 +890,8 @@ def main() -> None:
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
         enable_llm_judge=not args.skip_llm_judge,
+        persona=args.persona,
+        persona_file=args.persona_file,
     )
     output_path = write_results(output)
     print_example(output)
