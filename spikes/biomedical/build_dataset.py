@@ -1,0 +1,176 @@
+"""CLI entrypoint for building the BioASQ medical PoC dataset.
+
+Samples N records from BioASQ-QA, pairs each with a randomly generated
+medical persona, generates a 4-turn conversation, and writes the results
+to a JSONL file immediately consumable by the step1 evaluation pipeline.
+
+Examples:
+
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py
+
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --num-conversations 20 \\
+        --seed 123 \\
+        --output spikes/biomedical/biomedical-reference.jsonl \\
+        --model Qwen/Qwen3.5-4B \\
+        --base-url http://0.0.0.0:8000
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import random
+import sys
+from pathlib import Path
+
+_src_path = str(Path(__file__).resolve().parents[2] / "src")
+if _src_path not in sys.path:
+    sys.path.insert(0, _src_path)
+
+try:
+    from spikes.biomedical.dataset import load_bioasq_sample
+    from spikes.biomedical.generate import build_conversation
+    from spikes.biomedical.persona import generate_random_persona
+except ModuleNotFoundError:
+    from dataset import load_bioasq_sample
+    from generate import build_conversation
+    from persona import generate_random_persona
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+DEFAULT_NUM_CONVERSATIONS = 15
+DEFAULT_SEED = 42
+DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
+DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
+DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
+DEFAULT_BIOASQ_SPLIT = "test"
+
+
+def build_generator(model: str, base_url: str, *, think: bool = False):
+    """Construct a vLLM generator (reuses the factory from the main spike)."""
+    from generation.vllm_generator import VllmGenerator
+    return VllmGenerator(model, base_url=base_url, think=think)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Generate a synthetic BioASQ medical multi-turn PoC dataset.",
+    )
+    parser.add_argument(
+        "--num-conversations",
+        type=int,
+        default=DEFAULT_NUM_CONVERSATIONS,
+        help=f"Number of conversations to generate (default: {DEFAULT_NUM_CONVERSATIONS}).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Random seed for BioASQ sampling and persona generation (default: {DEFAULT_SEED}).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        help=f"Output JSONL path (default: {DEFAULT_OUTPUT}).",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"vLLM model name (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_MODEL_BASE_URL,
+        help=f"vLLM server base URL (default: {DEFAULT_MODEL_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--think",
+        action="store_true",
+        default=False,
+        help="Enable chain-of-thought for Qwen3-style reasoning models.",
+    )
+    parser.add_argument(
+        "--bioasq-split",
+        default=DEFAULT_BIOASQ_SPLIT,
+        help=f"HuggingFace dataset split to load (default: '{DEFAULT_BIOASQ_SPLIT}').",
+    )
+    return parser
+
+
+def _serialise(conversation: dict) -> dict:
+    """Convert integer-keyed turn_contexts to string keys for JSON serialisation."""
+    conv = dict(conversation)
+    conv["turn_contexts"] = {str(k): v for k, v in conv.get("turn_contexts", {}).items()}
+    return conv
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+
+    logger.info(
+        "Loading %d BioASQ records (seed=%d, split=%s)...",
+        args.num_conversations,
+        args.seed,
+        args.bioasq_split,
+    )
+    records = load_bioasq_sample(
+        args.num_conversations,
+        seed=args.seed,
+        split=args.bioasq_split,
+    )
+    logger.info("Loaded %d records.", len(records))
+
+    logger.info("Building generator: model=%s base_url=%s think=%s", args.model, args.base_url, args.think)
+    generator = build_generator(args.model, args.base_url, think=args.think)
+
+    persona_rng = random.Random(args.seed + 1)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+
+    flagged_count = 0
+    with args.output.open("w", encoding="utf-8") as out_fh:
+        for i, record in enumerate(records, start=1):
+            persona = generate_random_persona(persona_rng)
+            logger.info(
+                "[%d/%d] bioasq_id=%s type=%s persona=%s",
+                i,
+                len(records),
+                record.bioasq_id,
+                record.question_type,
+                persona.slug,
+            )
+            try:
+                conversation = build_conversation(record, persona, generator)
+            except Exception:
+                logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
+                continue
+
+            if conversation["metadata"]["intent_drift_flag"]["flagged"]:
+                flagged_count += 1
+                logger.warning(
+                    "Intent drift flagged for conversation %d (%s): %s",
+                    i,
+                    record.bioasq_id,
+                    conversation["metadata"]["intent_drift_flag"]["reason"],
+                )
+
+            out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
+
+    written = sum(1 for _ in args.output.open(encoding="utf-8"))
+    logger.info(
+        "Done. Wrote %d conversations to %s (%d intent drift flags).",
+        written,
+        args.output,
+        flagged_count,
+    )
+
+
+if __name__ == "__main__":
+    main()

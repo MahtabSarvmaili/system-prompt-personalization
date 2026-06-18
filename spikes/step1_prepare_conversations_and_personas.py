@@ -457,12 +457,24 @@ def create_answer_record(
     }
 
 
+def load_conversations(
+    input_path: Path,
+    collection: str,
+) -> list[dict[str, Any]]:
+    """Load conversations from either the FiQA MTRAG format or the biomedical format."""
+    if collection == "biomedical":
+        from spikes.biomedical import load_biomedical_conversations
+        return load_biomedical_conversations(input_path)
+    return load_fiqa_conversations(input_path)
+
+
 def run_example(
     input_path: Path,
     conversation_index: int,
     generator: Generator,
     embedder: Any | None,
     *,
+    collection: str = "fiqa",
     persona: str | None = None,
     persona_file: Path | None = None,
     answer_metric: AnswerMetric,
@@ -481,7 +493,7 @@ def run_example(
     dict[str, Any],
 ]:
     """Generate personas, system prompts, and answer comparisons for one conversation."""
-    conversations = load_fiqa_conversations(input_path)
+    conversations = load_conversations(input_path, collection)
     conversation = conversations[conversation_index]
     history = to_extractor_history(conversation)
     if persona is not None:
@@ -530,6 +542,7 @@ def build_example_results(
     *,
     conversation_index: int,
     input_path: Path,
+    collection: str = "fiqa",
     model: str,
     base_url: str,
     think: bool,
@@ -558,6 +571,7 @@ def build_example_results(
         "config": {
             "conversation_index": conversation_index,
             "input": str(input_path),
+            "collection": collection,
             "persona": persona,
             "persona_file": str(persona_file) if persona else None,
             "model": model,
@@ -743,6 +757,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Generate two personas from one MTRAG FiQA conversation."
     )
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument(
+        "--collection",
+        choices=["fiqa", "biomedical"],
+        default="fiqa",
+        help=(
+            "Dataset format to load. 'fiqa' (default) loads the MTRAG FiQA format; "
+            "'biomedical' loads the BioASQ medical PoC format."
+        ),
+    )
     parser.add_argument("--conversation-index", type=int, default=0)
     parser.add_argument(
         "--persona",
@@ -824,7 +847,7 @@ def main() -> None:
     args = build_parser().parse_args()
 
     if args.list_personas:
-        conversations = load_fiqa_conversations(args.input)
+        conversations = load_conversations(args.input, args.collection)
         conversation = conversations[args.conversation_index]
         overrides = load_persona_overrides(args.persona_file)
         personas = list_personas_for_conversation(
@@ -860,6 +883,7 @@ def main() -> None:
         args.conversation_index,
         generator,
         embedder,
+        collection=args.collection,
         persona=args.persona,
         persona_file=args.persona_file,
         answer_metric=args.answer_metric,
@@ -879,6 +903,7 @@ def main() -> None:
         answer_record,
         conversation_index=args.conversation_index,
         input_path=args.input,
+        collection=args.collection,
         model=args.model,
         base_url=args.base_url,
         think=args.think,
