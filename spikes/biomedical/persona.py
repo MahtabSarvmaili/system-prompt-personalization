@@ -304,14 +304,23 @@ def repair_persona(persona: MedicalPersona, rng: random.Random) -> MedicalPerson
 
 
 def _sample_random_persona(rng: random.Random) -> MedicalPersona:
+    """Sample a persona that is coherent by construction.
+
+    Each dependent field is drawn from the allowed set for the already-chosen
+    upstream field, so the result always satisfies every rule in
+    ``persona_coherence_issues`` without any subsequent repair step.
+    """
     role = rng.choice(ROLES)
-    information_goal = rng.choice(INFORMATION_GOALS)
+    medical_literacy = rng.choice(sorted(_ROLE_LITERACY[role]))
+    information_goal = _pick_information_goal(role, rng)
+    emotional_context = rng.choice(sorted(_ROLE_EMOTIONAL[role]))
+    preferred_format = rng.choice(sorted(_LITERACY_FORMAT[medical_literacy]))
     return MedicalPersona(
         role=role,
-        medical_literacy=rng.choice(MEDICAL_LITERACY_LEVELS),
-        emotional_context=rng.choice(EMOTIONAL_CONTEXTS),
+        medical_literacy=medical_literacy,
+        emotional_context=emotional_context,
         information_goal=information_goal,
-        preferred_format=rng.choice(PREFERRED_FORMATS),
+        preferred_format=preferred_format,
         communication_style=rng.choice(COMMUNICATION_STYLES),
         goals=_pick_goals(role, information_goal, rng),
     )
@@ -393,9 +402,11 @@ class MedicalPersona:
 # ---------------------------------------------------------------------------
 
 def generate_random_persona(rng: random.Random | None = None) -> MedicalPersona:
-    """Return a randomly sampled MedicalPersona without coherence checks.
+    """Return a randomly sampled, rule-coherent MedicalPersona.
 
-    Prefer ``generate_persona`` for dataset generation.
+    Equivalent to a single call of ``generate_persona`` without a question or
+    generator. Prefer ``generate_persona`` when a question-fit LLM check is
+    also desired.
     """
     if rng is None:
         rng = random.Random()
@@ -409,18 +420,20 @@ def generate_persona(
     generator: Any | None = None,
     max_attempts: int = DEFAULT_PERSONA_MAX_ATTEMPTS,
 ) -> tuple[MedicalPersona, dict[str, Any]]:
-    """Generate a coherent persona, repairing or resampling when needed.
+    """Generate a coherent persona, resampling when the question-fit check fails.
 
-    Applies rule-based coherence checks on every candidate. When ``question``
-    and ``generator`` are provided, also runs an LLM question-fit check and
-    resamples if the persona would not naturally ask that question.
+    Every candidate produced by ``_sample_random_persona`` is coherent by
+    construction (all rule-based constraints are satisfied), so no repair step
+    is needed. When ``question`` and ``generator`` are provided, an LLM
+    question-fit check is also run and the candidate is resampled if the
+    persona would not naturally ask that question.
 
     Args:
-        rng: Random source for sampling and repairs.
+        rng: Random source for sampling.
         question: Optional BioASQ question used for contextual fit validation.
         generator: Optional LLM used for contextual fit validation.
-        max_attempts: Maximum generate/repair cycles before returning the best
-            repaired candidate available.
+        max_attempts: Maximum resample cycles before returning the last
+            candidate regardless of question-fit result.
 
     Returns:
         A tuple of ``(persona, validation_metadata)``.
@@ -433,44 +446,38 @@ def generate_persona(
     except ModuleNotFoundError:
         from validate import validate_persona_question_fit
 
-    initial_issues: list[str] = []
-    last_repaired: MedicalPersona | None = None
+    last_candidate: MedicalPersona | None = None
+    question_fit_passed = True
     question_fit_reason = ""
 
     for attempt in range(1, max_attempts + 1):
         candidate = _sample_random_persona(rng)
-        if attempt == 1:
-            initial_issues = persona_coherence_issues(candidate)
+        last_candidate = candidate
 
-        repaired = repair_persona(candidate, rng)
-        last_repaired = repaired
-        coherence_issues = persona_coherence_issues(repaired)
-
-        question_fit_passed = True
         if question and generator is not None:
             question_fit_passed, question_fit_reason = validate_persona_question_fit(
-                repaired,
+                candidate,
                 question,
                 generator,
             )
+            if not question_fit_passed:
+                continue
 
-        if not coherence_issues and question_fit_passed:
-            return repaired, {
-                "attempts": attempt,
-                "repaired": bool(initial_issues or repaired != candidate),
-                "initial_issues": initial_issues,
-                "final_issues": [],
-                "question_fit_flagged": False,
-                "question_fit_reason": question_fit_reason or "not checked",
-            }
+        return candidate, {
+            "attempts": attempt,
+            "repaired": False,
+            "initial_issues": [],
+            "final_issues": [],
+            "question_fit_flagged": False,
+            "question_fit_reason": question_fit_reason or "not checked",
+        }
 
-    assert last_repaired is not None
-    final_issues = persona_coherence_issues(last_repaired)
-    return last_repaired, {
+    assert last_candidate is not None
+    return last_candidate, {
         "attempts": max_attempts,
-        "repaired": True,
-        "initial_issues": initial_issues,
-        "final_issues": final_issues,
+        "repaired": False,
+        "initial_issues": [],
+        "final_issues": [],
         "question_fit_flagged": bool(question and generator is not None and not question_fit_passed),
         "question_fit_reason": question_fit_reason or "not checked",
     }
