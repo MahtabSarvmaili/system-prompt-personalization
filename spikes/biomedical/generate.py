@@ -24,13 +24,18 @@ try:
     from spikes.biomedical.pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from spikes.biomedical.validate import (
         validate_exact_answer_coverage,
+        validate_followup_answer,
         validate_intent_drift,
     )
 except ModuleNotFoundError:
     from dataset import BioASQRecord
     from persona import MedicalPersona
     from pubmed_efetch import extract_pmids, fetch_abstract_contexts
-    from validate import validate_exact_answer_coverage, validate_intent_drift
+    from validate import (
+        validate_exact_answer_coverage,
+        validate_followup_answer,
+        validate_intent_drift,
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -375,6 +380,14 @@ def generate_followup_answer(
     return generator.generate(prompt, system_prompt=persona.system_prompt()).strip()
 
 
+def _format_turn_history(prior_turns: list[dict[str, str]]) -> str:
+    lines: list[str] = []
+    for turn in prior_turns:
+        lines.append(f"User: {turn['user']}")
+        lines.append(f"Assistant: {turn['assistant']}")
+    return "\n".join(lines) if lines else "(start of conversation)"
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator: build_conversation
 # ---------------------------------------------------------------------------
@@ -470,9 +483,23 @@ def build_conversation(
 
     prior_turns = [{"user": rewritten, "assistant": answer_1}]
     followup_answers: list[str] = []
-    for fq in followup_questions:
+    followup_answer_flags: list[dict[str, Any]] = []
+    for turn_id, fq in enumerate(followup_questions, start=2):
         fa = generate_followup_answer(fq, contexts, prior_turns, persona, generator)
+        answered, answer_reason = validate_followup_answer(
+            fq,
+            fa,
+            generator,
+            conversation_history=_format_turn_history(prior_turns),
+        )
         followup_answers.append(fa)
+        followup_answer_flags.append({
+            "turn_id": turn_id,
+            "query": fq,
+            "response": fa,
+            "flagged": not answered,
+            "reason": answer_reason,
+        })
         prior_turns.append({"user": fq, "assistant": fa})
 
     # Assemble turns list (alternating user/agent)
@@ -510,5 +537,10 @@ def build_conversation(
                 documents=record.documents,
                 contexts=contexts,
             ),
+            "followup_unanswered_flag": {
+                "flagged": any(flag["flagged"] for flag in followup_answer_flags),
+                "flagged_count": sum(1 for flag in followup_answer_flags if flag["flagged"]),
+                "turns": followup_answer_flags,
+            },
         },
     }

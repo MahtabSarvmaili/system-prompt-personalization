@@ -143,6 +143,7 @@ def main() -> None:
 
     intent_drift_flagged_count = 0
     coverage_flagged_count = 0
+    followup_unanswered_count = 0
     with args.output.open("w", encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
             persona, persona_validation = generate_persona(
@@ -200,15 +201,30 @@ def main() -> None:
                     conversation["metadata"]["exact_answer_coverage_flag"]["reason"],
                 )
 
+            if conversation["metadata"]["followup_unanswered_flag"]["flagged"]:
+                followup_unanswered_count += 1
+                flagged_turns = [
+                    turn["turn_id"]
+                    for turn in conversation["metadata"]["followup_unanswered_flag"]["turns"]
+                    if turn["flagged"]
+                ]
+                logger.warning(
+                    "Unanswered follow-up(s) flagged for conversation %d (%s): turns %s",
+                    i,
+                    record.bioasq_id,
+                    flagged_turns,
+                )
+
             out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
     logger.info(
-        "Done. Wrote %d conversations to %s (%d intent drift flags, %d exact answer flags).",
+        "Done. Wrote %d conversations to %s (%d intent drift, %d exact answer, %d follow-up unanswered flags).",
         written,
         args.output,
         intent_drift_flagged_count,
         coverage_flagged_count,
+        followup_unanswered_count,
     )
 
 
