@@ -59,16 +59,25 @@ def _summarise_contexts(
     contexts: list[dict[str, Any]],
     *,
     max_chars: int = _MAX_CONTEXT_CHARS,
+    snippet_len: int = 300,
 ) -> str:
-    """Return a truncated plaintext summary of the context passages."""
+    """Return a truncated plaintext summary of the context passages.
+
+    Args:
+        contexts: List of context passage dicts with at least a ``"text"`` key.
+        max_chars: Total character budget across all passages.
+        snippet_len: Maximum characters to show from each individual passage.
+            Increase this when the caller needs more of each passage to make a
+            reliable judgment (e.g. the grounding check vs. the intent-drift check).
+    """
     parts: list[str] = []
     total = 0
     for i, ctx in enumerate(contexts, start=1):
         text = str(ctx.get("text", "")).strip()
         if not text:
             continue
-        snippet = text[:300]
-        entry = f"[{i}] {snippet}{'...' if len(text) > 300 else ''}"
+        snippet = text[:snippet_len]
+        entry = f"[{i}] {snippet}{'...' if len(text) > snippet_len else ''}"
         total += len(entry)
         if total > max_chars and parts:
             break
@@ -586,7 +595,11 @@ def validate_followup_grounding(
         A tuple ``(answerable, reason)`` where ``answerable`` is ``True`` when
         the question can be answered from the provided contexts.
     """
-    context_summary = _summarise_contexts(contexts, max_chars=_MAX_GROUNDING_CONTEXT_CHARS)
+    context_summary = _summarise_contexts(
+        contexts,
+        max_chars=_MAX_GROUNDING_CONTEXT_CHARS,
+        snippet_len=800,
+    )
     prompt = _FOLLOWUP_GROUNDING_USER.format(
         context_summary=context_summary,
         question=question.strip(),

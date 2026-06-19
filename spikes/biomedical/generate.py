@@ -271,13 +271,15 @@ in the conversation — do not jump to a new topic.
 6. If the passages cannot support a distinct new question, rephrase or narrow \
 an existing angle rather than inventing a new topic.
 
-Output ONLY a valid JSON array of exactly {n} question strings — no preamble, \
-no commentary, no extra text outside the brackets.
+Output ONLY a valid JSON array of question strings — no preamble, no commentary, \
+no extra text outside the brackets. The exact number of questions to generate \
+is specified in the user message.
 
-GOOD output example (your topic will differ):
+GOOD output format example (your topic and count will differ):
 ["What is the standard starting dose used to reverse anticoagulant toxicity?", \
 "How long does INR typically remain elevated after a long-acting anticoagulant exposure?", \
-"Which patient factors are associated with higher risk of serious bleeding complications?"]
+"Which patient factors are associated with higher risk of serious bleeding complications?", \
+"Is vitamin K the first-line reversal agent for all anticoagulant poisonings?"]
 
 Do NOT produce output like any of these:
 ["Based on Abstract 2, what does the NMR analysis show about protein conformation?", \
@@ -308,6 +310,30 @@ focus your questions on what IS covered in the passages, not on the gaps. \
 Output only a JSON array of {n} question strings.\
 """
 
+# ---------------------------------------------------------------------------
+# Grounded fallback question generation
+# Used when the candidate pool is exhausted after filtering, to avoid emitting
+# the generic "Could you elaborate further?" placeholder.
+# ---------------------------------------------------------------------------
+
+_FALLBACK_QUESTION_SYSTEM = """\
+You are generating a single medical follow-up question. \
+Your question must be completely and directly answerable using only \
+the provided context passages — not from memory or general knowledge. \
+Write a clear, specific question about the most concrete or central fact \
+stated in the passages. \
+Output only the question string, with no preamble, numbering, or explanation.\
+"""
+
+_FALLBACK_QUESTION_USER = """\
+## Context passages
+{context}
+
+Write one specific question about the medical information above \
+whose answer is explicitly contained in the passages. \
+Output only the question.\
+"""
+
 
 def generate_followup_questions(
     question: str,
@@ -318,13 +344,17 @@ def generate_followup_questions(
     *,
     n: int = NUM_FOLLOWUPS,
     verify_grounding: bool = True,
+    oversample_factor: int = 2,
 ) -> list[str]:
     """Generate follow-up questions seeded by persona goals and constrained to the context.
 
-    Generated candidates are filtered by a hallucinated-premise pattern check and,
-    when ``verify_grounding`` is True, a predictive LLM grounding check against the
-    provided contexts. Questions that fail either check are dropped; if fewer than
-    ``n`` survive, the list is padded with generic continuations.
+    The model is asked to generate ``raw_n = n * oversample_factor`` candidate
+    questions in a single call. When ``verify_grounding`` is True, candidates
+    are then filtered by a hallucinated-premise pattern check and a predictive
+    LLM grounding check; the best ``n`` survivors are returned. Oversampling
+    ensures that enough grounded candidates remain even after filtering, greatly
+    reducing the chance of hitting the generic "Could you elaborate further?"
+    padding fallback.
 
     Args:
         question: The turn-1 user question.
@@ -334,15 +364,19 @@ def generate_followup_questions(
             These should be the same passages that will be used to generate the
             follow-up answers, so that question generation and answering are aligned.
         generator: LLM generator.
-        n: Number of follow-up questions to generate (default 3).
+        n: Target number of follow-up questions to return (default 3).
         verify_grounding: When True, run a predictive grounding check on each
             candidate and drop questions that cannot be answered from ``contexts``.
+        oversample_factor: Multiplier applied to ``n`` to determine how many
+            candidates to request from the model. Higher values reduce fallback
+            risk at the cost of a slightly larger prompt. Capped so that
+            ``raw_n`` never exceeds ``n + 5``.
 
     Returns:
         A list of exactly ``n`` follow-up question strings.
     """
+    raw_n = min(n * oversample_factor, n + 5)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
-    system_prompt = _FOLLOWUP_SYSTEM.format(n=n)
     prompt = _FOLLOWUP_USER_TEMPLATE.format(
         role=persona.role,
         medical_literacy=persona.medical_literacy,
@@ -351,13 +385,13 @@ def generate_followup_questions(
         context=_format_contexts_for_generation(contexts),
         question=question.strip(),
         answer=answer.strip()[:600],
-        n=n,
+        n=raw_n,
     )
-    raw = generator.generate(prompt, system_prompt=system_prompt).strip()
-    candidates = _parse_followup_list(raw, n=n)
+    raw = generator.generate(prompt, system_prompt=_FOLLOWUP_SYSTEM).strip()
+    candidates = _parse_followup_list(raw, n=raw_n)
 
     if not verify_grounding:
-        return candidates
+        return _pad_with_fallbacks(candidates, n, contexts, generator)
 
     return _filter_grounded_questions(candidates, contexts, generator, n=n)
 
@@ -372,10 +406,13 @@ def _filter_grounded_questions(
     """Drop candidates that reference passages by number or fail a grounding check.
 
     Each surviving question is verified to be answerable from ``contexts`` before
-    being included in the final list.
+    being included in the final list. Any remaining slots after filtering are filled
+    with context-grounded fallback questions rather than generic placeholders.
     """
     grounded: list[str] = []
     for q in candidates:
+        if len(grounded) >= n:
+            break  # stop early once we have enough
         if _HALLUCINATED_PREMISE_RE.search(q):
             logger.info("Follow-up dropped (numbered passage reference): %s", q[:80])
             continue
@@ -391,11 +428,13 @@ def _filter_grounded_questions(
 
     if len(grounded) < n:
         logger.warning(
-            "Only %d/%d follow-up questions passed grounding checks; padding remainder.",
+            "Only %d/%d follow-up questions passed grounding checks; "
+            "filling remaining %d slot(s) with grounded fallbacks.",
             len(grounded),
             n,
+            n - len(grounded),
         )
-    return _pad_or_trim(grounded, n)
+    return _pad_with_fallbacks(grounded, n, contexts, generator)
 
 
 def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int:
@@ -428,7 +467,13 @@ def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int
 
 
 def _parse_followup_list(raw: str, *, n: int) -> list[str]:
-    """Parse a JSON array of follow-up questions from LLM output."""
+    """Parse up to ``n`` follow-up questions from raw LLM output.
+
+    Returns however many questions were successfully parsed (up to ``n``).
+    Does NOT pad the result — callers are responsible for padding via
+    ``_pad_or_trim``. Returns an empty list only when the output is
+    completely unparseable.
+    """
     # Try extracting a JSON array anywhere in the response
     match = re.search(r"\[.*?\]", raw, re.DOTALL)
     if match:
@@ -437,7 +482,7 @@ def _parse_followup_list(raw: str, *, n: int) -> list[str]:
             if isinstance(parsed, list):
                 questions = [str(q).strip() for q in parsed if str(q).strip()]
                 if questions:
-                    return _pad_or_trim(questions, n)
+                    return questions[:n]
         except json.JSONDecodeError:
             pass
 
@@ -448,15 +493,15 @@ def _parse_followup_list(raw: str, *, n: int) -> list[str]:
         if line.strip() and re.match(r"^[\d\.\-\*\)]", line.strip())
     ]
     if lines:
-        return _pad_or_trim(lines, n)
+        return lines[:n]
 
     # Last resort: split by question marks
     segments = [s.strip() + "?" for s in raw.split("?") if s.strip()]
     if segments:
-        return _pad_or_trim(segments, n)
+        return segments[:n]
 
-    logger.warning("Could not parse follow-up questions from LLM output; using placeholders.")
-    return [f"Can you tell me more about this? (follow-up {i + 1})" for i in range(n)]
+    logger.warning("Could not parse follow-up questions from LLM output.")
+    return []
 
 
 def _pad_or_trim(questions: list[str], n: int) -> list[str]:
@@ -467,8 +512,56 @@ def _pad_or_trim(questions: list[str], n: int) -> list[str]:
     return questions
 
 
+def _generate_grounded_fallback(
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+) -> str:
+    """Generate a single simple question that is directly answerable from ``contexts``.
+
+    Used as a last resort when the grounding filter exhausts the candidate pool.
+    The question is phrased to ask about the most prominent fact in the passages,
+    making it robustly answerable even with very limited context.
+    If generation fails, returns a generic but still answerable summary question.
+    """
+    context_text = _format_contexts_for_generation(contexts, max_chars=2000)
+    prompt = _FALLBACK_QUESTION_USER.format(context=context_text)
+    try:
+        result = generator.generate(prompt, system_prompt=_FALLBACK_QUESTION_SYSTEM).strip()
+        # Take the last non-empty line in case the model adds a preamble.
+        lines = [line.strip() for line in result.splitlines() if line.strip()]
+        if lines:
+            candidate = lines[-1] if lines[-1].endswith("?") else lines[0]
+            # Sanity: reject if too short or looks like a refusal
+            if len(candidate) > 15 and candidate.endswith("?"):
+                return candidate
+    except Exception:
+        logger.warning("Grounded fallback question generation failed.", exc_info=True)
+    return "What is the main finding or conclusion described in the provided information?"
+
+
+def _pad_with_fallbacks(
+    questions: list[str],
+    n: int,
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+) -> list[str]:
+    """Pad ``questions`` to exactly ``n`` items using context-grounded fallbacks.
+
+    Each missing slot is filled with a question generated from ``contexts`` rather
+    than with the generic "Could you elaborate further?" placeholder, so the resulting
+    question is still answerable by the assistant.
+    """
+    result = list(questions[:n])
+    while len(result) < n:
+        logger.info(
+            "Generating grounded fallback question (%d/%d).", len(result) + 1, n
+        )
+        result.append(_generate_grounded_fallback(contexts, generator))
+    return result
+
+
 # ---------------------------------------------------------------------------
-# Step 4: generate_followup_answer (Option A — no ideal_answer hint)
+# Step 4: generate_followup_answer
 # ---------------------------------------------------------------------------
 
 _FOLLOWUP_ANSWER_TEMPLATE = """\
