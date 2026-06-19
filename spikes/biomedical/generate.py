@@ -317,15 +317,27 @@ Output only a JSON array of {n} question strings.\
 # ---------------------------------------------------------------------------
 
 _FALLBACK_QUESTION_SYSTEM = """\
-You are generating a single medical follow-up question. \
-Your question must be completely and directly answerable using only \
+You are generating medical follow-up questions. \
+Every question must be completely and directly answerable using only \
 the provided context passages — not from memory or general knowledge. \
-Write a clear, specific question about the most concrete or central fact \
-stated in the passages. \
-Output only the question string, with no preamble, numbering, or explanation.\
+Write clear, specific questions about concrete facts stated in the passages. \
+Output only a JSON array of question strings, with no preamble or explanation.\
 """
 
-_FALLBACK_QUESTION_USER = """\
+_FALLBACK_BATCH_USER = """\
+## Context passages
+{context}
+
+## Questions already asked (do NOT repeat or rephrase any of these)
+{prior}
+
+Write exactly {n} NEW questions about the medical information above, \
+each asking about a DIFFERENT specific fact stated in the passages. \
+Do not duplicate or rephrase any question listed above. \
+Output only a JSON array of exactly {n} question strings.\
+"""
+
+_FALLBACK_SINGLE_USER = """\
 ## Context passages
 {context}
 
@@ -512,31 +524,72 @@ def _pad_or_trim(questions: list[str], n: int) -> list[str]:
     return questions
 
 
+_SAFE_FALLBACK = "What is the main finding or conclusion described in the provided information?"
+
+
+def _generate_grounded_fallbacks_batch(
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+    *,
+    n: int,
+    prior_questions: list[str],
+) -> list[str]:
+    """Generate ``n`` diverse fallback questions in a single LLM call.
+
+    Passing ``prior_questions`` to the prompt prevents the model from repeating
+    questions already committed to the conversation. Generating all needed
+    fallbacks at once also exploits the model's natural within-array diversity
+    (it self-avoids repetition across items in a JSON array), which is more
+    reliable than post-hoc deduplication or successive single-item calls.
+
+    Returns however many questions were successfully parsed (up to ``n``).
+    Returns an empty list on failure so the caller can fall back gracefully.
+    """
+    context_text = _format_contexts_for_generation(contexts, max_chars=2000)
+    prior_text = (
+        "\n".join(f"- {q}" for q in prior_questions)
+        if prior_questions
+        else "(none)"
+    )
+    prompt = _FALLBACK_BATCH_USER.format(
+        context=context_text,
+        prior=prior_text,
+        n=n,
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_FALLBACK_QUESTION_SYSTEM).strip()
+        candidates = _parse_followup_list(raw, n=n)
+        if candidates:
+            logger.info(
+                "Batch fallback: requested %d, parsed %d questions.", n, len(candidates)
+            )
+            return candidates
+    except Exception:
+        logger.warning("Batch fallback question generation failed.", exc_info=True)
+    return []
+
+
 def _generate_grounded_fallback(
     contexts: list[dict[str, Any]],
     generator: Generator,
 ) -> str:
-    """Generate a single simple question that is directly answerable from ``contexts``.
+    """Generate a single fallback question directly answerable from ``contexts``.
 
-    Used as a last resort when the grounding filter exhausts the candidate pool.
-    The question is phrased to ask about the most prominent fact in the passages,
-    making it robustly answerable even with very limited context.
-    If generation fails, returns a generic but still answerable summary question.
+    Used when batch generation fails entirely. Returns a safe generic question
+    if the model output cannot be parsed or is too short.
     """
     context_text = _format_contexts_for_generation(contexts, max_chars=2000)
-    prompt = _FALLBACK_QUESTION_USER.format(context=context_text)
+    prompt = _FALLBACK_SINGLE_USER.format(context=context_text)
     try:
         result = generator.generate(prompt, system_prompt=_FALLBACK_QUESTION_SYSTEM).strip()
-        # Take the last non-empty line in case the model adds a preamble.
         lines = [line.strip() for line in result.splitlines() if line.strip()]
         if lines:
             candidate = lines[-1] if lines[-1].endswith("?") else lines[0]
-            # Sanity: reject if too short or looks like a refusal
             if len(candidate) > 15 and candidate.endswith("?"):
                 return candidate
     except Exception:
-        logger.warning("Grounded fallback question generation failed.", exc_info=True)
-    return "What is the main finding or conclusion described in the provided information?"
+        logger.warning("Single fallback question generation failed.", exc_info=True)
+    return _SAFE_FALLBACK
 
 
 def _pad_with_fallbacks(
@@ -547,16 +600,34 @@ def _pad_with_fallbacks(
 ) -> list[str]:
     """Pad ``questions`` to exactly ``n`` items using context-grounded fallbacks.
 
-    Each missing slot is filled with a question generated from ``contexts`` rather
-    than with the generic "Could you elaborate further?" placeholder, so the resulting
-    question is still answerable by the assistant.
+    All needed fallbacks are generated in a **single batch call** so the model
+    can produce diverse questions covering different aspects of the context, with
+    already-committed questions passed as negative examples to prevent repetition.
+
+    Falls back to individual single-shot generation if batch parsing fails, and
+    finally to a generic safe question if that also fails.
     """
     result = list(questions[:n])
+    needed = n - len(result)
+    if needed <= 0:
+        return result
+
+    logger.info("Generating %d grounded fallback question(s) via batch call.", needed)
+    batch = _generate_grounded_fallbacks_batch(
+        contexts, generator, n=needed, prior_questions=result
+    )
+    result.extend(batch[:needed])
+
+    # If batch generation produced fewer than needed, fill remaining slots
+    # individually as a last resort.
     while len(result) < n:
-        logger.info(
-            "Generating grounded fallback question (%d/%d).", len(result) + 1, n
+        logger.warning(
+            "Batch fallback short (%d/%d); falling back to single-shot generation.",
+            len(result),
+            n,
         )
         result.append(_generate_grounded_fallback(contexts, generator))
+
     return result
 
 
