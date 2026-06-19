@@ -4,11 +4,20 @@ Generates a 4-turn (8-message) multi-turn conversation for each
 (BioASQRecord, MedicalPersona) pair:
 
     Turn 1: persona-rewritten initial question + assistant answer (with ideal_answer hint)
-    Turn 2: first follow-up question  + assistant answer (context-constrained, Option A)
+    Turn 2: first follow-up question  + assistant answer
     Turn 3: second follow-up question + assistant answer
     Turn 4: third follow-up question  + assistant answer
 
-All four turns share the same context passages (Option A).
+Turn 1 answers are grounded in the BioASQ snippet contexts.
+Follow-up questions are generated from — and follow-up answers are grounded in —
+the full PubMed abstracts for the same PMIDs, falling back to snippets when
+abstracts are unavailable. This ensures the context used for generation matches
+the context used for answering, eliminating the question/answer context mismatch.
+
+Follow-up questions are filtered by a hallucinated-premise pattern check and
+a predictive LLM grounding check before being committed to the conversation.
+The number of follow-ups is reduced automatically when the available context is
+too thin to support the default of three distinct questions.
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ try:
     from spikes.biomedical.validate import (
         validate_exact_answer_coverage,
         validate_followup_answer,
+        validate_followup_grounding,
         validate_intent_drift,
     )
 except ModuleNotFoundError:
@@ -34,6 +44,7 @@ except ModuleNotFoundError:
     from validate import (
         validate_exact_answer_coverage,
         validate_followup_answer,
+        validate_followup_grounding,
         validate_intent_drift,
     )
 
@@ -41,6 +52,18 @@ except ModuleNotFoundError:
 logger = logging.getLogger(__name__)
 
 NUM_FOLLOWUPS = 3
+
+# Minimum total context characters required to generate follow-up questions.
+# Below this threshold the follow-up count is reduced to avoid unanswerable turns.
+_MIN_CONTEXT_CHARS_FOR_FOLLOWUPS = 300
+
+# Regex that detects questions referencing passages/abstracts by number — a reliable
+# signal that the model is grounding a question in the labelled context view it was
+# shown during generation, which won't be available when the answer is produced.
+_HALLUCINATED_PREMISE_RE = re.compile(
+    r"\b(?:abstract|passage)\s+\d+\b",
+    re.IGNORECASE,
+)
 
 # ---------------------------------------------------------------------------
 # Generator protocol (mirrors spikes/persona_extractor.py)
@@ -78,6 +101,30 @@ def _format_contexts(
             break
         parts.append(entry)
     return "\n\n".join(parts) if parts else "(no context available)"
+
+
+def _format_contexts_for_generation(
+    contexts: list[dict[str, Any]],
+    *,
+    max_chars: int = _MAX_FOLLOWUP_CONTEXT_CHARS,
+) -> str:
+    """Format contexts for follow-up question generation without numbered labels.
+
+    Labels are deliberately omitted so the model cannot reference passages by number
+    in the questions it generates (e.g. "as stated in Abstract 2").
+    Passages are separated by a horizontal rule instead.
+    """
+    parts: list[str] = []
+    total = 0
+    for ctx in contexts:
+        text = str(ctx.get("text", "")).strip()
+        if not text:
+            continue
+        total += len(text)
+        if total > max_chars and parts:
+            break
+        parts.append(text)
+    return "\n\n---\n\n".join(parts) if parts else "(no context available)"
 
 
 # ---------------------------------------------------------------------------
@@ -210,14 +257,33 @@ You are simulating a medical user asking follow-up questions after receiving \
 an answer from an assistant. Generate realistic, natural follow-up questions \
 that this specific user would ask next.
 
-CRITICAL CONSTRAINTS:
-1. Each question must be answerable using ONLY the provided PubMed abstracts.
-2. Each question must flow naturally from the conversation so far.
-3. Each question must reflect the user's role, literacy, and goals.
-4. Do NOT introduce topics not supported by the abstracts.
+RULES — follow every rule strictly:
+1. Every question must be directly answerable from the context passages shown \
+in the user message. Ask only about facts that are explicitly stated in those \
+passages or in the assistant's previous answer.
+2. Each question must deepen, clarify, or extend a specific point already raised \
+in the conversation — do not jump to a new topic.
+3. Each question must reflect the user's role, literacy level, and goals.
+4. NEVER reference a passage or abstract by number (e.g. do NOT write \
+"as stated in Abstract 2" or "according to Passage 3").
+5. NEVER introduce a factual premise that is not stated in the passages \
+(e.g. do NOT write "given that X occurs..." unless X is explicitly in the text).
+6. If the passages cannot support a distinct new question, rephrase or narrow \
+an existing angle rather than inventing a new topic.
 
-Output exactly a JSON array of {n} strings and nothing else.
-Example: ["Question one?", "Question two?", "Question three?"]\
+Output ONLY a valid JSON array of exactly {n} question strings — no preamble, \
+no commentary, no extra text outside the brackets.
+
+GOOD output example (your topic will differ):
+["What is the standard starting dose used to reverse anticoagulant toxicity?", \
+"How long does INR typically remain elevated after a long-acting anticoagulant exposure?", \
+"Which patient factors are associated with higher risk of serious bleeding complications?"]
+
+Do NOT produce output like any of these:
+["Based on Abstract 2, what does the NMR analysis show about protein conformation?", \
+"Could you elaborate further? (follow-up 2)", \
+"Given the lack of cannabinoid receptor interaction discussed in the passage, \
+how is this clinically managed?"]\
 """
 
 _FOLLOWUP_USER_TEMPLATE = """\
@@ -227,7 +293,7 @@ _FOLLOWUP_USER_TEMPLATE = """\
 - Emotional context: {emotional_context}
 - User goals: {goals}
 
-## PubMed abstracts (follow-up questions must be answerable from these)
+## Available context passages (questions must be answerable from these)
 {context}
 
 ## Conversation so far
@@ -235,8 +301,10 @@ User: {question}
 Assistant: {answer}
 
 Generate exactly {n} follow-up questions this user would naturally ask next. \
-Ground each question in the provided PubMed abstracts. \
-Seed the questions around the user's goals above. \
+Base each question only on facts explicitly present in the passages or the \
+assistant's answer above — do not assume or invent additional details. \
+If the assistant's answer noted that certain information was unavailable, \
+focus your questions on what IS covered in the passages, not on the gaps. \
 Output only a JSON array of {n} question strings.\
 """
 
@@ -249,20 +317,29 @@ def generate_followup_questions(
     generator: Generator,
     *,
     n: int = NUM_FOLLOWUPS,
+    verify_grounding: bool = True,
 ) -> list[str]:
     """Generate follow-up questions seeded by persona goals and constrained to the context.
+
+    Generated candidates are filtered by a hallucinated-premise pattern check and,
+    when ``verify_grounding`` is True, a predictive LLM grounding check against the
+    provided contexts. Questions that fail either check are dropped; if fewer than
+    ``n`` survive, the list is padded with generic continuations.
 
     Args:
         question: The turn-1 user question.
         answer: The turn-1 assistant answer.
         persona: The user persona (used to seed goals and literacy).
         contexts: Context passages (follow-ups must be answerable from these).
+            These should be the same passages that will be used to generate the
+            follow-up answers, so that question generation and answering are aligned.
         generator: LLM generator.
         n: Number of follow-up questions to generate (default 3).
+        verify_grounding: When True, run a predictive grounding check on each
+            candidate and drop questions that cannot be answered from ``contexts``.
 
     Returns:
-        A list of exactly ``n`` follow-up question strings. If fewer can be
-        parsed, the list is padded with generic continuations.
+        A list of exactly ``n`` follow-up question strings.
     """
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
     system_prompt = _FOLLOWUP_SYSTEM.format(n=n)
@@ -271,18 +348,83 @@ def generate_followup_questions(
         medical_literacy=persona.medical_literacy,
         emotional_context=persona.emotional_context,
         goals=goals_text,
-        context=_format_contexts(
-            contexts,
-            max_chars=_MAX_FOLLOWUP_CONTEXT_CHARS,
-            label="Abstract",
-        ),
+        context=_format_contexts_for_generation(contexts),
         question=question.strip(),
         answer=answer.strip()[:600],
         n=n,
     )
     raw = generator.generate(prompt, system_prompt=system_prompt).strip()
-    questions = _parse_followup_list(raw, n=n)
-    return questions
+    candidates = _parse_followup_list(raw, n=n)
+
+    if not verify_grounding:
+        return candidates
+
+    return _filter_grounded_questions(candidates, contexts, generator, n=n)
+
+
+def _filter_grounded_questions(
+    candidates: list[str],
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+    *,
+    n: int,
+) -> list[str]:
+    """Drop candidates that reference passages by number or fail a grounding check.
+
+    Each surviving question is verified to be answerable from ``contexts`` before
+    being included in the final list.
+    """
+    grounded: list[str] = []
+    for q in candidates:
+        if _HALLUCINATED_PREMISE_RE.search(q):
+            logger.info("Follow-up dropped (numbered passage reference): %s", q[:80])
+            continue
+        answerable, reason = validate_followup_grounding(q, contexts, generator)
+        if answerable:
+            grounded.append(q)
+        else:
+            logger.info(
+                "Follow-up dropped (grounding check failed): %s | %s",
+                q[:80],
+                reason,
+            )
+
+    if len(grounded) < n:
+        logger.warning(
+            "Only %d/%d follow-up questions passed grounding checks; padding remainder.",
+            len(grounded),
+            n,
+        )
+    return _pad_or_trim(grounded, n)
+
+
+def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int:
+    """Return a reduced follow-up count for contexts that are too thin.
+
+    Very short contexts cannot support multiple distinct, answerable follow-up
+    questions. Reducing ``n`` avoids padding the conversation with unanswerable
+    generic placeholders.
+
+    Thresholds:
+        < 300 chars  → 1 follow-up
+        300–899 chars → 2 follow-ups
+        ≥ 900 chars  → max_n (default 3)
+    """
+    total_chars = sum(len(str(c.get("text", ""))) for c in contexts)
+    if total_chars < _MIN_CONTEXT_CHARS_FOR_FOLLOWUPS:
+        effective = 1
+    elif total_chars < _MIN_CONTEXT_CHARS_FOR_FOLLOWUPS * 3:
+        effective = min(2, max_n)
+    else:
+        effective = max_n
+    if effective < max_n:
+        logger.info(
+            "Thin context (%d chars): reducing follow-up count from %d to %d.",
+            total_chars,
+            max_n,
+            effective,
+        )
+    return effective
 
 
 def _parse_followup_list(raw: str, *, n: int) -> list[str]:
@@ -351,14 +493,17 @@ def generate_followup_answer(
     persona: MedicalPersona,
     generator: Generator,
 ) -> str:
-    """Generate the assistant's answer to a follow-up question (Option A).
+    """Generate the assistant's answer to a follow-up question.
 
     No ideal_answer hint is used — the answer is grounded solely in the
-    original context passages, consistent with how a real RAG system operates.
+    provided context passages. These should be the same passages used for
+    follow-up question generation (full PubMed abstracts when available) so
+    that questions and answers are grounded in the same text.
 
     Args:
         question: The follow-up question.
-        contexts: Original context passages (shared across all turns, Option A).
+        contexts: Context passages used to ground the answer. Should match the
+            passages used during follow-up question generation.
         prior_turns: List of prior ``{"user": ..., "assistant": ...}`` dicts.
         persona: Used to derive the system prompt.
         generator: LLM generator.
@@ -373,7 +518,7 @@ def generate_followup_answer(
     history_text = "\n".join(history_lines) if history_lines else "(start of conversation)"
 
     prompt = _FOLLOWUP_ANSWER_TEMPLATE.format(
-        context=_format_contexts(contexts),
+        context=_format_contexts(contexts, max_chars=_MAX_FOLLOWUP_CONTEXT_CHARS),
         history=history_text,
         question=question.strip(),
     )
@@ -468,24 +613,29 @@ def build_conversation(
     )
 
     # Turns 2-4: follow-up questions and answers
+    # Both question generation and answering use the same followup_contexts (full
+    # PubMed abstracts when available) so that the context scope is identical for
+    # both steps — eliminating the generation/answering mismatch.
     followup_contexts, followup_context_source = _followup_contexts_for_record(
         record,
         contexts,
         abstract_cache=abstract_cache,
     )
+    effective_n = _effective_followup_count(followup_contexts, NUM_FOLLOWUPS)
     followup_questions = generate_followup_questions(
         rewritten,
         answer_1,
         persona,
         followup_contexts,
         generator,
+        n=effective_n,
     )
 
     prior_turns = [{"user": rewritten, "assistant": answer_1}]
     followup_answers: list[str] = []
     followup_answer_flags: list[dict[str, Any]] = []
     for turn_id, fq in enumerate(followup_questions, start=2):
-        fa = generate_followup_answer(fq, contexts, prior_turns, persona, generator)
+        fa = generate_followup_answer(fq, followup_contexts, prior_turns, persona, generator)
         answered, answer_reason = validate_followup_answer(
             fq,
             fa,
@@ -532,6 +682,8 @@ def build_conversation(
                 **coverage_details,
             },
             "followup_context_source": followup_context_source,
+            "followup_context_count": len(followup_contexts),
+            "followup_effective_n": effective_n,
             "followup_pmids": extract_pmids(
                 record.snippets,
                 documents=record.documents,

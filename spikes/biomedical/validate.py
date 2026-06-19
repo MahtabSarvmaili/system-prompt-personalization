@@ -55,7 +55,11 @@ Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
 _MAX_CONTEXT_CHARS = 1500
 
 
-def _summarise_contexts(contexts: list[dict[str, Any]]) -> str:
+def _summarise_contexts(
+    contexts: list[dict[str, Any]],
+    *,
+    max_chars: int = _MAX_CONTEXT_CHARS,
+) -> str:
     """Return a truncated plaintext summary of the context passages."""
     parts: list[str] = []
     total = 0
@@ -66,7 +70,7 @@ def _summarise_contexts(contexts: list[dict[str, Any]]) -> str:
         snippet = text[:300]
         entry = f"[{i}] {snippet}{'...' if len(text) > 300 else ''}"
         total += len(entry)
-        if total > _MAX_CONTEXT_CHARS and parts:
+        if total > max_chars and parts:
             break
         parts.append(entry)
     return "\n\n".join(parts) if parts else "(no context passages)"
@@ -521,3 +525,101 @@ def validate_followup_answer(
             reason,
         )
     return passed, reason
+
+
+# ---------------------------------------------------------------------------
+# Follow-up grounding check (predictive — run before generating the answer)
+# ---------------------------------------------------------------------------
+
+_FOLLOWUP_GROUNDING_SYSTEM = """\
+You are a medical question answerability checker. \
+Decide whether a follow-up question can be answered using only the provided \
+context passages.
+
+A question IS answerable when the passages contain enough explicit information \
+to give a meaningful, specific response.
+
+A question is NOT answerable when it:
+- Asks about a topic not covered anywhere in the passages
+- Contains a factual premise that is not stated in the passages
+- References a specific passage or abstract by number (e.g. "Abstract 2") \
+  rather than asking about the content itself
+- Requires external knowledge or data not present in the passages
+
+Respond with a JSON object and nothing else:
+{"answerable": true, "reason": "<brief explanation>"}
+or
+{"answerable": false, "reason": "<brief explanation of what is missing>"}
+"""
+
+_FOLLOWUP_GROUNDING_USER = """\
+## Available context passages
+{context_summary}
+
+## Follow-up question
+{question}
+
+Can this follow-up question be answered from the context passages above? \
+Answer with a JSON object: {{"answerable": true/false, "reason": "..."}}\
+"""
+
+_MAX_GROUNDING_CONTEXT_CHARS = 3000
+
+
+def validate_followup_grounding(
+    question: str,
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+) -> tuple[bool, str]:
+    """Check whether a follow-up question is answerable from the provided contexts.
+
+    This is a *predictive* check run before generating the assistant response.
+    Use it to filter out questions that reach beyond the available context before
+    committing them to the conversation.
+
+    Args:
+        question: A candidate follow-up question.
+        contexts: The context passages that will be available to answer the question.
+        generator: LLM generator conforming to the ``Generator`` protocol.
+
+    Returns:
+        A tuple ``(answerable, reason)`` where ``answerable`` is ``True`` when
+        the question can be answered from the provided contexts.
+    """
+    context_summary = _summarise_contexts(contexts, max_chars=_MAX_GROUNDING_CONTEXT_CHARS)
+    prompt = _FOLLOWUP_GROUNDING_USER.format(
+        context_summary=context_summary,
+        question=question.strip(),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_FOLLOWUP_GROUNDING_SYSTEM)
+        raw_stripped = raw.strip()
+        # Try direct JSON parse
+        try:
+            data = json.loads(raw_stripped)
+            answerable = bool(data.get("answerable", True))
+            reason = str(data.get("reason", "")).strip()
+            return answerable, reason
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        # Try embedded JSON object
+        match = re.search(r"\{[^{}]+\}", raw_stripped, re.DOTALL)
+        if match:
+            try:
+                data = json.loads(match.group())
+                answerable = bool(data.get("answerable", True))
+                reason = str(data.get("reason", "")).strip()
+                return answerable, reason
+            except (json.JSONDecodeError, AttributeError):
+                pass
+        # Keyword fallback
+        lower = raw_stripped.lower()
+        if '"answerable": false' in lower or "answerable: false" in lower:
+            return False, raw_stripped[:200]
+        return True, raw_stripped[:200]
+    except Exception:
+        logger.warning(
+            "Follow-up grounding check failed (LLM error); assuming answerable.",
+            exc_info=True,
+        )
+        return True, "grounding check skipped due to LLM error"
