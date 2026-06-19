@@ -3,7 +3,7 @@
 Includes:
 - Persona question-fit validation (LLM-based, soft flag).
 - Intent drift validation for persona-rewritten questions (LLM-based, soft flag).
-- Exact answer coverage validation for the first agent response (deterministic).
+- Exact answer coverage validation for the first agent response (deterministic, with LLM judge fallback).
 """
 
 from __future__ import annotations
@@ -198,11 +198,95 @@ def _response_contains_term(response: str, term: str) -> bool:
     return term_lower in response_lower
 
 
+def _format_exact_answer_groups(groups: list[list[str]]) -> str:
+    lines: list[str] = []
+    for i, group in enumerate(groups, start=1):
+        if len(group) == 1:
+            lines.append(f"{i}. {group[0]}")
+        else:
+            lines.append(f"{i}. {' OR '.join(group)}")
+    return "\n".join(lines)
+
+
+def _format_ideal_answers(ideal_answers: list[str]) -> str:
+    if not ideal_answers:
+        return "(none provided)"
+    return "\n".join(f"- {answer}" for answer in ideal_answers)
+
+
+_EXACT_COVERAGE_JUDGE_SYSTEM = """\
+You are a medical answer evaluator for BioASQ-style questions. \
+Determine whether an assistant response conveys all required exact answers, \
+even when phrased differently from the reference strings.
+
+Accept paraphrases, synonyms, and clinically equivalent wording when the same \
+medical fact is clearly stated. Reject responses that omit a required fact, \
+contradict it, or are too vague to confirm it.
+
+Respond with a JSON object and nothing else:
+{"passes": true, "reason": "<brief explanation>"}
+or
+{"passes": false, "reason": "<brief explanation of what is missing or wrong>"}
+"""
+
+_EXACT_COVERAGE_JUDGE_USER = """\
+## Question
+{question}
+
+## Required exact answers
+Each numbered item must be satisfied. Items with OR list acceptable alternatives.
+
+{exact_answers}
+
+## Expert ideal answers (reference context only)
+{ideal_answers}
+
+## Assistant response to evaluate
+{agent_response}
+
+Does the assistant response correctly convey ALL required exact answers, \
+allowing reasonable paraphrase? \
+Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
+"""
+
+
+def _judge_exact_answer_coverage_llm(
+    agent_response: str,
+    exact_answer_groups: list[list[str]],
+    ideal_answers: list[str],
+    question: str,
+    generator: Generator,
+) -> tuple[bool, str]:
+    prompt = _EXACT_COVERAGE_JUDGE_USER.format(
+        question=question.strip() or "(not provided)",
+        exact_answers=_format_exact_answer_groups(exact_answer_groups),
+        ideal_answers=_format_ideal_answers(ideal_answers),
+        agent_response=agent_response.strip(),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_EXACT_COVERAGE_JUDGE_SYSTEM)
+        return _parse_response(raw)
+    except Exception:
+        logger.warning(
+            "Exact answer LLM judge failed; keeping substring mismatch result.",
+            exc_info=True,
+        )
+        return False, "LLM judge skipped due to error"
+
+
 def validate_exact_answer_coverage(
     agent_response: str,
     exact_answer: Any,
-) -> tuple[bool, str, list[list[str]]]:
+    *,
+    ideal_answers: list[str] | None = None,
+    question: str = "",
+    generator: Generator | None = None,
+) -> tuple[bool, str, list[list[str]], dict[str, Any]]:
     """Check whether the first agent response covers all BioASQ exact answers.
+
+    Uses deterministic substring matching first. When matches fail and a
+    ``generator`` is available, an LLM judge uses ``ideal_answers`` as
+    reference context to accept clinically equivalent paraphrases.
 
     This is a *soft* validation: callers store the result as metadata but do
     not discard or regenerate the item automatically.
@@ -210,31 +294,78 @@ def validate_exact_answer_coverage(
     Args:
         agent_response: The turn-1 assistant response text.
         exact_answer: BioASQ ``exact_answer`` value (string, list, or nested list).
+        ideal_answers: BioASQ expert ideal answers used by the LLM judge.
+        question: Source question text, included in the LLM judge prompt.
+        generator: Optional LLM used when substring matching fails.
 
     Returns:
-        A tuple ``(passed, reason, missing_groups)`` where ``missing_groups``
-        lists the OR-groups with no matching alternative in the response.
+        A tuple ``(passed, reason, missing_groups, details)`` where
+        ``missing_groups`` lists OR-groups with no substring match and
+        ``details`` contains match/judge metadata.
     """
     groups = flatten_exact_answer(exact_answer)
+    details: dict[str, Any] = {
+        "match_method": "none",
+        "llm_judge_used": False,
+        "llm_judge_passed": None,
+        "llm_judge_reason": "",
+    }
     if not groups:
-        return True, "no exact answers to validate", []
+        details["match_method"] = "none"
+        return True, "no exact answers to validate", [], details
 
     missing_groups: list[list[str]] = []
     for group in groups:
         if not any(_response_contains_term(agent_response, alt) for alt in group):
             missing_groups.append(group)
 
-    if missing_groups:
-        missing_desc = "; ".join(" or ".join(group) for group in missing_groups)
+    if not missing_groups:
+        details["match_method"] = "substring"
+        return True, "all exact answers present", [], details
+
+    missing_desc = "; ".join(" or ".join(group) for group in missing_groups)
+    if generator is None:
+        details["match_method"] = "substring"
         reason = f"missing exact answers: {missing_desc}"
         logger.info(
-            "Exact answer coverage flagged.\n  Missing: %s\n  Response: %s",
+            "Exact answer coverage flagged (substring only).\n  Missing: %s\n  Response: %s",
             missing_desc,
             agent_response[:200],
         )
-        return False, reason, missing_groups
+        return False, reason, missing_groups, details
 
-    return True, "all exact answers present", []
+    judge_passed, judge_reason = _judge_exact_answer_coverage_llm(
+        agent_response,
+        groups,
+        ideal_answers or [],
+        question,
+        generator,
+    )
+    details["llm_judge_used"] = True
+    details["llm_judge_passed"] = judge_passed
+    details["llm_judge_reason"] = judge_reason
+
+    if judge_passed:
+        details["match_method"] = "llm_judge"
+        reason = f"LLM judge accepted rephrased answer: {judge_reason}"
+        logger.info(
+            "Exact answer coverage accepted by LLM judge after substring miss.\n  Reason: %s",
+            judge_reason,
+        )
+        return True, reason, missing_groups, details
+
+    details["match_method"] = "substring"
+    reason = (
+        f"missing exact answers: {missing_desc}; "
+        f"LLM judge rejected rephrased answer: {judge_reason}"
+    )
+    logger.info(
+        "Exact answer coverage flagged.\n  Missing: %s\n  LLM judge: %s\n  Response: %s",
+        missing_desc,
+        judge_reason,
+        agent_response[:200],
+    )
+    return False, reason, missing_groups, details
 
 
 _PERSONA_FIT_SYSTEM = """\

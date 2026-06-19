@@ -398,9 +398,14 @@ def build_conversation(
     drift_passed, drift_reason = validate_intent_drift(record.body, rewritten, contexts, generator)
 
     answer_1 = generate_answer(rewritten, persona, contexts, record.ideal_answer, generator)
-    coverage_passed, coverage_reason, missing_groups = validate_exact_answer_coverage(
-        answer_1,
-        record.exact_answer,
+    coverage_passed, coverage_reason, missing_groups, coverage_details = (
+        validate_exact_answer_coverage(
+            answer_1,
+            record.exact_answer,
+            ideal_answers=record.ideal_answers,
+            question=record.body,
+            generator=generator,
+        )
     )
 
     # Turns 2-4: follow-up questions and answers
@@ -440,6 +445,7 @@ def build_conversation(
                 "flagged": not coverage_passed,
                 "reason": coverage_reason,
                 "missing": missing_groups,
+                **coverage_details,
             },
         },
     }
