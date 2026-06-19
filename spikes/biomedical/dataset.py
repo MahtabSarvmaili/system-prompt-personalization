@@ -35,13 +35,19 @@ _PMID_RE = re.compile(r"/pubmed/(\d+)")
 
 @dataclass
 class BioASQRecord:
-    """A single BioASQ question with its snippets and reference answer."""
+    """A single BioASQ question with its snippets and reference answers."""
 
     bioasq_id: str
     body: str
     question_type: str
     snippets: list[dict[str, Any]] = field(default_factory=list)
-    ideal_answer: str = ""
+    ideal_answers: list[str] = field(default_factory=list)
+    exact_answer: Any = None
+
+    @property
+    def ideal_answer(self) -> str:
+        """First ideal answer string, for use as a generation hint."""
+        return self.ideal_answers[0] if self.ideal_answers else ""
 
     def to_contexts(self) -> list[dict[str, Any]]:
         """Convert BioASQ snippets to pipeline context dicts."""
@@ -84,13 +90,25 @@ def snippets_to_contexts(snippets: list[dict[str, Any]]) -> list[dict[str, Any]]
     return contexts
 
 
-def _extract_ideal_answer(raw: Any) -> str:
-    """Return the first ideal answer string from a BioASQ ``ideal_answer`` field."""
-    if isinstance(raw, list) and raw:
-        return str(raw[0]).strip()
+def _extract_ideal_answers(raw: Any) -> list[str]:
+    """Return all ideal answer strings from a BioASQ ``ideal_answer`` field."""
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def _extract_exact_answer(raw: Any) -> Any:
+    """Return the BioASQ ``exact_answer`` value, preserving its original shape."""
+    if raw is None:
+        return None
     if isinstance(raw, str):
-        return raw.strip()
-    return ""
+        stripped = raw.strip()
+        return stripped or None
+    if isinstance(raw, list):
+        return raw
+    return raw
 
 
 def load_bioasq_questions(data_dir: Path | str | None = None) -> list[dict[str, Any]]:
@@ -192,7 +210,8 @@ def load_bioasq_sample(
             body=str(row.get("body", "")).strip(),
             question_type=str(row.get("type", "")).lower(),
             snippets=[s for s in snippets if isinstance(s, dict)],
-            ideal_answer=_extract_ideal_answer(row.get("ideal_answer")),
+            ideal_answers=_extract_ideal_answers(row.get("ideal_answer")),
+            exact_answer=_extract_exact_answer(row.get("exact_answer")),
         ))
 
     return records

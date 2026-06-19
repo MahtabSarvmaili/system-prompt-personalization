@@ -424,7 +424,8 @@ def build_conversation(
                 "bioasq_id": record.bioasq_id,
                 "question_type": record.question_type,
                 "original_question": record.body,
-                "ideal_answer": record.ideal_answer,
+                "ideal_answers": record.ideal_answers,
+                "exact_answer": record.exact_answer,
             },
             "persona": persona.to_dict(),
             "intent_drift_flag": {
