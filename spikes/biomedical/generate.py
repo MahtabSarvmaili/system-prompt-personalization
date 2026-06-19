@@ -21,11 +21,14 @@ from typing import Any, Protocol
 try:
     from spikes.biomedical.dataset import BioASQRecord
     from spikes.biomedical.persona import MedicalPersona
-    from spikes.biomedical.validate import validate_intent_drift
+    from spikes.biomedical.validate import (
+        validate_exact_answer_coverage,
+        validate_intent_drift,
+    )
 except ModuleNotFoundError:
     from dataset import BioASQRecord
     from persona import MedicalPersona
-    from validate import validate_intent_drift
+    from validate import validate_exact_answer_coverage, validate_intent_drift
 
 
 logger = logging.getLogger(__name__)
@@ -395,6 +398,10 @@ def build_conversation(
     drift_passed, drift_reason = validate_intent_drift(record.body, rewritten, contexts, generator)
 
     answer_1 = generate_answer(rewritten, persona, contexts, record.ideal_answer, generator)
+    coverage_passed, coverage_reason, missing_groups = validate_exact_answer_coverage(
+        answer_1,
+        record.exact_answer,
+    )
 
     # Turns 2-4: follow-up questions and answers
     followup_questions = generate_followup_questions(rewritten, answer_1, persona, contexts, generator)
@@ -428,6 +435,11 @@ def build_conversation(
             "intent_drift_flag": {
                 "flagged": not drift_passed,
                 "reason": drift_reason,
+            },
+            "exact_answer_coverage_flag": {
+                "flagged": not coverage_passed,
+                "reason": coverage_reason,
+                "missing": missing_groups,
             },
         },
     }

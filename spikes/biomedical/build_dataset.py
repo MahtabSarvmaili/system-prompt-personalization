@@ -33,11 +33,11 @@ if _src_path not in sys.path:
 try:
     from spikes.biomedical.dataset import load_bioasq_sample
     from spikes.biomedical.generate import build_conversation
-    from spikes.biomedical.persona import generate_random_persona
+    from spikes.biomedical.persona import generate_persona
 except ModuleNotFoundError:
     from dataset import load_bioasq_sample
     from generate import build_conversation
-    from persona import generate_random_persona
+    from persona import generate_persona
 
 logging.basicConfig(
     level=logging.INFO,
@@ -140,17 +140,23 @@ def main() -> None:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
-    flagged_count = 0
+    intent_drift_flagged_count = 0
+    coverage_flagged_count = 0
     with args.output.open("w", encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
-            persona = generate_random_persona(persona_rng)
+            persona, persona_validation = generate_persona(
+                persona_rng,
+                question=record.body,
+                generator=generator,
+            )
             logger.info(
-                "[%d/%d] bioasq_id=%s type=%s persona=%s",
+                "[%d/%d] bioasq_id=%s type=%s persona=%s attempts=%s",
                 i,
                 len(records),
                 record.bioasq_id,
                 record.question_type,
                 persona.slug,
+                persona_validation["attempts"],
             )
             try:
                 conversation = build_conversation(record, persona, generator)
@@ -158,8 +164,20 @@ def main() -> None:
                 logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
                 continue
 
+            conversation["metadata"]["persona_validation"] = persona_validation
+
+            if persona_validation.get("final_issues") or persona_validation.get("question_fit_flagged"):
+                logger.warning(
+                    "Persona validation residual issues for conversation %d (%s): "
+                    "final_issues=%s question_fit=%s",
+                    i,
+                    record.bioasq_id,
+                    persona_validation.get("final_issues"),
+                    persona_validation.get("question_fit_reason"),
+                )
+
             if conversation["metadata"]["intent_drift_flag"]["flagged"]:
-                flagged_count += 1
+                intent_drift_flagged_count += 1
                 logger.warning(
                     "Intent drift flagged for conversation %d (%s): %s",
                     i,
@@ -167,14 +185,24 @@ def main() -> None:
                     conversation["metadata"]["intent_drift_flag"]["reason"],
                 )
 
+            if conversation["metadata"]["exact_answer_coverage_flag"]["flagged"]:
+                coverage_flagged_count += 1
+                logger.warning(
+                    "Exact answer coverage flagged for conversation %d (%s): %s",
+                    i,
+                    record.bioasq_id,
+                    conversation["metadata"]["exact_answer_coverage_flag"]["reason"],
+                )
+
             out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
     logger.info(
-        "Done. Wrote %d conversations to %s (%d intent drift flags).",
+        "Done. Wrote %d conversations to %s (%d intent drift flags, %d exact answer flags).",
         written,
         args.output,
-        flagged_count,
+        intent_drift_flagged_count,
+        coverage_flagged_count,
     )
 
 

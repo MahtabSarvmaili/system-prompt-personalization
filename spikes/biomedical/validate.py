@@ -1,11 +1,9 @@
-"""Intent drift validation for persona-rewritten medical questions.
+"""Validation helpers for persona-rewritten BioASQ conversations.
 
-After an LLM rewrites a BioASQ question to match a user persona, this module
-checks whether the rewritten question still targets the same medical intent and
-remains answerable by the original context passages.
-
-The check is a *soft flag*: callers store the result in the conversation
-metadata but do not discard or regenerate the item automatically.
+Includes:
+- Persona question-fit validation (LLM-based, soft flag).
+- Intent drift validation for persona-rewritten questions (LLM-based, soft flag).
+- Exact answer coverage validation for the first agent response (deterministic).
 """
 
 from __future__ import annotations
@@ -16,6 +14,8 @@ import re
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
+
+_YES_NO_TERMS = frozenset({"yes", "no"})
 
 
 class Generator(Protocol):
@@ -147,6 +147,164 @@ def validate_intent_drift(
             "Intent drift flagged.\n  Original:  %s\n  Rewritten: %s\n  Reason:    %s",
             original[:120],
             rewritten[:120],
+            reason,
+        )
+    return passed, reason
+
+
+def flatten_exact_answer(exact_answer: Any) -> list[list[str]]:
+    """Normalise a BioASQ ``exact_answer`` into groups of acceptable strings.
+
+    Each inner list is an OR-group: at least one alternative must appear in
+    the agent response. All groups must be satisfied (AND across groups).
+
+    Examples:
+        "no"                         -> [["no"]]
+        [["XIa"]]                      -> [["XIa"]]
+        [["casirivimab"], ["imdevimab"]] -> [["casirivimab"], ["imdevimab"]]
+        [["BCMA", "B-cell maturation antigen"]] -> one OR-group with two alts
+    """
+    if exact_answer is None:
+        return []
+    if isinstance(exact_answer, str):
+        value = exact_answer.strip()
+        return [[value]] if value else []
+    if isinstance(exact_answer, list):
+        groups: list[list[str]] = []
+        for item in exact_answer:
+            if isinstance(item, list):
+                alternatives = [str(alt).strip() for alt in item if str(alt).strip()]
+                if alternatives:
+                    groups.append(alternatives)
+            else:
+                value = str(item).strip()
+                if value:
+                    groups.append([value])
+        return groups
+    value = str(exact_answer).strip()
+    return [[value]] if value else []
+
+
+def _response_contains_term(response: str, term: str) -> bool:
+    """Return whether ``term`` appears in ``response``.
+
+    Uses word boundaries for yes/no answers to avoid false positives such as
+    matching ``no`` inside ``non-coding``.
+    """
+    term_lower = term.lower()
+    response_lower = response.lower()
+    if term_lower in _YES_NO_TERMS:
+        return bool(re.search(rf"\b{re.escape(term_lower)}\b", response_lower))
+    return term_lower in response_lower
+
+
+def validate_exact_answer_coverage(
+    agent_response: str,
+    exact_answer: Any,
+) -> tuple[bool, str, list[list[str]]]:
+    """Check whether the first agent response covers all BioASQ exact answers.
+
+    This is a *soft* validation: callers store the result as metadata but do
+    not discard or regenerate the item automatically.
+
+    Args:
+        agent_response: The turn-1 assistant response text.
+        exact_answer: BioASQ ``exact_answer`` value (string, list, or nested list).
+
+    Returns:
+        A tuple ``(passed, reason, missing_groups)`` where ``missing_groups``
+        lists the OR-groups with no matching alternative in the response.
+    """
+    groups = flatten_exact_answer(exact_answer)
+    if not groups:
+        return True, "no exact answers to validate", []
+
+    missing_groups: list[list[str]] = []
+    for group in groups:
+        if not any(_response_contains_term(agent_response, alt) for alt in group):
+            missing_groups.append(group)
+
+    if missing_groups:
+        missing_desc = "; ".join(" or ".join(group) for group in missing_groups)
+        reason = f"missing exact answers: {missing_desc}"
+        logger.info(
+            "Exact answer coverage flagged.\n  Missing: %s\n  Response: %s",
+            missing_desc,
+            agent_response[:200],
+        )
+        return False, reason, missing_groups
+
+    return True, "all exact answers present", []
+
+
+_PERSONA_FIT_SYSTEM = """\
+You are a medical conversation realism checker. \
+Decide whether a described user persona would naturally ask the given medical question.
+
+Respond with a JSON object and nothing else:
+{"passes": true, "reason": "<brief explanation>"}
+or
+{"passes": false, "reason": "<brief explanation of the mismatch>"}
+"""
+
+_PERSONA_FIT_USER = """\
+## User persona
+- Role: {role}
+- Medical literacy: {medical_literacy}
+- Emotional context: {emotional_context}
+- Information goal: {information_goal}
+- Goals: {goals}
+
+## Medical question
+{question}
+
+Would this persona realistically ask this question given their role, background, and goals? \
+Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
+"""
+
+
+def validate_persona_question_fit(
+    persona: Any,
+    question: str,
+    generator: Generator,
+) -> tuple[bool, str]:
+    """Check whether a persona would naturally ask the given BioASQ question.
+
+    This is a *soft* validation used during persona generation to trigger
+    regeneration when the persona does not fit the question context.
+
+    Args:
+        persona: A ``MedicalPersona`` instance (or any object with the expected fields).
+        question: The source BioASQ question body.
+        generator: LLM generator conforming to the ``Generator`` protocol.
+
+    Returns:
+        A tuple ``(passed, reason)``.
+    """
+    goals_text = "; ".join(getattr(persona, "goals", []) or [])
+    prompt = _PERSONA_FIT_USER.format(
+        role=getattr(persona, "role", ""),
+        medical_literacy=getattr(persona, "medical_literacy", ""),
+        emotional_context=getattr(persona, "emotional_context", ""),
+        information_goal=getattr(persona, "information_goal", ""),
+        goals=goals_text or "(none)",
+        question=question.strip(),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_PERSONA_FIT_SYSTEM)
+        passed, reason = _parse_response(raw)
+    except Exception:
+        logger.warning(
+            "Persona question-fit validation failed (LLM error); assuming fit.",
+            exc_info=True,
+        )
+        return True, "validation skipped due to LLM error"
+
+    if not passed:
+        logger.info(
+            "Persona question-fit flagged.\n  Persona: %s\n  Question: %s\n  Reason:  %s",
+            getattr(persona, "slug", persona),
+            question[:120],
             reason,
         )
     return passed, reason

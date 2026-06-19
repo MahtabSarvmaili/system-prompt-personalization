@@ -158,11 +158,163 @@ _GENERIC_GOALS: list[str] = [
     "make a well-informed decision or recommendation",
 ]
 
+# Allowed attribute combinations. Values outside these sets are repaired or regenerated.
+_ROLE_LITERACY: dict[str, frozenset[str]] = {
+    "patient": frozenset({"lay", "informed_layperson"}),
+    "caregiver": frozenset({"lay", "informed_layperson"}),
+    "general_practitioner": frozenset({"clinician"}),
+    "specialist": frozenset({"clinician", "researcher"}),
+    "nurse": frozenset({"clinician"}),
+    "pharmacist": frozenset({"clinician"}),
+    "medical_student": frozenset({"informed_layperson", "clinician"}),
+    "researcher": frozenset({"researcher", "clinician"}),
+}
+
+_ROLE_INFORMATION_GOALS: dict[str, frozenset[str]] = {
+    "patient": frozenset({"understand_diagnosis", "evaluate_treatment", "prepare_for_appointment"}),
+    "caregiver": frozenset({"understand_diagnosis", "evaluate_treatment", "prepare_for_appointment"}),
+    "general_practitioner": frozenset({"clinical_decision", "evaluate_treatment"}),
+    "specialist": frozenset({"clinical_decision", "literature_review"}),
+    "nurse": frozenset({"clinical_decision", "evaluate_treatment"}),
+    "pharmacist": frozenset({"evaluate_treatment", "clinical_decision"}),
+    "medical_student": frozenset({"understand_diagnosis", "literature_review"}),
+    "researcher": frozenset({"literature_review", "clinical_decision"}),
+}
+
+_ROLE_EMOTIONAL: dict[str, frozenset[str]] = {
+    "patient": frozenset({"anxious", "curious", "pragmatic"}),
+    "caregiver": frozenset({"anxious", "pragmatic", "curious"}),
+    "general_practitioner": frozenset({"pragmatic", "detached", "curious"}),
+    "specialist": frozenset({"pragmatic", "detached", "curious"}),
+    "nurse": frozenset({"pragmatic", "curious", "detached"}),
+    "pharmacist": frozenset({"pragmatic", "detached", "curious"}),
+    "medical_student": frozenset({"curious", "anxious", "pragmatic"}),
+    "researcher": frozenset({"detached", "curious", "pragmatic"}),
+}
+
+_LITERACY_FORMAT: dict[str, frozenset[str]] = {
+    "lay": frozenset({"plain_language", "brief_summary", "detailed_explanation"}),
+    "informed_layperson": frozenset({"plain_language", "brief_summary", "detailed_explanation"}),
+    "clinician": frozenset({"brief_summary", "detailed_explanation", "technical_with_citations"}),
+    "researcher": frozenset({"detailed_explanation", "technical_with_citations"}),
+}
+
+DEFAULT_PERSONA_MAX_ATTEMPTS = 8
+
 
 def _pick_goals(role: str, information_goal: str, rng: random.Random) -> list[str]:
     candidates = _GOAL_TEMPLATES.get((role, information_goal), _GENERIC_GOALS)
     count = min(3, len(candidates))
     return rng.sample(candidates, k=rng.randint(2, count))
+
+
+def _pick_allowed_value(
+    current: str,
+    allowed: frozenset[str],
+    rng: random.Random,
+) -> str:
+    if current in allowed:
+        return current
+    return rng.choice(sorted(allowed))
+
+
+def _pick_information_goal(role: str, rng: random.Random) -> str:
+    allowed = _ROLE_INFORMATION_GOALS[role]
+    templated = [goal for goal in allowed if (role, goal) in _GOAL_TEMPLATES]
+    return rng.choice(templated or sorted(allowed))
+
+
+def persona_coherence_issues(persona: MedicalPersona) -> list[str]:
+    """Return human-readable issues for contradictory or weak persona combinations."""
+    issues: list[str] = []
+
+    allowed_literacy = _ROLE_LITERACY.get(persona.role, frozenset())
+    if persona.medical_literacy not in allowed_literacy:
+        issues.append(
+            f"medical_literacy '{persona.medical_literacy}' is incompatible with role '{persona.role}'"
+        )
+
+    allowed_goals = _ROLE_INFORMATION_GOALS.get(persona.role, frozenset())
+    if persona.information_goal not in allowed_goals:
+        issues.append(
+            f"information_goal '{persona.information_goal}' is incompatible with role '{persona.role}'"
+        )
+
+    allowed_emotional = _ROLE_EMOTIONAL.get(persona.role, frozenset())
+    if persona.emotional_context not in allowed_emotional:
+        issues.append(
+            f"emotional_context '{persona.emotional_context}' is uncommon for role '{persona.role}'"
+        )
+
+    allowed_formats = _LITERACY_FORMAT.get(persona.medical_literacy, frozenset())
+    if persona.preferred_format not in allowed_formats:
+        issues.append(
+            f"preferred_format '{persona.preferred_format}' is incompatible with "
+            f"medical_literacy '{persona.medical_literacy}'"
+        )
+
+    if (persona.role, persona.information_goal) not in _GOAL_TEMPLATES:
+        issues.append(
+            f"no role-specific goals defined for ({persona.role}, {persona.information_goal})"
+        )
+
+    return issues
+
+
+def repair_persona(persona: MedicalPersona, rng: random.Random) -> MedicalPersona:
+    """Adjust incompatible persona fields while preserving the role when possible."""
+    role = persona.role
+    medical_literacy = _pick_allowed_value(
+        persona.medical_literacy,
+        _ROLE_LITERACY[role],
+        rng,
+    )
+    information_goal = persona.information_goal
+    if information_goal not in _ROLE_INFORMATION_GOALS[role]:
+        information_goal = _pick_information_goal(role, rng)
+    elif (role, information_goal) not in _GOAL_TEMPLATES:
+        templated = [
+            goal for goal in _ROLE_INFORMATION_GOALS[role]
+            if (role, goal) in _GOAL_TEMPLATES
+        ]
+        if templated:
+            information_goal = rng.choice(templated)
+
+    emotional_context = _pick_allowed_value(
+        persona.emotional_context,
+        _ROLE_EMOTIONAL[role],
+        rng,
+    )
+    preferred_format = _pick_allowed_value(
+        persona.preferred_format,
+        _LITERACY_FORMAT[medical_literacy],
+        rng,
+    )
+    goals = _pick_goals(role, information_goal, rng)
+
+    return MedicalPersona(
+        role=role,
+        medical_literacy=medical_literacy,
+        emotional_context=emotional_context,
+        information_goal=information_goal,
+        preferred_format=preferred_format,
+        communication_style=persona.communication_style,
+        goals=goals,
+    )
+
+
+def _sample_random_persona(rng: random.Random) -> MedicalPersona:
+    role = rng.choice(ROLES)
+    information_goal = rng.choice(INFORMATION_GOALS)
+    return MedicalPersona(
+        role=role,
+        medical_literacy=rng.choice(MEDICAL_LITERACY_LEVELS),
+        emotional_context=rng.choice(EMOTIONAL_CONTEXTS),
+        information_goal=information_goal,
+        preferred_format=rng.choice(PREFERRED_FORMATS),
+        communication_style=rng.choice(COMMUNICATION_STYLES),
+        goals=_pick_goals(role, information_goal, rng),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -241,29 +393,84 @@ class MedicalPersona:
 # ---------------------------------------------------------------------------
 
 def generate_random_persona(rng: random.Random | None = None) -> MedicalPersona:
-    """Return a randomly sampled MedicalPersona.
+    """Return a randomly sampled MedicalPersona without coherence checks.
+
+    Prefer ``generate_persona`` for dataset generation.
+    """
+    if rng is None:
+        rng = random.Random()
+    return _sample_random_persona(rng)
+
+
+def generate_persona(
+    rng: random.Random | None = None,
+    *,
+    question: str | None = None,
+    generator: Any | None = None,
+    max_attempts: int = DEFAULT_PERSONA_MAX_ATTEMPTS,
+) -> tuple[MedicalPersona, dict[str, Any]]:
+    """Generate a coherent persona, repairing or resampling when needed.
+
+    Applies rule-based coherence checks on every candidate. When ``question``
+    and ``generator`` are provided, also runs an LLM question-fit check and
+    resamples if the persona would not naturally ask that question.
 
     Args:
-        rng: Optional seeded ``random.Random`` instance for reproducibility.
-             Uses the global random state if not provided.
+        rng: Random source for sampling and repairs.
+        question: Optional BioASQ question used for contextual fit validation.
+        generator: Optional LLM used for contextual fit validation.
+        max_attempts: Maximum generate/repair cycles before returning the best
+            repaired candidate available.
+
+    Returns:
+        A tuple of ``(persona, validation_metadata)``.
     """
     if rng is None:
         rng = random.Random()
 
-    role = rng.choice(ROLES)
-    medical_literacy = rng.choice(MEDICAL_LITERACY_LEVELS)
-    emotional_context = rng.choice(EMOTIONAL_CONTEXTS)
-    information_goal = rng.choice(INFORMATION_GOALS)
-    preferred_format = rng.choice(PREFERRED_FORMATS)
-    communication_style = rng.choice(COMMUNICATION_STYLES)
-    goals = _pick_goals(role, information_goal, rng)
+    try:
+        from spikes.biomedical.validate import validate_persona_question_fit
+    except ModuleNotFoundError:
+        from validate import validate_persona_question_fit
 
-    return MedicalPersona(
-        role=role,
-        medical_literacy=medical_literacy,
-        emotional_context=emotional_context,
-        information_goal=information_goal,
-        preferred_format=preferred_format,
-        communication_style=communication_style,
-        goals=goals,
-    )
+    initial_issues: list[str] = []
+    last_repaired: MedicalPersona | None = None
+    question_fit_reason = ""
+
+    for attempt in range(1, max_attempts + 1):
+        candidate = _sample_random_persona(rng)
+        if attempt == 1:
+            initial_issues = persona_coherence_issues(candidate)
+
+        repaired = repair_persona(candidate, rng)
+        last_repaired = repaired
+        coherence_issues = persona_coherence_issues(repaired)
+
+        question_fit_passed = True
+        if question and generator is not None:
+            question_fit_passed, question_fit_reason = validate_persona_question_fit(
+                repaired,
+                question,
+                generator,
+            )
+
+        if not coherence_issues and question_fit_passed:
+            return repaired, {
+                "attempts": attempt,
+                "repaired": bool(initial_issues or repaired != candidate),
+                "initial_issues": initial_issues,
+                "final_issues": [],
+                "question_fit_flagged": False,
+                "question_fit_reason": question_fit_reason or "not checked",
+            }
+
+    assert last_repaired is not None
+    final_issues = persona_coherence_issues(last_repaired)
+    return last_repaired, {
+        "attempts": max_attempts,
+        "repaired": True,
+        "initial_issues": initial_issues,
+        "final_issues": final_issues,
+        "question_fit_flagged": bool(question and generator is not None and not question_fit_passed),
+        "question_fit_reason": question_fit_reason or "not checked",
+    }
