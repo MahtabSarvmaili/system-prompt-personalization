@@ -1,50 +1,91 @@
-"""BioASQ-QA dataset loading, deduplication, and context conversion.
+"""BioASQ dataset loading, deduplication, and context conversion.
 
-Loads from the ``lucadiliello/bioasqqa`` HuggingFace dataset.
+Loads questions from local BioASQ golden JSON files (Task B format) stored in
+``spikes/biomedical/BioASQ/``. Each file has the shape::
 
-Dataset columns (lucadiliello/bioasqqa):
-    - ``key``     : hexadecimal record ID
-    - ``question``: the medical question string
-    - ``context`` : a single context passage string
-    - ``answers`` : list of golden answer strings
-    - ``labels``  : start/end indices (ignored)
+    {"questions": [
+        {
+            "id": "...",
+            "body": "...",
+            "type": "factoid" | "list" | "yesno" | ...,
+            "snippets": [{"text": "...", "document": "http://.../pubmed/..."}, ...],
+            "ideal_answer": ["..."],
+            ...
+        },
+        ...
+    ]}
+
+Multiple JSON files in the directory are merged before sampling.
 """
 
 from __future__ import annotations
 
+import json
 import random
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
-_HF_DATASET_NAME = "lucadiliello/bioasqqa"
+DEFAULT_BIOASQ_DIR = Path(__file__).resolve().parent / "BioASQ"
+_DEFAULT_ALLOWED_TYPES = frozenset({"factoid", "list"})
+_PMID_RE = re.compile(r"/pubmed/(\d+)")
 
 
 @dataclass
 class BioASQRecord:
-    """A single BioASQ-QA record with its context passage and reference answer."""
+    """A single BioASQ question with its snippets and reference answer."""
 
     bioasq_id: str
-    body: str          # the question text (mapped from the ``question`` column)
-    question_type: str # always "bioasq" — type filtering is not supported
-    context: str       # the single context passage (mapped from the ``context`` column)
-    ideal_answer: str  # first element of the ``answers`` list
+    body: str
+    question_type: str
+    snippets: list[dict[str, Any]] = field(default_factory=list)
+    ideal_answer: str = ""
 
     def to_contexts(self) -> list[dict[str, Any]]:
-        """Wrap the context string in a single pipeline context dict.
+        """Convert BioASQ snippets to pipeline context dicts."""
+        return snippets_to_contexts(self.snippets)
 
-        The returned shape matches what ``contexts_to_documents`` in
-        ``step1_prepare_conversations_and_personas.py`` expects:
-        ``{"document_id": str, "text": str, "title": str}``.
-        """
-        text = self.context.strip()
+
+def _pmid_from_document(document: str) -> str:
+    match = _PMID_RE.search(document)
+    return match.group(1) if match else ""
+
+
+def snippets_to_contexts(snippets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Map BioASQ snippet dicts to the context format used by the pipeline.
+
+    Each context dict matches the shape expected by ``contexts_to_documents``
+    in ``step1_prepare_conversations_and_personas.py``:
+    ``{"document_id": str, "text": str, "title": str}``.
+
+    Duplicate snippet texts (same document + text prefix) are removed while
+    preserving source order.
+    """
+    seen: set[str] = set()
+    contexts: list[dict[str, Any]] = []
+    for snippet in snippets:
+        text = str(snippet.get("text", "")).strip()
         if not text:
-            return []
-        return [{"document_id": f"bioasq-{self.bioasq_id}", "text": text, "title": ""}]
+            continue
+        document = str(snippet.get("document", "") or "").strip()
+        pmid = _pmid_from_document(document)
+        document_id = f"pmid-{pmid}" if pmid else document or "unknown"
+        dedup_key = f"{document_id}::{text[:120]}"
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        contexts.append({
+            "document_id": document_id,
+            "text": text,
+            "title": document,
+        })
+    return contexts
 
 
 def _extract_ideal_answer(raw: Any) -> str:
-    """Return the first golden answer string from the ``answers`` column."""
+    """Return the first ideal answer string from a BioASQ ``ideal_answer`` field."""
     if isinstance(raw, list) and raw:
         return str(raw[0]).strip()
     if isinstance(raw, str):
@@ -52,50 +93,90 @@ def _extract_ideal_answer(raw: Any) -> str:
     return ""
 
 
+def load_bioasq_questions(data_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    """Load and merge all questions from BioASQ JSON files in ``data_dir``.
+
+    Args:
+        data_dir: Directory containing ``*.json`` BioASQ golden files.
+                  Defaults to ``spikes/biomedical/BioASQ``.
+
+    Returns:
+        A flat list of raw question dicts from all files.
+
+    Raises:
+        FileNotFoundError: If the directory does not exist or contains no JSON files.
+        ValueError: If a JSON file is missing a top-level ``questions`` list.
+    """
+    directory = Path(data_dir) if data_dir is not None else DEFAULT_BIOASQ_DIR
+    if not directory.is_dir():
+        raise FileNotFoundError(f"BioASQ data directory not found: {directory}")
+
+    json_paths = sorted(directory.glob("*.json"))
+    if not json_paths:
+        raise FileNotFoundError(f"No JSON files found in BioASQ data directory: {directory}")
+
+    questions: list[dict[str, Any]] = []
+    for path in json_paths:
+        with path.open(encoding="utf-8") as handle:
+            payload = json.load(handle)
+        batch = payload.get("questions")
+        if not isinstance(batch, list):
+            raise ValueError(f"Expected top-level 'questions' list in {path}")
+        questions.extend(batch)
+
+    return questions
+
+
 def load_bioasq_sample(
     n: int,
     *,
     seed: int = 42,
-    split: str = "train",
+    data_dir: Path | str | None = None,
+    allowed_types: frozenset[str] | None = _DEFAULT_ALLOWED_TYPES,
 ) -> list[BioASQRecord]:
-    """Load a reproducible sample of ``n`` BioASQ-QA records.
+    """Load a reproducible sample of ``n`` BioASQ records from local JSON files.
 
     Applies the following transformations in order:
-    1. Deduplicate on the question text (case-insensitive).
-    2. Shuffle with ``seed`` and take the first ``n`` records.
+    1. Optionally filter to ``allowed_types`` (default: factoid and list).
+    2. Deduplicate on the question body (case-insensitive).
+    3. Shuffle with ``seed`` and take the first ``n`` records.
 
     Args:
         n: Number of records to return.
         seed: Random seed for reproducible sampling.
-        split: HuggingFace dataset split (typically ``"train"``).
+        data_dir: Directory containing BioASQ golden JSON files.
+        allowed_types: Question types to include. Pass ``None`` to include all types.
 
     Returns:
         A list of at most ``n`` ``BioASQRecord`` instances.
 
     Raises:
-        ImportError: If the ``datasets`` package is not installed.
-        ValueError: If the dataset is empty after deduplication.
+        FileNotFoundError: If ``data_dir`` is missing or contains no JSON files.
+        ValueError: If no records remain after filtering.
     """
-    try:
-        from datasets import load_dataset  # type: ignore[import]
-    except ImportError as exc:
-        raise ImportError(
-            "The 'datasets' package is required. Install it with: pip install datasets"
-        ) from exc
+    raw_questions = load_bioasq_questions(data_dir)
 
-    raw_dataset = load_dataset(_HF_DATASET_NAME, split=split)
+    filtered = raw_questions
+    if allowed_types is not None:
+        filtered = [
+            row for row in raw_questions
+            if str(row.get("type", "")).lower() in allowed_types
+        ]
 
-    # Deduplicate on lowercased question text
-    seen_questions: set[str] = set()
-    deduped: list[Any] = []
-    for row in raw_dataset:
-        question_key = str(row.get("question", "")).lower().strip()
-        if question_key and question_key not in seen_questions:
-            seen_questions.add(question_key)
+    if not filtered:
+        type_msg = f" with type in {sorted(allowed_types)}" if allowed_types else ""
+        raise ValueError(f"No BioASQ records{type_msg} found in {data_dir or DEFAULT_BIOASQ_DIR}.")
+
+    seen_bodies: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for row in filtered:
+        body_key = str(row.get("body", "")).lower().strip()
+        if body_key and body_key not in seen_bodies:
+            seen_bodies.add(body_key)
             deduped.append(row)
 
     if not deduped:
-        raise ValueError(f"No records found in split '{split}' of {_HF_DATASET_NAME}.")
+        raise ValueError("No unique BioASQ questions remain after deduplication.")
 
     rng = random.Random(seed)
     rng.shuffle(deduped)
@@ -103,12 +184,15 @@ def load_bioasq_sample(
 
     records: list[BioASQRecord] = []
     for row in selected:
+        snippets = row.get("snippets", [])
+        if not isinstance(snippets, list):
+            snippets = []
         records.append(BioASQRecord(
-            bioasq_id=str(row.get("key", "")).strip(),
-            body=str(row.get("question", "")).strip(),
-            question_type="bioasq",
-            context=str(row.get("context", "")).strip(),
-            ideal_answer=_extract_ideal_answer(row.get("answers")),
+            bioasq_id=str(row.get("id", "")).strip(),
+            body=str(row.get("body", "")).strip(),
+            question_type=str(row.get("type", "")).lower(),
+            snippets=[s for s in snippets if isinstance(s, dict)],
+            ideal_answer=_extract_ideal_answer(row.get("ideal_answer")),
         ))
 
     return records

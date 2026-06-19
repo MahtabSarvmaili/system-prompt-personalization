@@ -1,8 +1,9 @@
 """CLI entrypoint for building the BioASQ medical PoC dataset.
 
-Samples N records from BioASQ-QA, pairs each with a randomly generated
-medical persona, generates a 4-turn conversation, and writes the results
-to a JSONL file immediately consumable by the step1 evaluation pipeline.
+Samples N records from local BioASQ golden JSON files, pairs each with a
+randomly generated medical persona, generates a 4-turn conversation, and
+writes the results to a JSONL file immediately consumable by the step1
+evaluation pipeline.
 
 Examples:
 
@@ -49,7 +50,7 @@ DEFAULT_SEED = 42
 DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
-DEFAULT_BIOASQ_SPLIT = "test"
+DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
 
 
 def build_generator(model: str, base_url: str, *, think: bool = False):
@@ -97,9 +98,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable chain-of-thought for Qwen3-style reasoning models.",
     )
     parser.add_argument(
-        "--bioasq-split",
-        default=DEFAULT_BIOASQ_SPLIT,
-        help=f"HuggingFace dataset split to load (default: '{DEFAULT_BIOASQ_SPLIT}').",
+        "--bioasq-dir",
+        type=Path,
+        default=DEFAULT_BIOASQ_DIR,
+        help=f"Directory of BioASQ golden JSON files (default: {DEFAULT_BIOASQ_DIR}).",
+    )
+    parser.add_argument(
+        "--all-question-types",
+        action="store_true",
+        default=False,
+        help="Include all BioASQ question types (default: factoid and list only).",
     )
     return parser
 
@@ -115,16 +123,16 @@ def main() -> None:
     args = build_parser().parse_args()
 
     logger.info(
-        "Loading %d BioASQ records (seed=%d, split=%s)...",
+        "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
         args.num_conversations,
         args.seed,
-        args.bioasq_split,
+        args.bioasq_dir,
+        args.all_question_types,
     )
-    records = load_bioasq_sample(
-        args.num_conversations,
-        seed=args.seed,
-        split=args.bioasq_split,
-    )
+    sample_kwargs: dict = {"seed": args.seed, "data_dir": args.bioasq_dir}
+    if args.all_question_types:
+        sample_kwargs["allowed_types"] = None
+    records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
     logger.info("Loaded %d records.", len(records))
 
     logger.info("Building generator: model=%s base_url=%s think=%s", args.model, args.base_url, args.think)
