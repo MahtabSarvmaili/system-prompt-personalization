@@ -146,6 +146,7 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, Any]]:
     history: list[dict[str, Any]] = []
     query = ""
     turn_contexts = conversation.get("turn_contexts", {})
+    shared_contexts = conversation.get("contexts", [])
 
     for turn in conversation["turns"]:
         speaker = turn["speaker"].lower()
@@ -158,7 +159,7 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, Any]]:
                 "turn_id": str(turn_id),
                 "query": query,
                 "response": text,
-                "contexts": turn_contexts.get(turn_id, []),
+                "contexts": turn_contexts.get(turn_id, shared_contexts),
             })
             query = ""
     return history

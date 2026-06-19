@@ -375,7 +375,7 @@ def build_conversation(
         {
             "conversation_id": str,
             "turns": [{"speaker": "user"|"agent", "text": str}, ...],
-            "turn_contexts": {1: [...], 2: [...], 3: [...], 4: [...]},
+            "contexts": [...],
             "metadata": {...},
         }
 
@@ -412,13 +412,10 @@ def build_conversation(
         turns.append({"speaker": "user", "text": fq})
         turns.append({"speaker": "agent", "text": fa})
 
-    # All four turns share the same context passages (Option A)
-    turn_contexts: dict[int, list[dict[str, Any]]] = {i + 1: contexts for i in range(NUM_FOLLOWUPS + 1)}
-
     return {
         "conversation_id": conversation_id,
         "turns": turns,
-        "turn_contexts": turn_contexts,
+        "contexts": contexts,
         "metadata": {
             "source": {
                 "bioasq_id": record.bioasq_id,

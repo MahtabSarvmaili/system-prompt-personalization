@@ -113,10 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _serialise(conversation: dict) -> dict:
-    """Convert integer-keyed turn_contexts to string keys for JSON serialisation."""
-    conv = dict(conversation)
-    conv["turn_contexts"] = {str(k): v for k, v in conv.get("turn_contexts", {}).items()}
-    return conv
+    """Return a JSON-serialisable copy of the conversation record."""
+    return dict(conversation)
 
 
 def main() -> None:
