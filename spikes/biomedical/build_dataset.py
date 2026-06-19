@@ -137,6 +137,7 @@ def main() -> None:
     generator = build_generator(args.model, args.base_url, think=args.think)
 
     persona_rng = random.Random(args.seed + 1)
+    abstract_cache: dict[str, dict[str, str]] = {}
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -159,7 +160,12 @@ def main() -> None:
                 persona_validation["attempts"],
             )
             try:
-                conversation = build_conversation(record, persona, generator)
+                conversation = build_conversation(
+                    record,
+                    persona,
+                    generator,
+                    abstract_cache=abstract_cache,
+                )
             except Exception:
                 logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
                 continue

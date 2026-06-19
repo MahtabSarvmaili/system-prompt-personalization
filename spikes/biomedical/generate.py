@@ -21,6 +21,7 @@ from typing import Any, Protocol
 try:
     from spikes.biomedical.dataset import BioASQRecord
     from spikes.biomedical.persona import MedicalPersona
+    from spikes.biomedical.pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from spikes.biomedical.validate import (
         validate_exact_answer_coverage,
         validate_intent_drift,
@@ -28,6 +29,7 @@ try:
 except ModuleNotFoundError:
     from dataset import BioASQRecord
     from persona import MedicalPersona
+    from pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from validate import validate_exact_answer_coverage, validate_intent_drift
 
 
@@ -50,14 +52,22 @@ class Generator(Protocol):
 _MAX_CONTEXT_CHARS = 3000
 
 
-def _format_contexts(contexts: list[dict[str, Any]], *, max_chars: int = _MAX_CONTEXT_CHARS) -> str:
+_MAX_FOLLOWUP_CONTEXT_CHARS = 24000
+
+
+def _format_contexts(
+    contexts: list[dict[str, Any]],
+    *,
+    max_chars: int = _MAX_CONTEXT_CHARS,
+    label: str = "Passage",
+) -> str:
     parts: list[str] = []
     total = 0
     for i, ctx in enumerate(contexts, start=1):
         text = str(ctx.get("text", "")).strip()
         if not text:
             continue
-        entry = f"[Passage {i}]\n{text}"
+        entry = f"[{label} {i}]\n{text}"
         total += len(entry)
         if total > max_chars and parts:
             break
@@ -196,10 +206,10 @@ an answer from an assistant. Generate realistic, natural follow-up questions \
 that this specific user would ask next.
 
 CRITICAL CONSTRAINTS:
-1. Each question must be answerable using ONLY the provided context passages.
+1. Each question must be answerable using ONLY the provided PubMed abstracts.
 2. Each question must flow naturally from the conversation so far.
 3. Each question must reflect the user's role, literacy, and goals.
-4. Do NOT introduce topics not supported by the context.
+4. Do NOT introduce topics not supported by the abstracts.
 
 Output exactly a JSON array of {n} strings and nothing else.
 Example: ["Question one?", "Question two?", "Question three?"]\
@@ -212,7 +222,7 @@ _FOLLOWUP_USER_TEMPLATE = """\
 - Emotional context: {emotional_context}
 - User goals: {goals}
 
-## Context passages (follow-up questions must be answerable from these)
+## PubMed abstracts (follow-up questions must be answerable from these)
 {context}
 
 ## Conversation so far
@@ -220,7 +230,7 @@ User: {question}
 Assistant: {answer}
 
 Generate exactly {n} follow-up questions this user would naturally ask next. \
-Ground each question in the provided context passages. \
+Ground each question in the provided PubMed abstracts. \
 Seed the questions around the user's goals above. \
 Output only a JSON array of {n} question strings.\
 """
@@ -256,7 +266,11 @@ def generate_followup_questions(
         medical_literacy=persona.medical_literacy,
         emotional_context=persona.emotional_context,
         goals=goals_text,
-        context=_format_contexts(contexts),
+        context=_format_contexts(
+            contexts,
+            max_chars=_MAX_FOLLOWUP_CONTEXT_CHARS,
+            label="Abstract",
+        ),
         question=question.strip(),
         answer=answer.strip()[:600],
         n=n,
@@ -365,10 +379,42 @@ def generate_followup_answer(
 # Orchestrator: build_conversation
 # ---------------------------------------------------------------------------
 
+def _followup_contexts_for_record(
+    record: BioASQRecord,
+    snippet_contexts: list[dict[str, Any]],
+    *,
+    abstract_cache: dict[str, dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch full PubMed abstracts for follow-up question generation."""
+    pmids = extract_pmids(
+        record.snippets,
+        documents=record.documents,
+        contexts=snippet_contexts,
+    )
+    if not pmids:
+        logger.warning(
+            "No PubMed IDs found for bioasq_id=%s; using snippet contexts for follow-ups.",
+            record.bioasq_id,
+        )
+        return snippet_contexts, "snippets"
+
+    abstract_contexts = fetch_abstract_contexts(pmids, cache=abstract_cache)
+    if abstract_contexts:
+        return abstract_contexts, "pubmed_abstracts"
+
+    logger.warning(
+        "PubMed efetch returned no abstracts for bioasq_id=%s; using snippet contexts.",
+        record.bioasq_id,
+    )
+    return snippet_contexts, "snippets"
+
+
 def build_conversation(
     record: BioASQRecord,
     persona: MedicalPersona,
     generator: Generator,
+    *,
+    abstract_cache: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Generate a complete 4-turn conversation from a BioASQ record and persona.
 
@@ -409,7 +455,18 @@ def build_conversation(
     )
 
     # Turns 2-4: follow-up questions and answers
-    followup_questions = generate_followup_questions(rewritten, answer_1, persona, contexts, generator)
+    followup_contexts, followup_context_source = _followup_contexts_for_record(
+        record,
+        contexts,
+        abstract_cache=abstract_cache,
+    )
+    followup_questions = generate_followup_questions(
+        rewritten,
+        answer_1,
+        persona,
+        followup_contexts,
+        generator,
+    )
 
     prior_turns = [{"user": rewritten, "assistant": answer_1}]
     followup_answers: list[str] = []
@@ -447,5 +504,11 @@ def build_conversation(
                 "missing": missing_groups,
                 **coverage_details,
             },
+            "followup_context_source": followup_context_source,
+            "followup_pmids": extract_pmids(
+                record.snippets,
+                documents=record.documents,
+                contexts=contexts,
+            ),
         },
     }

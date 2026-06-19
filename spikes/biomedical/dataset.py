@@ -41,6 +41,7 @@ class BioASQRecord:
     body: str
     question_type: str
     snippets: list[dict[str, Any]] = field(default_factory=list)
+    documents: list[str] = field(default_factory=list)
     ideal_answers: list[str] = field(default_factory=list)
     exact_answer: Any = None
 
@@ -210,6 +211,11 @@ def load_bioasq_sample(
             body=str(row.get("body", "")).strip(),
             question_type=str(row.get("type", "")).lower(),
             snippets=[s for s in snippets if isinstance(s, dict)],
+            documents=[
+                str(document).strip()
+                for document in row.get("documents", [])
+                if str(document).strip()
+            ],
             ideal_answers=_extract_ideal_answers(row.get("ideal_answer")),
             exact_answer=_extract_exact_answer(row.get("exact_answer")),
         ))
