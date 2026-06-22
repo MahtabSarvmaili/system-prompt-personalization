@@ -11,8 +11,8 @@ Generates a 4-turn (8-message) multi-turn conversation for each
 Turn 1 answers are grounded in the BioASQ snippet contexts.
 Follow-up questions are generated from — and follow-up answers are grounded in —
 the full PubMed abstracts for the same PMIDs, falling back to snippets when
-abstracts are unavailable. This ensures the context used for generation matches
-the context used for answering, eliminating the question/answer context mismatch.
+abstracts are unavailable. The JSONL ``contexts`` field stores those abstracts
+(one per PMID) rather than BioASQ snippets.
 
 Follow-up questions are filtered by a hallucinated-premise pattern check and
 a predictive LLM grounding check before being committed to the conversation.
@@ -81,6 +81,34 @@ _MAX_CONTEXT_CHARS = 3000
 
 
 _MAX_FOLLOWUP_CONTEXT_CHARS = 24000
+_FOLLOWUP_ANSWER_CONTEXT_CHARS = 1200
+
+FOLLOWUP_QUESTION_TYPES = (
+    "clarification",
+    "mechanism",
+    "dosing_or_administration",
+    "prognosis_or_outcome",
+    "eligibility_or_contraindication",
+    "comparison",
+)
+
+_TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "dosing_or_administration": (
+        "dose", "dosage", "administer", "administration", "how often", "frequency", " mg",
+    ),
+    "prognosis_or_outcome": (
+        "prognosis", "outcome", "survival", "mortality", "long-term", "risk of",
+    ),
+    "eligibility_or_contraindication": (
+        "contraindic", "eligible", "who should", "who should not", "exclude", "avoid in",
+    ),
+    "comparison": (
+        "compare", "versus", " vs ", "better than", "difference between",
+    ),
+    "mechanism": (
+        "mechanism", "pathway", "how does", "why does", "molecular", "receptor",
+    ),
+}
 
 
 def _format_contexts(
@@ -271,21 +299,27 @@ in the conversation — do not jump to a new topic.
 6. If the passages cannot support a distinct new question, rephrase or narrow \
 an existing angle rather than inventing a new topic.
 
-Output ONLY a valid JSON array of question strings — no preamble, no commentary, \
-no extra text outside the brackets. The exact number of questions to generate \
-is specified in the user message.
+Output ONLY a valid JSON array of objects — no preamble, no commentary, \
+no extra text outside the brackets. Each object must have exactly two keys: \
+"question" (string) and "question_type" (one of: clarification, mechanism, \
+dosing_or_administration, prognosis_or_outcome, eligibility_or_contraindication, \
+comparison). The exact number of objects to generate is specified in the user message.
 
 GOOD output format example (your topic and count will differ):
-["What is the standard starting dose used to reverse anticoagulant toxicity?", \
-"How long does INR typically remain elevated after a long-acting anticoagulant exposure?", \
-"Which patient factors are associated with higher risk of serious bleeding complications?", \
-"Is vitamin K the first-line reversal agent for all anticoagulant poisonings?"]
+[{{"question": "What is the standard starting dose used to reverse anticoagulant toxicity?", \
+"question_type": "dosing_or_administration"}}, \
+{{"question": "How long does INR typically remain elevated after a long-acting anticoagulant exposure?", \
+"question_type": "prognosis_or_outcome"}}, \
+{{"question": "Which patient factors are associated with higher risk of serious bleeding complications?", \
+"question_type": "prognosis_or_outcome"}}, \
+{{"question": "Is vitamin K the first-line reversal agent for all anticoagulant poisonings?", \
+"question_type": "comparison"}}]
 
 Do NOT produce output like any of these:
-["Based on Abstract 2, what does the NMR analysis show about protein conformation?", \
-"Could you elaborate further? (follow-up 2)", \
-"Given the lack of cannabinoid receptor interaction discussed in the passage, \
-how is this clinically managed?"]\
+[{{"question": "Based on Abstract 2, what does the NMR analysis show?", "question_type": "mechanism"}}, \
+{{"question": "Could you elaborate further? (follow-up 2)", "question_type": "clarification"}}, \
+{{"question": "Given the lack of cannabinoid receptor interaction discussed in the passage, \
+how is this clinically managed?", "question_type": "mechanism"}}]\
 """
 
 _FOLLOWUP_USER_TEMPLATE = """\
@@ -307,7 +341,8 @@ Base each question only on facts explicitly present in the passages or the \
 assistant's answer above — do not assume or invent additional details. \
 If the assistant's answer noted that certain information was unavailable, \
 focus your questions on what IS covered in the passages, not on the gaps. \
-Output only a JSON array of {n} question strings.\
+Assign each question a question_type that best describes its focus. \
+Output only a JSON array of exactly {n} objects with "question" and "question_type" keys.\
 """
 
 # ---------------------------------------------------------------------------
@@ -347,6 +382,40 @@ Output only the question.\
 """
 
 
+def _normalize_followup_question_type(raw: str) -> str:
+    normalized = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized in FOLLOWUP_QUESTION_TYPES:
+        return normalized
+    for qtype in FOLLOWUP_QUESTION_TYPES:
+        if qtype in normalized or normalized in qtype:
+            return qtype
+    return "clarification"
+
+
+def _infer_followup_question_type(question: str) -> str:
+    lower = question.lower()
+    for qtype, keywords in _TYPE_KEYWORDS.items():
+        if any(keyword in lower for keyword in keywords):
+            return qtype
+    return "clarification"
+
+
+def _align_followup_question_types(
+    questions: list[str],
+    source_items: list[dict[str, str]],
+    fallback_indices: list[int],
+) -> list[str]:
+    type_by_question = {item["question"]: item["question_type"] for item in source_items}
+    fallback_set = set(fallback_indices)
+    types: list[str] = []
+    for index, question in enumerate(questions):
+        if index in fallback_set:
+            types.append(_infer_followup_question_type(question))
+        else:
+            types.append(type_by_question.get(question, _infer_followup_question_type(question)))
+    return types
+
+
 def generate_followup_questions(
     question: str,
     answer: str,
@@ -357,7 +426,7 @@ def generate_followup_questions(
     n: int = NUM_FOLLOWUPS,
     verify_grounding: bool = True,
     oversample_factor: int = 2,
-) -> tuple[list[str], list[int]]:
+) -> tuple[list[str], list[int], list[str]]:
     """Generate follow-up questions seeded by persona goals and constrained to the context.
 
     The model is asked to generate ``raw_n = n * oversample_factor`` candidate
@@ -385,10 +454,12 @@ def generate_followup_questions(
             ``raw_n`` never exceeds ``n + 5``.
 
     Returns:
-        A tuple of ``(questions, fallback_indices)`` where ``questions`` is a
-        list of exactly ``n`` follow-up question strings and ``fallback_indices``
-        lists the 0-based positions within ``questions`` that were filled via
-        grounded fallback generation rather than the main candidate pool.
+        A tuple of ``(questions, fallback_indices, question_types)`` where
+        ``questions`` is a list of exactly ``n`` follow-up question strings,
+        ``fallback_indices`` lists the 0-based positions within ``questions``
+        that were filled via grounded fallback generation rather than the main
+        candidate pool, and ``question_types`` lists the category tag for each
+        question in the same order.
     """
     raw_n = min(n * oversample_factor, n + 5)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
@@ -399,25 +470,34 @@ def generate_followup_questions(
         goals=goals_text,
         context=_format_contexts_for_generation(contexts),
         question=question.strip(),
-        answer=answer.strip()[:600],
+        answer=answer.strip()[:_FOLLOWUP_ANSWER_CONTEXT_CHARS],
         n=raw_n,
     )
     raw = generator.generate(prompt, system_prompt=_FOLLOWUP_SYSTEM).strip()
-    candidates = _parse_followup_list(raw, n=raw_n)
+    candidate_items = _parse_followup_items(raw, n=raw_n)
 
     if not verify_grounding:
-        return _pad_with_fallbacks(candidates, n, contexts, generator)
+        questions, fallback_indices = _pad_with_fallbacks(
+            [item["question"] for item in candidate_items],
+            n,
+            contexts,
+            generator,
+        )
+        question_types = _align_followup_question_types(
+            questions, candidate_items, fallback_indices
+        )
+        return questions, fallback_indices, question_types
 
-    return _filter_grounded_questions(candidates, contexts, generator, n=n)
+    return _filter_grounded_questions(candidate_items, contexts, generator, n=n)
 
 
 def _filter_grounded_questions(
-    candidates: list[str],
+    candidates: list[dict[str, str]],
     contexts: list[dict[str, Any]],
     generator: Generator,
     *,
     n: int,
-) -> tuple[list[str], list[int]]:
+) -> tuple[list[str], list[int], list[str]]:
     """Drop candidates that reference passages by number or fail a grounding check.
 
     Each surviving question is verified to be answerable from ``contexts`` before
@@ -425,18 +505,25 @@ def _filter_grounded_questions(
     with context-grounded fallback questions rather than generic placeholders.
 
     Returns:
-        A tuple of ``(questions, fallback_indices)`` — see ``_pad_with_fallbacks``.
+        A tuple of ``(questions, fallback_indices, question_types)`` — see
+        ``_pad_with_fallbacks``.
     """
-    grounded: list[str] = []
-    for q in candidates:
+    grounded: list[dict[str, str]] = []
+    for item in candidates:
         if len(grounded) >= n:
             break  # stop early once we have enough
+        q = item["question"]
         if _HALLUCINATED_PREMISE_RE.search(q):
             logger.info("Follow-up dropped (numbered passage reference): %s", q[:80])
             continue
-        answerable, reason = validate_followup_grounding(q, contexts, generator)
+        answerable, reason = validate_followup_grounding(
+            q,
+            contexts,
+            generator,
+            question_type=item.get("question_type"),
+        )
         if answerable:
-            grounded.append(q)
+            grounded.append(item)
         else:
             logger.info(
                 "Follow-up dropped (grounding check failed): %s | %s",
@@ -452,7 +539,14 @@ def _filter_grounded_questions(
             n,
             n - len(grounded),
         )
-    return _pad_with_fallbacks(grounded, n, contexts, generator)
+    questions, fallback_indices = _pad_with_fallbacks(
+        [item["question"] for item in grounded],
+        n,
+        contexts,
+        generator,
+    )
+    question_types = _align_followup_question_types(questions, grounded, fallback_indices)
+    return questions, fallback_indices, question_types
 
 
 def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int:
@@ -484,23 +578,45 @@ def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int
     return effective
 
 
-def _parse_followup_list(raw: str, *, n: int) -> list[str]:
-    """Parse up to ``n`` follow-up questions from raw LLM output.
+def _parse_followup_items(raw: str, *, n: int) -> list[dict[str, str]]:
+    """Parse up to ``n`` follow-up questions (with types) from raw LLM output.
 
-    Returns however many questions were successfully parsed (up to ``n``).
+    Returns however many items were successfully parsed (up to ``n``).
     Does NOT pad the result — callers are responsible for padding via
-    ``_pad_or_trim``. Returns an empty list only when the output is
+    ``_pad_with_fallbacks``. Returns an empty list only when the output is
     completely unparseable.
     """
     # Try extracting a JSON array anywhere in the response
-    match = re.search(r"\[.*?\]", raw, re.DOTALL)
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
     if match:
         try:
             parsed = json.loads(match.group())
             if isinstance(parsed, list):
-                questions = [str(q).strip() for q in parsed if str(q).strip()]
-                if questions:
-                    return questions[:n]
+                items: list[dict[str, str]] = []
+                for entry in parsed:
+                    if isinstance(entry, dict):
+                        question = str(
+                            entry.get("question", entry.get("text", ""))
+                        ).strip()
+                        if not question:
+                            continue
+                        question_type = _normalize_followup_question_type(
+                            str(entry.get("question_type", entry.get("type", "")))
+                            if entry.get("question_type") or entry.get("type")
+                            else _infer_followup_question_type(question)
+                        )
+                        items.append({
+                            "question": question,
+                            "question_type": question_type,
+                        })
+                    elif isinstance(entry, str) and entry.strip():
+                        question = entry.strip()
+                        items.append({
+                            "question": question,
+                            "question_type": _infer_followup_question_type(question),
+                        })
+                if items:
+                    return items[:n]
         except json.JSONDecodeError:
             pass
 
@@ -511,15 +627,32 @@ def _parse_followup_list(raw: str, *, n: int) -> list[str]:
         if line.strip() and re.match(r"^[\d\.\-\*\)]", line.strip())
     ]
     if lines:
-        return lines[:n]
+        return [
+            {
+                "question": line,
+                "question_type": _infer_followup_question_type(line),
+            }
+            for line in lines[:n]
+        ]
 
     # Last resort: split by question marks
     segments = [s.strip() + "?" for s in raw.split("?") if s.strip()]
     if segments:
-        return segments[:n]
+        return [
+            {
+                "question": segment,
+                "question_type": _infer_followup_question_type(segment),
+            }
+            for segment in segments[:n]
+        ]
 
     logger.warning("Could not parse follow-up questions from LLM output.")
     return []
+
+
+def _parse_followup_list(raw: str, *, n: int) -> list[str]:
+    """Parse follow-up question strings from raw LLM output."""
+    return [item["question"] for item in _parse_followup_items(raw, n=n)]
 
 
 def _pad_or_trim(questions: list[str], n: int) -> list[str]:
@@ -722,7 +855,7 @@ def _followup_contexts_for_record(
     *,
     abstract_cache: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Fetch full PubMed abstracts for follow-up question generation."""
+    """Fetch full PubMed abstracts for JSONL storage and follow-up generation."""
     pmids = extract_pmids(
         record.snippets,
         documents=record.documents,
@@ -761,7 +894,7 @@ def build_conversation(
         {
             "conversation_id": str,
             "turns": [{"speaker": "user"|"agent", "text": str}, ...],
-            "contexts": [...],
+            "contexts": [...],  # full PubMed abstracts (one per PMID), not snippets
             "metadata": {...},
         }
 
@@ -773,14 +906,43 @@ def build_conversation(
     Returns:
         A conversation dict ready to be serialised to the output JSONL.
     """
-    contexts = record.to_contexts()
+    snippet_contexts = record.to_contexts()
+    stored_contexts, stored_context_source = _followup_contexts_for_record(
+        record,
+        snippet_contexts,
+        abstract_cache=abstract_cache,
+    )
     conversation_id = f"bioasq-{record.bioasq_id}"
 
-    # Turn 1: rewrite and validate
-    rewritten = rewrite_question(record.body, persona, contexts, record.ideal_answer, generator)
-    drift_passed, drift_reason = validate_intent_drift(record.body, rewritten, contexts, generator)
+    # Turn 1: rewrite and validate (grounded in BioASQ snippet passages)
+    rewritten = rewrite_question(
+        record.body, persona, snippet_contexts, record.ideal_answer, generator
+    )
+    drift_passed, drift_reason = validate_intent_drift(
+        record.body, rewritten, snippet_contexts, generator
+    )
+    intent_drift_retried = False
+    if not drift_passed:
+        logger.info(
+            "Intent drift flagged for bioasq_id=%s; retrying question rewrite once.",
+            record.bioasq_id,
+        )
+        rewritten_retry = rewrite_question(
+            record.body, persona, snippet_contexts, record.ideal_answer, generator
+        )
+        retry_passed, retry_reason = validate_intent_drift(
+            record.body, rewritten_retry, snippet_contexts, generator
+        )
+        intent_drift_retried = True
+        if retry_passed:
+            rewritten = rewritten_retry
+            drift_passed, drift_reason = retry_passed, retry_reason
+        else:
+            drift_reason = f"initial: {drift_reason}; retry: {retry_reason}"
 
-    answer_1 = generate_answer(rewritten, persona, contexts, record.ideal_answer, generator)
+    answer_1 = generate_answer(
+        rewritten, persona, snippet_contexts, record.ideal_answer, generator
+    )
     coverage_passed, coverage_reason, missing_groups, coverage_details = (
         validate_exact_answer_coverage(
             answer_1,
@@ -792,22 +954,21 @@ def build_conversation(
     )
 
     # Turns 2-4: follow-up questions and answers
-    # Both question generation and answering use the same followup_contexts (full
+    # Both question generation and answering use the same stored_contexts (full
     # PubMed abstracts when available) so that the context scope is identical for
     # both steps — eliminating the generation/answering mismatch.
-    followup_contexts, followup_context_source = _followup_contexts_for_record(
-        record,
-        contexts,
-        abstract_cache=abstract_cache,
-    )
+    followup_contexts = stored_contexts
+    followup_context_source = stored_context_source
     effective_n = _effective_followup_count(followup_contexts, NUM_FOLLOWUPS)
-    followup_questions, fallback_followup_indices = generate_followup_questions(
-        rewritten,
-        answer_1,
-        persona,
-        followup_contexts,
-        generator,
-        n=effective_n,
+    followup_questions, fallback_followup_indices, followup_question_types = (
+        generate_followup_questions(
+            rewritten,
+            answer_1,
+            persona,
+            followup_contexts,
+            generator,
+            n=effective_n,
+        )
     )
     # Follow-up user turns are numbered 2, 3, 4, … (turn 1 is the initial question).
     fallback_turn_ids = [idx + 2 for idx in fallback_followup_indices]
@@ -827,6 +988,7 @@ def build_conversation(
         followup_answer_flags.append({
             "turn_id": turn_id,
             "query": fq,
+            "question_type": followup_question_types[turn_id - 2],
             "response": fa,
             "flagged": not answered,
             "reason": answer_reason,
@@ -842,8 +1004,9 @@ def build_conversation(
     return {
         "conversation_id": conversation_id,
         "turns": turns,
-        "contexts": contexts,
+        "contexts": stored_contexts,
         "metadata": {
+            "context_source": stored_context_source,
             "source": {
                 "bioasq_id": record.bioasq_id,
                 "question_type": record.question_type,
@@ -855,6 +1018,7 @@ def build_conversation(
             "intent_drift_flag": {
                 "flagged": not drift_passed,
                 "reason": drift_reason,
+                "retried": intent_drift_retried,
             },
             "exact_answer_coverage_flag": {
                 "flagged": not coverage_passed,
@@ -865,10 +1029,19 @@ def build_conversation(
             "followup_context_source": followup_context_source,
             "followup_context_count": len(followup_contexts),
             "followup_effective_n": effective_n,
+            "followup_question_types": [
+                {
+                    "turn_id": turn_id,
+                    "question_type": question_type,
+                }
+                for turn_id, question_type in enumerate(
+                    followup_question_types, start=2
+                )
+            ],
             "followup_pmids": extract_pmids(
                 record.snippets,
                 documents=record.documents,
-                contexts=contexts,
+                contexts=snippet_contexts,
             ),
             "followup_unanswered_flag": {
                 "flagged": any(flag["flagged"] for flag in followup_answer_flags),

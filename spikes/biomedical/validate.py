@@ -567,18 +567,41 @@ _FOLLOWUP_GROUNDING_USER = """\
 
 ## Follow-up question
 {question}
-
+{question_type_line}
 Can this follow-up question be answered from the context passages above? \
 Answer with a JSON object: {{"answerable": true/false, "reason": "..."}}\
 """
 
-_MAX_GROUNDING_CONTEXT_CHARS = 3000
+# Match generate._MAX_FOLLOWUP_CONTEXT_CHARS so the grounding check sees the same
+# passage budget as follow-up question generation.
+_MAX_GROUNDING_CONTEXT_CHARS = 24000
+
+
+def _format_contexts_for_grounding(
+    contexts: list[dict[str, Any]],
+    *,
+    max_chars: int = _MAX_GROUNDING_CONTEXT_CHARS,
+) -> str:
+    """Format contexts for grounding checks using the same budget as generation."""
+    parts: list[str] = []
+    total = 0
+    for ctx in contexts:
+        text = str(ctx.get("text", "")).strip()
+        if not text:
+            continue
+        total += len(text)
+        if total > max_chars and parts:
+            break
+        parts.append(text)
+    return "\n\n---\n\n".join(parts) if parts else "(no context passages)"
 
 
 def validate_followup_grounding(
     question: str,
     contexts: list[dict[str, Any]],
     generator: Generator,
+    *,
+    question_type: str | None = None,
 ) -> tuple[bool, str]:
     """Check whether a follow-up question is answerable from the provided contexts.
 
@@ -590,19 +613,22 @@ def validate_followup_grounding(
         question: A candidate follow-up question.
         contexts: The context passages that will be available to answer the question.
         generator: LLM generator conforming to the ``Generator`` protocol.
+        question_type: Optional follow-up category tag for diagnostic logging.
 
     Returns:
         A tuple ``(answerable, reason)`` where ``answerable`` is ``True`` when
         the question can be answered from the provided contexts.
     """
-    context_summary = _summarise_contexts(
-        contexts,
-        max_chars=_MAX_GROUNDING_CONTEXT_CHARS,
-        snippet_len=800,
+    context_summary = _format_contexts_for_grounding(contexts)
+    question_type_line = (
+        f"\n## Question type\n{question_type}\n"
+        if question_type
+        else ""
     )
     prompt = _FOLLOWUP_GROUNDING_USER.format(
         context_summary=context_summary,
         question=question.strip(),
+        question_type_line=question_type_line,
     )
     try:
         raw = generator.generate(prompt, system_prompt=_FOLLOWUP_GROUNDING_SYSTEM)

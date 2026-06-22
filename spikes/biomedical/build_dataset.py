@@ -145,6 +145,8 @@ def main() -> None:
     coverage_flagged_count = 0
     followup_unanswered_count = 0
     followup_fallback_count = 0
+    abstract_context_count = 0
+    snippet_context_count = 0
     with args.output.open("w", encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
             persona, persona_validation = generate_persona(
@@ -173,6 +175,12 @@ def main() -> None:
                 continue
 
             conversation["metadata"]["persona_validation"] = persona_validation
+
+            context_source = conversation["metadata"].get("context_source", "unknown")
+            if context_source == "pubmed_abstracts":
+                abstract_context_count += 1
+            elif context_source == "snippets":
+                snippet_context_count += 1
 
             if persona_validation.get("final_issues") or persona_validation.get("question_fit_flagged"):
                 logger.warning(
@@ -232,10 +240,13 @@ def main() -> None:
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
     logger.info(
-        "Done. Wrote %d conversations to %s (%d intent drift, %d exact answer, "
-        "%d follow-up unanswered, %d with fallback follow-ups).",
+        "Done. Wrote %d conversations to %s (%d with PubMed abstracts, %d with snippet "
+        "fallback contexts, %d intent drift, %d exact answer, %d follow-up unanswered, "
+        "%d with fallback follow-ups).",
         written,
         args.output,
+        abstract_context_count,
+        snippet_context_count,
         intent_drift_flagged_count,
         coverage_flagged_count,
         followup_unanswered_count,
