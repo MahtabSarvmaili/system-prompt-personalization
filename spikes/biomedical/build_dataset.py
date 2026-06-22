@@ -144,6 +144,7 @@ def main() -> None:
     intent_drift_flagged_count = 0
     coverage_flagged_count = 0
     followup_unanswered_count = 0
+    followup_fallback_count = 0
     with args.output.open("w", encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
             persona, persona_validation = generate_persona(
@@ -215,16 +216,30 @@ def main() -> None:
                     flagged_turns,
                 )
 
+            fallback_meta = conversation["metadata"].get("followup_fallback_flag", {})
+            if fallback_meta.get("count", 0):
+                followup_fallback_count += 1
+                logger.warning(
+                    "Fallback follow-up question(s) used for conversation %d (%s): "
+                    "count=%s turns %s",
+                    i,
+                    record.bioasq_id,
+                    fallback_meta.get("count"),
+                    fallback_meta.get("turn_ids"),
+                )
+
             out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
     logger.info(
-        "Done. Wrote %d conversations to %s (%d intent drift, %d exact answer, %d follow-up unanswered flags).",
+        "Done. Wrote %d conversations to %s (%d intent drift, %d exact answer, "
+        "%d follow-up unanswered, %d with fallback follow-ups).",
         written,
         args.output,
         intent_drift_flagged_count,
         coverage_flagged_count,
         followup_unanswered_count,
+        followup_fallback_count,
     )
 
 

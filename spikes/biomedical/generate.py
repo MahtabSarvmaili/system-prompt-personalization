@@ -357,7 +357,7 @@ def generate_followup_questions(
     n: int = NUM_FOLLOWUPS,
     verify_grounding: bool = True,
     oversample_factor: int = 2,
-) -> list[str]:
+) -> tuple[list[str], list[int]]:
     """Generate follow-up questions seeded by persona goals and constrained to the context.
 
     The model is asked to generate ``raw_n = n * oversample_factor`` candidate
@@ -385,7 +385,10 @@ def generate_followup_questions(
             ``raw_n`` never exceeds ``n + 5``.
 
     Returns:
-        A list of exactly ``n`` follow-up question strings.
+        A tuple of ``(questions, fallback_indices)`` where ``questions`` is a
+        list of exactly ``n`` follow-up question strings and ``fallback_indices``
+        lists the 0-based positions within ``questions`` that were filled via
+        grounded fallback generation rather than the main candidate pool.
     """
     raw_n = min(n * oversample_factor, n + 5)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
@@ -414,12 +417,15 @@ def _filter_grounded_questions(
     generator: Generator,
     *,
     n: int,
-) -> list[str]:
+) -> tuple[list[str], list[int]]:
     """Drop candidates that reference passages by number or fail a grounding check.
 
     Each surviving question is verified to be answerable from ``contexts`` before
     being included in the final list. Any remaining slots after filtering are filled
     with context-grounded fallback questions rather than generic placeholders.
+
+    Returns:
+        A tuple of ``(questions, fallback_indices)`` — see ``_pad_with_fallbacks``.
     """
     grounded: list[str] = []
     for q in candidates:
@@ -597,7 +603,7 @@ def _pad_with_fallbacks(
     n: int,
     contexts: list[dict[str, Any]],
     generator: Generator,
-) -> list[str]:
+) -> tuple[list[str], list[int]]:
     """Pad ``questions`` to exactly ``n`` items using context-grounded fallbacks.
 
     All needed fallbacks are generated in a **single batch call** so the model
@@ -606,17 +612,25 @@ def _pad_with_fallbacks(
 
     Falls back to individual single-shot generation if batch parsing fails, and
     finally to a generic safe question if that also fails.
+
+    Returns:
+        A tuple of ``(questions, fallback_indices)`` where ``fallback_indices``
+        lists the 0-based positions in ``questions`` that were filled via fallback
+        generation (batch or single-shot) rather than the main candidate pool.
     """
     result = list(questions[:n])
+    fallback_indices: list[int] = []
     needed = n - len(result)
     if needed <= 0:
-        return result
+        return result, fallback_indices
 
     logger.info("Generating %d grounded fallback question(s) via batch call.", needed)
     batch = _generate_grounded_fallbacks_batch(
         contexts, generator, n=needed, prior_questions=result
     )
-    result.extend(batch[:needed])
+    for q in batch[:needed]:
+        fallback_indices.append(len(result))
+        result.append(q)
 
     # If batch generation produced fewer than needed, fill remaining slots
     # individually as a last resort.
@@ -626,9 +640,10 @@ def _pad_with_fallbacks(
             len(result),
             n,
         )
+        fallback_indices.append(len(result))
         result.append(_generate_grounded_fallback(contexts, generator))
 
-    return result
+    return result, fallback_indices
 
 
 # ---------------------------------------------------------------------------
@@ -786,7 +801,7 @@ def build_conversation(
         abstract_cache=abstract_cache,
     )
     effective_n = _effective_followup_count(followup_contexts, NUM_FOLLOWUPS)
-    followup_questions = generate_followup_questions(
+    followup_questions, fallback_followup_indices = generate_followup_questions(
         rewritten,
         answer_1,
         persona,
@@ -794,6 +809,8 @@ def build_conversation(
         generator,
         n=effective_n,
     )
+    # Follow-up user turns are numbered 2, 3, 4, … (turn 1 is the initial question).
+    fallback_turn_ids = [idx + 2 for idx in fallback_followup_indices]
 
     prior_turns = [{"user": rewritten, "assistant": answer_1}]
     followup_answers: list[str] = []
@@ -857,6 +874,10 @@ def build_conversation(
                 "flagged": any(flag["flagged"] for flag in followup_answer_flags),
                 "flagged_count": sum(1 for flag in followup_answer_flags if flag["flagged"]),
                 "turns": followup_answer_flags,
+            },
+            "followup_fallback_flag": {
+                "count": len(fallback_turn_ids),
+                "turn_ids": fallback_turn_ids,
             },
         },
     }
