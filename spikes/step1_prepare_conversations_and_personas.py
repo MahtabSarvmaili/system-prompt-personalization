@@ -178,9 +178,9 @@ def list_personas_for_conversation(
 ) -> list[str]:
     """Return persona slugs available for a conversation."""
     return sorted(
-        str(record["persona"])
+        str(record["persona_name"])
         for record in overrides
-        if str(record.get("conversation_id", "")) == conversation_id and record.get("persona")
+        if str(record.get("conversation_id", "")) == conversation_id and record.get("persona_name")
     )
 
 
@@ -195,7 +195,7 @@ def select_persona_override(
         record
         for record in overrides
         if str(record.get("conversation_id", "")) == conversation_id
-        and str(record.get("persona", "")) == persona
+        and str(record.get("persona_name", "")) == persona
     ]
     if not matches:
         available = list_personas_for_conversation(overrides, conversation_id)
