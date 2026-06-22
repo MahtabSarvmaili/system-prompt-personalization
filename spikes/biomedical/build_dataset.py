@@ -24,6 +24,7 @@ import json
 import logging
 import random
 import sys
+from datetime import datetime
 from pathlib import Path
 
 _src_path = str(Path(__file__).resolve().parents[2] / "src")
@@ -39,10 +40,9 @@ except ModuleNotFoundError:
     from generate import build_conversation
     from persona import generate_persona
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+DEFAULT_LOG_DIR = Path("spikes/biomedical/logs")
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_CONVERSATIONS = 15
@@ -51,6 +51,27 @@ DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
+
+
+def _configure_logging(log_dir: Path) -> Path:
+    """Send logs to stdout and a timestamped file under *log_dir*."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"build_dataset_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+
+    formatter = logging.Formatter(LOG_FORMAT)
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.setLevel(logging.INFO)
+
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    root.addHandler(console)
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+
+    return log_path
 
 
 def build_generator(model: str, base_url: str, *, think: bool = False):
@@ -119,6 +140,9 @@ def _serialise(conversation: dict) -> dict:
 
 def main() -> None:
     args = build_parser().parse_args()
+
+    log_path = _configure_logging(DEFAULT_LOG_DIR)
+    logger.info("Logging to %s", log_path)
 
     logger.info(
         "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
@@ -262,10 +286,18 @@ def main() -> None:
         else None
     )
     logger.info(
-        "Done. Wrote %d conversations to %s (%d with PubMed abstracts, %d with snippet "
-        "fallback contexts, %d intent drift, %d exact answer, %d follow-up unanswered, "
-        "%d with fallback follow-ups, mean follow-up grounding confidence=%s, "
-        "mean answer/context ratio=%s).",
+        "Done. Wrote %d conversations to %s\n"
+        "  context sources:\n"
+        "    PubMed abstracts:      %d\n"
+        "    snippet fallback:      %d\n"
+        "  quality flags:\n"
+        "    intent drift:          %d\n"
+        "    exact answers not covered: %d\n"
+        "    follow-up unanswered:  %d\n"
+        "    fallback follow-ups:   %d\n"
+        "  aggregate metrics:\n"
+        "    mean grounding confidence: %s\n"
+        "    mean answer/context ratio: %s",
         written,
         args.output,
         abstract_context_count,
