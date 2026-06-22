@@ -50,6 +50,10 @@ Does the rewritten question:
 1. Ask about the same underlying medical concept or fact as the original?
 2. Remain answerable using only the context passages provided?
 
+The rewritten message may include brief persona or situational background before the \
+core medical question. That framing does not count as intent drift as long as the \
+underlying medical question is unchanged.
+
 Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
 """
 

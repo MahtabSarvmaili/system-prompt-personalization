@@ -3,7 +3,7 @@
 Generates a 4-turn (8-message) multi-turn conversation for each
 (BioASQRecord, MedicalPersona) pair:
 
-    Turn 1: persona-rewritten initial question + assistant answer (with ideal_answer hint)
+    Turn 1: persona-rewritten initial question (with relevant self-background) + assistant answer (with ideal_answer hint)
     Turn 2: first follow-up question  + assistant answer
     Turn 3: second follow-up question + assistant answer
     Turn 4: third follow-up question  + assistant answer
@@ -187,11 +187,20 @@ def _mean_numeric(values: list[int | float | None]) -> float | None:
 
 _REWRITE_SYSTEM = """\
 You are simulating a medical user with a specific background and needs. \
-Rewrite the given medical question exactly as this user would naturally phrase it. \
-The rewritten question must preserve the original medical intent completely — \
-ask about the same condition, treatment, mechanism, or fact. \
+Rewrite the given medical question as this user would naturally open a conversation \
+with a medical assistant.
+
+The rewritten message must:
+1. Preserve the original medical intent completely — ask about the same condition, \
+treatment, mechanism, or fact.
+2. Begin with one or two sentences of relevant background: who the user is, who the \
+question concerns (if not themselves), and any situational details that would help \
+an assistant tailor the answer. Include only background that matters for answering \
+this question; do not recite the full profile.
+3. Reflect the user's literacy level and communication style.
+
 Do NOT add new medical topics or remove key medical specifics. \
-Output only the rewritten question, with no preamble or explanation.\
+Output only the rewritten user message, with no preamble or explanation.\
 """
 
 _REWRITE_USER = """\
@@ -201,6 +210,8 @@ _REWRITE_USER = """\
 - Emotional context: {emotional_context}
 - Information goal: {information_goal}
 - Communication style: {communication_style}
+- Goals:
+{goals}
 
 ## Original medical question
 {original_question}
@@ -211,10 +222,14 @@ _REWRITE_USER = """\
 ## Expert reference answer (for scope — do not quote directly)
 {ideal_answer}
 
-Rewrite the question in the voice of this user. \
-Reflect their literacy level and communication style naturally. \
-Preserve every medically specific detail. \
-Output only the rewritten question.\
+Rewrite this as the user's opening message. \
+Open with brief background that makes the persona evident and gives context an \
+assistant would need (for example: a patient describing their diagnosis, a caregiver \
+explaining who they support, a clinician describing the clinical scenario they face). \
+Omit profile details that would not change how this question should be answered. \
+Then ask the medical question, preserving every medically specific detail. \
+Reflect their literacy level, emotional context, and communication style naturally. \
+Output only the rewritten user message.\
 """
 
 _CONTEXT_SUMMARY_CHARS = 800
@@ -229,6 +244,9 @@ def rewrite_question(
 ) -> str:
     """Rewrite a BioASQ question to match the user persona.
 
+    The rewritten turn-1 message opens with brief self-background (role, situation,
+    and any details relevant to tailoring the answer) before the medical question.
+
     Args:
         original: The original BioASQ question body.
         persona: The target user persona.
@@ -237,15 +255,17 @@ def rewrite_question(
         generator: LLM generator.
 
     Returns:
-        The rewritten question string.
+        The rewritten user message (background + question).
     """
     context_summary = _format_contexts(contexts, max_chars=_CONTEXT_SUMMARY_CHARS)
+    goals = "\n".join(f"  - {goal}" for goal in persona.goals) or "  - (none specified)"
     prompt = _REWRITE_USER.format(
         role=persona.role,
         medical_literacy=persona.medical_literacy,
         emotional_context=persona.emotional_context,
         information_goal=persona.information_goal,
         communication_style=persona.communication_style,
+        goals=goals,
         original_question=original.strip(),
         context_summary=context_summary,
         ideal_answer=ideal_answer.strip()[:500],
