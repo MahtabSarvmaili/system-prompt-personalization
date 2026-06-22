@@ -24,6 +24,7 @@ import json
 import logging
 import random
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -138,6 +139,66 @@ def _serialise(conversation: dict) -> dict:
     return dict(conversation)
 
 
+def _rate(numerator: int, denominator: int) -> float | None:
+    if denominator == 0:
+        return None
+    return round(numerator / denominator, 4)
+
+
+def _build_dataset_summary(
+    *,
+    conversations_written: int,
+    intent_drift_flagged_count: int,
+    coverage_flagged_count: int,
+    followup_fallback_count: int,
+    total_followup_slots: int,
+    total_unanswered_followup_turns: int,
+    persona_distribution: dict[str, int],
+    abstract_context_count: int,
+    snippet_context_count: int,
+    grounding_confidence_values: list[float],
+    answer_length_ratio_values: list[float],
+    model: str,
+    seed: int,
+    output: Path,
+) -> dict:
+    """Assemble dataset-level summary metrics for logging and comparison across runs."""
+    dataset_mean_grounding = (
+        round(sum(grounding_confidence_values) / len(grounding_confidence_values), 4)
+        if grounding_confidence_values
+        else None
+    )
+    dataset_mean_answer_ratio = (
+        round(sum(answer_length_ratio_values) / len(answer_length_ratio_values), 4)
+        if answer_length_ratio_values
+        else None
+    )
+    return {
+        "output": str(output),
+        "model": model,
+        "seed": seed,
+        "conversations_written": conversations_written,
+        "fallback_rate": _rate(followup_fallback_count, conversations_written),
+        "unanswered_rate": _rate(total_unanswered_followup_turns, total_followup_slots),
+        "intent_drift_rate": _rate(intent_drift_flagged_count, conversations_written),
+        "coverage_flag_rate": _rate(coverage_flagged_count, conversations_written),
+        "persona_distribution": persona_distribution,
+        "counts": {
+            "intent_drift_flagged": intent_drift_flagged_count,
+            "coverage_flagged": coverage_flagged_count,
+            "conversations_with_fallback_followups": followup_fallback_count,
+            "unanswered_followup_turns": total_unanswered_followup_turns,
+            "followup_turn_slots": total_followup_slots,
+            "pubmed_abstract_contexts": abstract_context_count,
+            "snippet_fallback_contexts": snippet_context_count,
+        },
+        "aggregate_metrics": {
+            "mean_followup_grounding_confidence": dataset_mean_grounding,
+            "mean_answer_length_vs_context_ratio": dataset_mean_answer_ratio,
+        },
+    }
+
+
 def main() -> None:
     args = build_parser().parse_args()
 
@@ -173,6 +234,9 @@ def main() -> None:
     snippet_context_count = 0
     grounding_confidence_values: list[float] = []
     answer_length_ratio_values: list[float] = []
+    total_followup_slots = 0
+    total_unanswered_followup_turns = 0
+    persona_distribution: Counter[str] = Counter()
     with args.output.open("w", encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
             persona, persona_validation = generate_persona(
@@ -201,6 +265,17 @@ def main() -> None:
                 continue
 
             conversation["metadata"]["persona_validation"] = persona_validation
+
+            persona_meta = conversation["metadata"].get("persona", {})
+            persona_key = (
+                f"{persona_meta.get('role', 'unknown')}|"
+                f"{persona_meta.get('medical_literacy', 'unknown')}"
+            )
+            persona_distribution[persona_key] += 1
+
+            total_followup_slots += conversation["metadata"].get("followup_effective_n", 0)
+            unanswered_meta = conversation["metadata"].get("followup_unanswered_flag", {})
+            total_unanswered_followup_turns += unanswered_meta.get("flagged_count", 0)
 
             context_source = conversation["metadata"].get("context_source", "unknown")
             if context_source == "pubmed_abstracts":
@@ -275,18 +350,31 @@ def main() -> None:
             out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
-    dataset_mean_grounding = (
-        round(sum(grounding_confidence_values) / len(grounding_confidence_values), 4)
-        if grounding_confidence_values
-        else None
+    summary = _build_dataset_summary(
+        conversations_written=written,
+        intent_drift_flagged_count=intent_drift_flagged_count,
+        coverage_flagged_count=coverage_flagged_count,
+        followup_fallback_count=followup_fallback_count,
+        total_followup_slots=total_followup_slots,
+        total_unanswered_followup_turns=total_unanswered_followup_turns,
+        persona_distribution=dict(sorted(persona_distribution.items())),
+        abstract_context_count=abstract_context_count,
+        snippet_context_count=snippet_context_count,
+        grounding_confidence_values=grounding_confidence_values,
+        answer_length_ratio_values=answer_length_ratio_values,
+        model=args.model,
+        seed=args.seed,
+        output=args.output,
     )
-    dataset_mean_answer_ratio = (
-        round(sum(answer_length_ratio_values) / len(answer_length_ratio_values), 4)
-        if answer_length_ratio_values
-        else None
+    summary_path = args.output.parent / f"{args.output.stem}.summary.json"
+    summary_path.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
+
     logger.info(
         "Done. Wrote %d conversations to %s\n"
+        "  summary metrics written to %s\n"
         "  context sources:\n"
         "    PubMed abstracts:      %d\n"
         "    snippet fallback:      %d\n"
@@ -295,19 +383,34 @@ def main() -> None:
         "    exact answers not covered: %d\n"
         "    follow-up unanswered:  %d\n"
         "    fallback follow-ups:   %d\n"
+        "  summary rates:\n"
+        "    fallback_rate:         %s\n"
+        "    unanswered_rate:       %s\n"
+        "    intent_drift_rate:     %s\n"
+        "    coverage_flag_rate:    %s\n"
+        "  persona_distribution:\n%s"
         "  aggregate metrics:\n"
         "    mean grounding confidence: %s\n"
         "    mean answer/context ratio: %s",
         written,
         args.output,
+        summary_path,
         abstract_context_count,
         snippet_context_count,
         intent_drift_flagged_count,
         coverage_flagged_count,
         followup_unanswered_count,
         followup_fallback_count,
-        dataset_mean_grounding,
-        dataset_mean_answer_ratio,
+        summary["fallback_rate"],
+        summary["unanswered_rate"],
+        summary["intent_drift_rate"],
+        summary["coverage_flag_rate"],
+        "".join(
+            f"    {key}: {count}\n"
+            for key, count in summary["persona_distribution"].items()
+        ) or "    (none)\n",
+        summary["aggregate_metrics"]["mean_followup_grounding_confidence"],
+        summary["aggregate_metrics"]["mean_answer_length_vs_context_ratio"],
     )
 
 
