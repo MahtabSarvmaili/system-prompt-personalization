@@ -378,32 +378,51 @@ def format_emg_evidence(emg_persona: dict[str, Any]) -> str:
     return "## EMG Memory Graph\n" + ("\n".join(lines) if lines else "(empty)")
 
 
-def format_persona_as_user_profile(
-    freeform_persona: str,
-    structured_persona: dict[str, Any],
-) -> str | None:
-    """Return a USER_PROFILE string for the rubric judge from extracted persona data.
+def extract_jsonl_persona(
+    conversation: dict[str, Any],
+    override_record: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Extract the predetermined persona dict from a JSONL record.
 
-    Prefers the freeform persona markdown when non-empty.  Falls back to a
-    key-value list built from the non-null structured persona fields.  Returns
-    ``None`` when neither source has meaningful content, signalling that the
-    caller should fall back to the per-candidate system prompt.
+    For personalized MTRAG runs the persona lives at the top level of the
+    override record (``mtrag-personalized.jsonl``).  For biomedical runs it is
+    nested under ``metadata.persona`` in the conversation record
+    (``biomedical-reference.jsonl``).  Returns ``None`` when neither source
+    carries a persona dict, which is the case for plain (non-personalized) MTRAG
+    runs — the rubric judge will then fall back to the per-candidate system prompt.
     """
-    if freeform_persona and freeform_persona.strip():
-        return freeform_persona.strip()
+    if override_record is not None:
+        persona = override_record.get("persona")
+        if isinstance(persona, dict) and persona:
+            return persona
 
-    fields = {
-        name: field["value"]
-        for name, field in structured_persona.items()
-        if name != "_meta"
-        and isinstance(field, dict)
-        and field.get("value") not in (None, "", [])
-    }
-    if fields:
-        lines = [f"- {name}: {value}" for name, value in fields.items()]
-        return "User Profile:\n" + "\n".join(lines)
+    persona = conversation.get("metadata", {}).get("persona")
+    if isinstance(persona, dict) and persona:
+        return persona
 
     return None
+
+
+def format_jsonl_persona_as_user_profile(persona_dict: dict[str, Any]) -> str:
+    """Format a JSONL persona dict as a human-readable USER_PROFILE string.
+
+    Renders all scalar fields as a bulleted list followed by the goals list.
+    The output is used as the USER_PROFILE input for the rubric judge so it can
+    evaluate expertise calibration, preference alignment, and personalisation
+    depth against the intended audience.
+    """
+    lines: list[str] = ["## User Profile"]
+    goals: list[str] = []
+    for key, value in persona_dict.items():
+        if key == "goals":
+            if isinstance(value, list):
+                goals = [str(g) for g in value]
+        elif isinstance(value, (str, int, float, bool)):
+            lines.append(f"- **{key}**: {value}")
+    if goals:
+        lines.append("- **goals**:")
+        lines.extend(f"  - {g}" for g in goals)
+    return "\n".join(lines)
 
 
 def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
@@ -575,6 +594,7 @@ def run_example(
     conversations = load_conversations(input_path, collection)
     conversation = select_conversation(conversations, conversation_index)
     history = to_extractor_history(conversation)
+    override_record: dict[str, Any] | None = None
     if persona is not None:
         override_record = select_persona_override(
             load_persona_overrides(persona_file or DEFAULT_PERSONA_FILE),
@@ -594,14 +614,18 @@ def run_example(
         history,
         generator,
     )
-    # Derive a ground-truth USER_PROFILE for the rubric judge from the extracted
-    # persona when running on a dataset that carries meaningful persona signals
-    # (biomedical or personalized MTRAG).  For plain MTRAG without a persona
-    # override there is no persona in the JSONL, so we pass None and the judge
-    # falls back to the per-candidate system prompt.
+    # Build the ground-truth USER_PROFILE for the rubric judge directly from the
+    # predetermined persona stored in the JSONL file — not from the LLM-generated
+    # personas.  For personalized MTRAG the persona is in the override record
+    # (mtrag-personalized.jsonl).  For biomedical it lives under metadata.persona
+    # (biomedical-reference.jsonl).  For plain MTRAG with no persona override,
+    # extract_jsonl_persona returns None and the judge falls back to the
+    # per-candidate system prompt.
     judge_user_profile: str | None = None
-    if use_rubric_judge and (collection == "biomedical" or persona is not None):
-        judge_user_profile = format_persona_as_user_profile(freeform, structured)
+    if use_rubric_judge:
+        jsonl_persona = extract_jsonl_persona(conversation, override_record)
+        if jsonl_persona is not None:
+            judge_user_profile = format_jsonl_persona_as_user_profile(jsonl_persona)
     answer_record = create_answer_record(
         conversation,
         history,
