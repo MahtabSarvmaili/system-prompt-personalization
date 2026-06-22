@@ -575,7 +575,7 @@ _FOLLOWUP_GROUNDING_USER = """\
 
 ## Follow-up question
 {question}
-{question_type_line}
+
 Can this follow-up question be answered from the context passages above? \
 Answer with a JSON object: {{"answerable": true/false, "confidence": 1-5, "reason": "..."}}\
 """
@@ -649,8 +649,6 @@ def validate_followup_grounding(
     question: str,
     contexts: list[dict[str, Any]],
     generator: Generator,
-    *,
-    question_type: str | None = None,
 ) -> tuple[bool, str, int | None]:
     """Check whether a follow-up question is answerable from the provided contexts.
 
@@ -662,7 +660,6 @@ def validate_followup_grounding(
         question: A candidate follow-up question.
         contexts: The context passages that will be available to answer the question.
         generator: LLM generator conforming to the ``Generator`` protocol.
-        question_type: Optional follow-up category tag for diagnostic logging.
 
     Returns:
         A tuple ``(answerable, reason, confidence)`` where ``answerable`` is
@@ -671,15 +668,9 @@ def validate_followup_grounding(
         (or ``None`` when the model did not return a valid score).
     """
     context_summary = _format_contexts_for_grounding(contexts)
-    question_type_line = (
-        f"\n## Question type\n{question_type}\n"
-        if question_type
-        else ""
-    )
     prompt = _FOLLOWUP_GROUNDING_USER.format(
         context_summary=context_summary,
         question=question.strip(),
-        question_type_line=question_type_line,
     )
     try:
         raw = generator.generate(prompt, system_prompt=_FOLLOWUP_GROUNDING_SYSTEM)
