@@ -1,8 +1,11 @@
-"""Generate structured and free-form personas from one MTRAG FiQA conversation.
+"""Generate structured and free-form personas from one reference conversation.
 
 Examples:
 
     PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py
+
+    PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py \\
+        --collection biomedical
 
     PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py \\
         --persona small_business_owner
@@ -73,7 +76,8 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     )
 
 
-DEFAULT_INPUT = Path("spikes/mtrag-reference.jsonl")
+DEFAULT_FIQA_INPUT = Path("spikes/mtrag-reference.jsonl")
+DEFAULT_BIOMEDICAL_INPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_PERSONA_FILE = Path("spikes/mtrag-personalized.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
@@ -458,15 +462,47 @@ def create_answer_record(
     }
 
 
+def default_input_for_collection(collection: str) -> Path:
+    """Return the default reference JSONL path for a dataset collection."""
+    if collection == "biomedical":
+        return DEFAULT_BIOMEDICAL_INPUT
+    return DEFAULT_FIQA_INPUT
+
+
+def resolve_input_path(input_path: Path | None, collection: str) -> Path:
+    """Resolve the input JSONL path, using collection-specific defaults when omitted."""
+    return input_path if input_path is not None else default_input_for_collection(collection)
+
+
 def load_conversations(
     input_path: Path,
     collection: str,
 ) -> list[dict[str, Any]]:
     """Load conversations from either the FiQA MTRAG format or the biomedical format."""
     if collection == "biomedical":
-        from spikes.biomedical import load_biomedical_conversations
+        try:
+            from spikes.biomedical import load_biomedical_conversations
+        except ModuleNotFoundError:
+            from biomedical import load_biomedical_conversations  # type: ignore
         return load_biomedical_conversations(input_path)
     return load_fiqa_conversations(input_path)
+
+
+def select_conversation(
+    conversations: list[dict[str, Any]],
+    conversation_index: int,
+) -> dict[str, Any]:
+    """Return one conversation, raising a clear error when the index is invalid."""
+    if not conversations:
+        raise ValueError("No conversations found in the input file.")
+    if conversation_index < 0 or conversation_index >= len(conversations):
+        last_index = len(conversations) - 1
+        raise ValueError(
+            f"conversation_index {conversation_index} is out of range; "
+            f"input contains {len(conversations)} conversation(s) "
+            f"(valid 0-based indices: 0..{last_index})."
+        )
+    return conversations[conversation_index]
 
 
 def run_example(
@@ -495,7 +531,7 @@ def run_example(
 ]:
     """Generate personas, system prompts, and answer comparisons for one conversation."""
     conversations = load_conversations(input_path, collection)
-    conversation = conversations[conversation_index]
+    conversation = select_conversation(conversations, conversation_index)
     history = to_extractor_history(conversation)
     if persona is not None:
         override_record = select_persona_override(
@@ -755,9 +791,20 @@ def build_embedder(model: str, base_url: str) -> Any:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate two personas from one MTRAG FiQA conversation."
+        description=(
+            "Generate personas and answer comparisons from one reference conversation."
+        ),
     )
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the reference JSONL file. Defaults to "
+            f"{DEFAULT_BIOMEDICAL_INPUT} for --collection biomedical, "
+            f"otherwise {DEFAULT_FIQA_INPUT}."
+        ),
+    )
     parser.add_argument(
         "--collection",
         choices=["fiqa", "biomedical"],
@@ -846,10 +893,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    input_path = resolve_input_path(args.input, args.collection)
 
     if args.list_personas:
-        conversations = load_conversations(args.input, args.collection)
-        conversation = conversations[args.conversation_index]
+        conversations = load_conversations(input_path, args.collection)
+        conversation = select_conversation(conversations, args.conversation_index)
         overrides = load_persona_overrides(args.persona_file)
         personas = list_personas_for_conversation(
             overrides,
@@ -880,7 +928,7 @@ def main() -> None:
         system_prompts,
         answer_record,
     ) = run_example(
-        args.input,
+        input_path,
         args.conversation_index,
         generator,
         embedder,
@@ -903,7 +951,7 @@ def main() -> None:
         system_prompts,
         answer_record,
         conversation_index=args.conversation_index,
-        input_path=args.input,
+        input_path=input_path,
         collection=args.collection,
         model=args.model,
         base_url=args.base_url,
