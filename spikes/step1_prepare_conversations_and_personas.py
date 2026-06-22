@@ -44,6 +44,7 @@ try:
         build_mem0g_from_history,
     )
     from spikes.persona_extractor import Generator, build_profile_from_history
+    from spikes.rubric_judge import rubric_judge_answers
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
         freeform_personalized_system_prompt,
@@ -66,6 +67,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         build_mem0g_from_history,
     )
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
+    from rubric_judge import rubric_judge_answers  # type: ignore
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
         freeform_personalized_system_prompt,
@@ -376,6 +378,34 @@ def format_emg_evidence(emg_persona: dict[str, Any]) -> str:
     return "## EMG Memory Graph\n" + ("\n".join(lines) if lines else "(empty)")
 
 
+def format_persona_as_user_profile(
+    freeform_persona: str,
+    structured_persona: dict[str, Any],
+) -> str | None:
+    """Return a USER_PROFILE string for the rubric judge from extracted persona data.
+
+    Prefers the freeform persona markdown when non-empty.  Falls back to a
+    key-value list built from the non-null structured persona fields.  Returns
+    ``None`` when neither source has meaningful content, signalling that the
+    caller should fall back to the per-candidate system prompt.
+    """
+    if freeform_persona and freeform_persona.strip():
+        return freeform_persona.strip()
+
+    fields = {
+        name: field["value"]
+        for name, field in structured_persona.items()
+        if name != "_meta"
+        and isinstance(field, dict)
+        and field.get("value") not in (None, "", [])
+    }
+    if fields:
+        lines = [f"- {name}: {value}" for name, value in fields.items()]
+        return "User Profile:\n" + "\n".join(lines)
+
+    return None
+
+
 def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
     """Format Mem0g triplets as persona evidence for prompt generation."""
     entities = {
@@ -408,6 +438,8 @@ def create_answer_record(
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    use_rubric_judge: bool = False,
+    judge_user_profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate answers and score each turn against reference baselines."""
     generated_answers: dict[str, list[str]] = {}
@@ -435,15 +467,23 @@ def create_answer_record(
         bertscore_device=bertscore_device,
         bertscore_batch_size=bertscore_batch_size,
     )
-    judge_rankings = (
-        rank_generated_answers_with_judge(
+    if enable_llm_judge and use_rubric_judge:
+        judge_rankings = rubric_judge_answers(
+            reference_answers,
+            generated_answers,
+            system_prompts,
+            conversation_history,
+            generator,
+            user_profile=judge_user_profile,
+        )
+    elif enable_llm_judge:
+        judge_rankings = rank_generated_answers_with_judge(
             reference_answers,
             generated_answers,
             generator,
         )
-        if enable_llm_judge
-        else []
-    )
+    else:
+        judge_rankings = []
     if judge_rankings:
         turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
 
@@ -456,6 +496,7 @@ def create_answer_record(
             "bertscore_device": bertscore_device,
             "bertscore_batch_size": bertscore_batch_size,
             "llm_judge_enabled": enable_llm_judge,
+            "rubric_judge_enabled": use_rubric_judge and enable_llm_judge,
         },
         "turn_similarities": turn_similarities,
         "judge_rankings": judge_rankings,
@@ -520,6 +561,7 @@ def run_example(
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    use_rubric_judge: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, Any],
@@ -552,6 +594,14 @@ def run_example(
         history,
         generator,
     )
+    # Derive a ground-truth USER_PROFILE for the rubric judge from the extracted
+    # persona when running on a dataset that carries meaningful persona signals
+    # (biomedical or personalized MTRAG).  For plain MTRAG without a persona
+    # override there is no persona in the JSONL, so we pass None and the judge
+    # falls back to the per-candidate system prompt.
+    judge_user_profile: str | None = None
+    if use_rubric_judge and (collection == "biomedical" or persona is not None):
+        judge_user_profile = format_persona_as_user_profile(freeform, structured)
     answer_record = create_answer_record(
         conversation,
         history,
@@ -564,6 +614,8 @@ def run_example(
         bertscore_device=bertscore_device,
         bertscore_batch_size=bertscore_batch_size,
         enable_llm_judge=enable_llm_judge,
+        use_rubric_judge=use_rubric_judge,
+        judge_user_profile=judge_user_profile,
     )
     return history, structured, freeform, emg, mem0g, system_prompts, answer_record
 
@@ -591,6 +643,7 @@ def build_example_results(
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    use_rubric_judge: bool = False,
     persona: str | None = None,
     persona_file: Path | None = None,
 ) -> dict[str, Any]:
@@ -622,6 +675,7 @@ def build_example_results(
             "bertscore_device": scoring_config["bertscore_device"],
             "bertscore_batch_size": scoring_config["bertscore_batch_size"],
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
+            "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
         },
         "conversation": {
             "id": answer_record["conversation_id"],
@@ -652,6 +706,7 @@ def build_example_results(
         "evaluation": {
             "metric": scoring_config["answer_metric"],
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
+            "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
             "turns": _build_evaluation_turns(
                 answer_record["turn_similarities"],
                 answer_record["judge_rankings"],
@@ -693,6 +748,7 @@ def _build_evaluation_turns(
                 "llm_judge_score",
                 "llm_judge_rank",
                 "llm_judge_reason",
+                "llm_judge_dimension_scores",
                 "score_to_golden",
                 "similarity_to_golden",
                 "surpasses_hallucinated",
@@ -888,6 +944,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=not DEFAULT_ENABLE_LLM_JUDGE,
         help="Skip LLM-as-a-judge ranking and only compute metric scores.",
     )
+    parser.add_argument(
+        "--rubric-judge",
+        action="store_true",
+        default=False,
+        help=(
+            "Use the rubric-based LLM judge instead of the simple judge. "
+            "Issues 10 separate LLM calls per candidate per turn (one per rubric dimension) "
+            "and computes a weighted composite score. Recommended for --collection biomedical "
+            "and personalized (--persona) runs."
+        ),
+    )
     return parser
 
 
@@ -941,6 +1008,7 @@ def main() -> None:
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
         enable_llm_judge=not args.skip_llm_judge,
+        use_rubric_judge=args.rubric_judge,
     )
     output = build_example_results(
         history,
@@ -964,6 +1032,7 @@ def main() -> None:
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
         enable_llm_judge=not args.skip_llm_judge,
+        use_rubric_judge=args.rubric_judge,
         persona=args.persona,
         persona_file=args.persona_file,
     )
