@@ -155,6 +155,32 @@ def _format_contexts_for_generation(
     return "\n\n---\n\n".join(parts) if parts else "(no context available)"
 
 
+def _total_context_chars(contexts: list[dict[str, Any]]) -> int:
+    return sum(len(str(c.get("text", ""))) for c in contexts)
+
+
+def compute_answer_length_vs_context_ratio(
+    answer: str,
+    contexts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return answer length, context length, and their ratio for quality metrics."""
+    answer_chars = len(answer.strip())
+    context_chars = _total_context_chars(contexts)
+    ratio = round(answer_chars / context_chars, 4) if context_chars else None
+    return {
+        "ratio": ratio,
+        "answer_chars": answer_chars,
+        "context_chars": context_chars,
+    }
+
+
+def _mean_numeric(values: list[int | float | None]) -> float | None:
+    present = [value for value in values if value is not None]
+    if not present:
+        return None
+    return round(sum(present) / len(present), 4)
+
+
 # ---------------------------------------------------------------------------
 # Step 1: rewrite_question
 # ---------------------------------------------------------------------------
@@ -416,6 +442,35 @@ def _align_followup_question_types(
     return types
 
 
+def _align_followup_grounding_confidences(
+    questions: list[str],
+    source_items: list[dict[str, Any]],
+    fallback_indices: list[int],
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+    question_types: list[str],
+) -> list[int | None]:
+    conf_by_question = {
+        item["question"]: item.get("grounding_confidence")
+        for item in source_items
+        if item.get("grounding_confidence") is not None
+    }
+    fallback_set = set(fallback_indices)
+    confidences: list[int | None] = []
+    for index, question in enumerate(questions):
+        if index not in fallback_set and question in conf_by_question:
+            confidences.append(conf_by_question[question])
+            continue
+        _, _, confidence = validate_followup_grounding(
+            question,
+            contexts,
+            generator,
+            question_type=question_types[index],
+        )
+        confidences.append(confidence)
+    return confidences
+
+
 def generate_followup_questions(
     question: str,
     answer: str,
@@ -426,7 +481,7 @@ def generate_followup_questions(
     n: int = NUM_FOLLOWUPS,
     verify_grounding: bool = True,
     oversample_factor: int = 2,
-) -> tuple[list[str], list[int], list[str]]:
+) -> tuple[list[str], list[int], list[str], list[int | None]]:
     """Generate follow-up questions seeded by persona goals and constrained to the context.
 
     The model is asked to generate ``raw_n = n * oversample_factor`` candidate
@@ -454,12 +509,14 @@ def generate_followup_questions(
             ``raw_n`` never exceeds ``n + 5``.
 
     Returns:
-        A tuple of ``(questions, fallback_indices, question_types)`` where
-        ``questions`` is a list of exactly ``n`` follow-up question strings,
-        ``fallback_indices`` lists the 0-based positions within ``questions``
-        that were filled via grounded fallback generation rather than the main
-        candidate pool, and ``question_types`` lists the category tag for each
-        question in the same order.
+        A tuple of ``(questions, fallback_indices, question_types,
+        grounding_confidences)`` where ``questions`` is a list of exactly ``n``
+        follow-up question strings, ``fallback_indices`` lists the 0-based
+        positions within ``questions`` that were filled via grounded fallback
+        generation rather than the main candidate pool, ``question_types`` lists
+        the category tag for each question in the same order, and
+        ``grounding_confidences`` lists the 1–5 grounding confidence score
+        for each committed question (``None`` when unavailable).
     """
     raw_n = min(n * oversample_factor, n + 5)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
@@ -486,7 +543,15 @@ def generate_followup_questions(
         question_types = _align_followup_question_types(
             questions, candidate_items, fallback_indices
         )
-        return questions, fallback_indices, question_types
+        grounding_confidences = _align_followup_grounding_confidences(
+            questions,
+            [],
+            fallback_indices,
+            contexts,
+            generator,
+            question_types,
+        )
+        return questions, fallback_indices, question_types, grounding_confidences
 
     return _filter_grounded_questions(candidate_items, contexts, generator, n=n)
 
@@ -497,7 +562,7 @@ def _filter_grounded_questions(
     generator: Generator,
     *,
     n: int,
-) -> tuple[list[str], list[int], list[str]]:
+) -> tuple[list[str], list[int], list[str], list[int | None]]:
     """Drop candidates that reference passages by number or fail a grounding check.
 
     Each surviving question is verified to be answerable from ``contexts`` before
@@ -505,10 +570,10 @@ def _filter_grounded_questions(
     with context-grounded fallback questions rather than generic placeholders.
 
     Returns:
-        A tuple of ``(questions, fallback_indices, question_types)`` — see
-        ``_pad_with_fallbacks``.
+        A tuple of ``(questions, fallback_indices, question_types,
+        grounding_confidences)`` — see ``_pad_with_fallbacks``.
     """
-    grounded: list[dict[str, str]] = []
+    grounded: list[dict[str, Any]] = []
     for item in candidates:
         if len(grounded) >= n:
             break  # stop early once we have enough
@@ -516,14 +581,14 @@ def _filter_grounded_questions(
         if _HALLUCINATED_PREMISE_RE.search(q):
             logger.info("Follow-up dropped (numbered passage reference): %s", q[:80])
             continue
-        answerable, reason = validate_followup_grounding(
+        answerable, reason, confidence = validate_followup_grounding(
             q,
             contexts,
             generator,
             question_type=item.get("question_type"),
         )
         if answerable:
-            grounded.append(item)
+            grounded.append({**item, "grounding_confidence": confidence})
         else:
             logger.info(
                 "Follow-up dropped (grounding check failed): %s | %s",
@@ -546,7 +611,15 @@ def _filter_grounded_questions(
         generator,
     )
     question_types = _align_followup_question_types(questions, grounded, fallback_indices)
-    return questions, fallback_indices, question_types
+    grounding_confidences = _align_followup_grounding_confidences(
+        questions,
+        grounded,
+        fallback_indices,
+        contexts,
+        generator,
+        question_types,
+    )
+    return questions, fallback_indices, question_types, grounding_confidences
 
 
 def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int:
@@ -960,7 +1033,7 @@ def build_conversation(
     followup_contexts = stored_contexts
     followup_context_source = stored_context_source
     effective_n = _effective_followup_count(followup_contexts, NUM_FOLLOWUPS)
-    followup_questions, fallback_followup_indices, followup_question_types = (
+    followup_questions, fallback_followup_indices, followup_question_types, followup_grounding_confidences = (
         generate_followup_questions(
             rewritten,
             answer_1,
@@ -989,6 +1062,7 @@ def build_conversation(
             "turn_id": turn_id,
             "query": fq,
             "question_type": followup_question_types[turn_id - 2],
+            "grounding_confidence": followup_grounding_confidences[turn_id - 2],
             "response": fa,
             "flagged": not answered,
             "reason": answer_reason,
@@ -1000,6 +1074,24 @@ def build_conversation(
     for fq, fa in zip(followup_questions, followup_answers):
         turns.append({"speaker": "user", "text": fq})
         turns.append({"speaker": "agent", "text": fa})
+
+    answer_length_ratio_turns: list[dict[str, Any]] = []
+    turn_1_ratio = compute_answer_length_vs_context_ratio(answer_1, snippet_contexts)
+    answer_length_ratio_turns.append({"turn_id": 1, **turn_1_ratio})
+    for turn_id, fa in enumerate(followup_answers, start=2):
+        answer_length_ratio_turns.append({
+            "turn_id": turn_id,
+            **compute_answer_length_vs_context_ratio(fa, followup_contexts),
+        })
+    answer_length_ratios = [turn["ratio"] for turn in answer_length_ratio_turns]
+
+    followup_grounding_confidence_turns = [
+        {
+            "turn_id": turn_id,
+            "confidence": confidence,
+        }
+        for turn_id, confidence in enumerate(followup_grounding_confidences, start=2)
+    ]
 
     return {
         "conversation_id": conversation_id,
@@ -1038,6 +1130,23 @@ def build_conversation(
                     followup_question_types, start=2
                 )
             ],
+            "followup_grounding_confidence": {
+                "turns": followup_grounding_confidence_turns,
+                "mean_confidence": _mean_numeric(followup_grounding_confidences),
+                "min_confidence": (
+                    min(
+                        confidence
+                        for confidence in followup_grounding_confidences
+                        if confidence is not None
+                    )
+                    if any(confidence is not None for confidence in followup_grounding_confidences)
+                    else None
+                ),
+            },
+            "answer_length_vs_context_ratio": {
+                "turns": answer_length_ratio_turns,
+                "mean_ratio": _mean_numeric(answer_length_ratios),
+            },
             "followup_pmids": extract_pmids(
                 record.snippets,
                 documents=record.documents,

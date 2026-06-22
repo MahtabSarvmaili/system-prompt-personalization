@@ -147,6 +147,8 @@ def main() -> None:
     followup_fallback_count = 0
     abstract_context_count = 0
     snippet_context_count = 0
+    grounding_confidence_values: list[float] = []
+    answer_length_ratio_values: list[float] = []
     with args.output.open("w", encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
             persona, persona_validation = generate_persona(
@@ -236,13 +238,34 @@ def main() -> None:
                     fallback_meta.get("turn_ids"),
                 )
 
+            grounding_meta = conversation["metadata"].get("followup_grounding_confidence", {})
+            mean_grounding = grounding_meta.get("mean_confidence")
+            if mean_grounding is not None:
+                grounding_confidence_values.append(mean_grounding)
+
+            ratio_meta = conversation["metadata"].get("answer_length_vs_context_ratio", {})
+            mean_ratio = ratio_meta.get("mean_ratio")
+            if mean_ratio is not None:
+                answer_length_ratio_values.append(mean_ratio)
+
             out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
+    dataset_mean_grounding = (
+        round(sum(grounding_confidence_values) / len(grounding_confidence_values), 4)
+        if grounding_confidence_values
+        else None
+    )
+    dataset_mean_answer_ratio = (
+        round(sum(answer_length_ratio_values) / len(answer_length_ratio_values), 4)
+        if answer_length_ratio_values
+        else None
+    )
     logger.info(
         "Done. Wrote %d conversations to %s (%d with PubMed abstracts, %d with snippet "
         "fallback contexts, %d intent drift, %d exact answer, %d follow-up unanswered, "
-        "%d with fallback follow-ups).",
+        "%d with fallback follow-ups, mean follow-up grounding confidence=%s, "
+        "mean answer/context ratio=%s).",
         written,
         args.output,
         abstract_context_count,
@@ -251,6 +274,8 @@ def main() -> None:
         coverage_flagged_count,
         followup_unanswered_count,
         followup_fallback_count,
+        dataset_mean_grounding,
+        dataset_mean_answer_ratio,
     )
 
 

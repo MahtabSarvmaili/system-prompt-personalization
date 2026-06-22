@@ -5,6 +5,7 @@ Includes:
 - Intent drift validation for persona-rewritten questions (LLM-based, soft flag).
 - Exact answer coverage validation for the first agent response (deterministic, with LLM judge fallback).
 - Follow-up answer validation to flag unanswered user queries (LLM-based, soft flag).
+- Follow-up grounding validation with answerability and 1–5 confidence scoring.
 """
 
 from __future__ import annotations
@@ -556,9 +557,12 @@ A question is NOT answerable when it:
 - Requires external knowledge or data not present in the passages
 
 Respond with a JSON object and nothing else:
-{"answerable": true, "reason": "<brief explanation>"}
+{"answerable": true, "confidence": 4, "reason": "<brief explanation>"}
 or
-{"answerable": false, "reason": "<brief explanation of what is missing>"}
+{"answerable": false, "confidence": 2, "reason": "<brief explanation of what is missing>"}
+
+Include "confidence" as an integer from 1 (very uncertain the passages support \
+an answer) to 5 (passages explicitly and fully support an answer).
 """
 
 _FOLLOWUP_GROUNDING_USER = """\
@@ -569,7 +573,7 @@ _FOLLOWUP_GROUNDING_USER = """\
 {question}
 {question_type_line}
 Can this follow-up question be answered from the context passages above? \
-Answer with a JSON object: {{"answerable": true/false, "reason": "..."}}\
+Answer with a JSON object: {{"answerable": true/false, "confidence": 1-5, "reason": "..."}}\
 """
 
 # Match generate._MAX_FOLLOWUP_CONTEXT_CHARS so the grounding check sees the same
@@ -596,13 +600,54 @@ def _format_contexts_for_grounding(
     return "\n\n---\n\n".join(parts) if parts else "(no context passages)"
 
 
+def _clamp_grounding_confidence(value: Any) -> int | None:
+    try:
+        score = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(1, min(5, score))
+
+
+def _parse_grounding_response(raw: str) -> tuple[bool, str, int | None]:
+    """Extract (answerable, reason, confidence) from a grounding-check LLM response."""
+    raw_stripped = raw.strip()
+    try:
+        data = json.loads(raw_stripped)
+        if isinstance(data, dict):
+            return (
+                bool(data.get("answerable", True)),
+                str(data.get("reason", "")).strip(),
+                _clamp_grounding_confidence(data.get("confidence")),
+            )
+    except (json.JSONDecodeError, AttributeError):
+        pass
+
+    match = re.search(r"\{[^{}]+\}", raw_stripped, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            if isinstance(data, dict):
+                return (
+                    bool(data.get("answerable", True)),
+                    str(data.get("reason", "")).strip(),
+                    _clamp_grounding_confidence(data.get("confidence")),
+                )
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+    lower = raw_stripped.lower()
+    if '"answerable": false' in lower or "answerable: false" in lower:
+        return False, raw_stripped[:200], 1
+    return True, raw_stripped[:200], None
+
+
 def validate_followup_grounding(
     question: str,
     contexts: list[dict[str, Any]],
     generator: Generator,
     *,
     question_type: str | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, int | None]:
     """Check whether a follow-up question is answerable from the provided contexts.
 
     This is a *predictive* check run before generating the assistant response.
@@ -616,8 +661,10 @@ def validate_followup_grounding(
         question_type: Optional follow-up category tag for diagnostic logging.
 
     Returns:
-        A tuple ``(answerable, reason)`` where ``answerable`` is ``True`` when
-        the question can be answered from the provided contexts.
+        A tuple ``(answerable, reason, confidence)`` where ``answerable`` is
+        ``True`` when the question can be answered from the provided contexts,
+        ``reason`` is a short explanation, and ``confidence`` is a 1–5 score
+        (or ``None`` when the model did not return a valid score).
     """
     context_summary = _format_contexts_for_grounding(contexts)
     question_type_line = (
@@ -632,33 +679,10 @@ def validate_followup_grounding(
     )
     try:
         raw = generator.generate(prompt, system_prompt=_FOLLOWUP_GROUNDING_SYSTEM)
-        raw_stripped = raw.strip()
-        # Try direct JSON parse
-        try:
-            data = json.loads(raw_stripped)
-            answerable = bool(data.get("answerable", True))
-            reason = str(data.get("reason", "")).strip()
-            return answerable, reason
-        except (json.JSONDecodeError, AttributeError):
-            pass
-        # Try embedded JSON object
-        match = re.search(r"\{[^{}]+\}", raw_stripped, re.DOTALL)
-        if match:
-            try:
-                data = json.loads(match.group())
-                answerable = bool(data.get("answerable", True))
-                reason = str(data.get("reason", "")).strip()
-                return answerable, reason
-            except (json.JSONDecodeError, AttributeError):
-                pass
-        # Keyword fallback
-        lower = raw_stripped.lower()
-        if '"answerable": false' in lower or "answerable: false" in lower:
-            return False, raw_stripped[:200]
-        return True, raw_stripped[:200]
+        return _parse_grounding_response(raw)
     except Exception:
         logger.warning(
             "Follow-up grounding check failed (LLM error); assuming answerable.",
             exc_info=True,
         )
-        return True, "grounding check skipped due to LLM error"
+        return True, "grounding check skipped due to LLM error", None
