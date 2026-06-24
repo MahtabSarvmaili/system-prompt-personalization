@@ -49,8 +49,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_NUM_CONVERSATIONS = 15
 DEFAULT_SEED = 42
 DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
-DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
-DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
+DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
+DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
 
 
