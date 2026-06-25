@@ -451,6 +451,7 @@ def create_answer_record(
     generator: Generator,
     embedder: Any | None,
     *,
+    judge: Generator | None = None,
     answer_metric: AnswerMetric,
     bertscore_model: str,
     bertscore_lang: str,
@@ -461,6 +462,7 @@ def create_answer_record(
     judge_user_profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate answers and score each turn against reference baselines."""
+    judge = judge or generator
     generated_answers: dict[str, list[str]] = {}
     for name, system_prompt in system_prompts.items():
         answers: list[str] = []
@@ -475,7 +477,7 @@ def create_answer_record(
             answers.append(answer)
             prior_history.append({"query": turn["query"], "response": answer})
         generated_answers[name] = answers
-    reference_answers = extract_reference_answers(conversation_history, generator)
+    reference_answers = extract_reference_answers(conversation_history, judge)
     turn_similarities = score_generated_answers(
         reference_answers,
         generated_answers,
@@ -492,14 +494,14 @@ def create_answer_record(
             generated_answers,
             system_prompts,
             conversation_history,
-            generator,
+            judge,
             user_profile=judge_user_profile,
         )
     elif enable_llm_judge:
         judge_rankings = rank_generated_answers_with_judge(
             reference_answers,
             generated_answers,
-            generator,
+            judge,
         )
     else:
         judge_rankings = []
@@ -571,6 +573,7 @@ def run_example(
     generator: Generator,
     embedder: Any | None,
     *,
+    judge: Generator | None = None,
     collection: str = "fiqa",
     persona: str | None = None,
     persona_file: Path | None = None,
@@ -632,6 +635,7 @@ def run_example(
         system_prompts,
         generator,
         embedder,
+        judge=judge,
         answer_metric=answer_metric,
         bertscore_model=bertscore_model,
         bertscore_lang=bertscore_lang,
@@ -659,6 +663,9 @@ def build_example_results(
     model: str,
     base_url: str,
     think: bool,
+    judge_model: str,
+    judge_base_url: str,
+    judge_think: bool,
     answer_metric: AnswerMetric,
     embedding_model: str,
     embedding_base_url: str,
@@ -691,6 +698,9 @@ def build_example_results(
             "model": model,
             "base_url": base_url,
             "think": think,
+            "judge_model": judge_model,
+            "judge_base_url": judge_base_url,
+            "judge_think": judge_think,
             "answer_metric": scoring_config["answer_metric"],
             "embedding_model": embedding_model,
             "embedding_base_url": embedding_base_url,
@@ -869,6 +879,37 @@ def build_embedder(model: str, base_url: str) -> Any:
     return VllmEmbedder(model, base_url=base_url)
 
 
+def resolve_judge_settings(args: argparse.Namespace) -> tuple[str, str, bool]:
+    """Return judge model settings, defaulting to the generation model settings."""
+    judge_model = args.judge_model or args.model
+    judge_base_url = args.judge_base_url or args.base_url
+    judge_think = args.think if args.judge_think is None else args.judge_think
+    return judge_model, judge_base_url, judge_think
+
+
+def add_judge_model_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add CLI flags for configuring a separate LLM-as-a-judge model."""
+    parser.add_argument(
+        "--judge-model",
+        default=None,
+        help="vLLM model for LLM-as-a-judge evaluation (default: same as --model).",
+    )
+    parser.add_argument(
+        "--judge-base-url",
+        default=None,
+        help="vLLM server base URL for the judge model (default: same as --base-url).",
+    )
+    parser.add_argument(
+        "--judge-think",
+        action="store_true",
+        default=None,
+        help=(
+            "Enable chain-of-thought for the judge model. "
+            "Defaults to --think when not set."
+        ),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -914,8 +955,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List available persona slugs for the selected conversation and exit.",
     )
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=(
+            f"vLLM model for persona extraction, system-prompt generation, and answer "
+            f"generation (default: {DEFAULT_MODEL}). Also used for the LLM judge "
+            "when --judge-model is not set."
+        ),
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_MODEL_BASE_URL,
+        help=(
+            f"vLLM server base URL for generation (default: {DEFAULT_MODEL_BASE_URL}). "
+            "Also used for the judge when --judge-base-url is not set."
+        ),
+    )
+    add_judge_model_arguments(parser)
     parser.add_argument(
         "--answer-metric",
         choices=["none", "bertscore", "embedding_cosine"],
@@ -1004,7 +1061,9 @@ def main() -> None:
         return
 
     embedding_base_url = args.embedding_base_url or args.base_url
+    judge_model, judge_base_url, judge_think = resolve_judge_settings(args)
     generator = build_generator(args.model, args.base_url, think=args.think)
+    judge = build_generator(judge_model, judge_base_url, think=judge_think)
     embedder = (
         build_embedder(args.embedding_model, embedding_base_url)
         if args.answer_metric == "embedding_cosine"
@@ -1023,6 +1082,7 @@ def main() -> None:
         args.conversation_index,
         generator,
         embedder,
+        judge=judge,
         collection=args.collection,
         persona=args.persona,
         persona_file=args.persona_file,
@@ -1048,6 +1108,9 @@ def main() -> None:
         model=args.model,
         base_url=args.base_url,
         think=args.think,
+        judge_model=judge_model,
+        judge_base_url=judge_base_url,
+        judge_think=judge_think,
         answer_metric=args.answer_metric,
         embedding_model=args.embedding_model,
         embedding_base_url=embedding_base_url,

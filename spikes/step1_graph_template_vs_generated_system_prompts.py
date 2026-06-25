@@ -52,6 +52,7 @@ try:
         DEFAULT_BIOMEDICAL_INPUT,
         DEFAULT_FIQA_INPUT,
         DEFAULT_PERSONA_FILE,
+        add_judge_model_arguments,
         apply_user_overrides,
         build_generator,
         extract_jsonl_persona,
@@ -63,6 +64,7 @@ try:
         load_persona_overrides,
         print_example,
         resolve_input_path,
+        resolve_judge_settings,
         select_conversation,
         select_persona_override,
         to_extractor_history,
@@ -93,6 +95,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         DEFAULT_BIOMEDICAL_INPUT,
         DEFAULT_FIQA_INPUT,
         DEFAULT_PERSONA_FILE,
+        add_judge_model_arguments,
         apply_user_overrides,
         build_generator,
         extract_jsonl_persona,
@@ -104,6 +107,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         load_persona_overrides,
         print_example,
         resolve_input_path,
+        resolve_judge_settings,
         select_conversation,
         select_persona_override,
         to_extractor_history,
@@ -220,11 +224,13 @@ def create_answer_record(
     system_prompts: dict[str, str],
     generator: Generator,
     *,
+    judge: Generator | None = None,
     enable_llm_judge: bool,
     use_rubric_judge: bool = False,
     judge_user_profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate answers and rank each turn with the LLM judge."""
+    judge = judge or generator
     generated_answers: dict[str, list[str]] = {}
     for name, system_prompt in system_prompts.items():
         answers: list[str] = []
@@ -240,7 +246,7 @@ def create_answer_record(
             prior_history.append({"query": turn["query"], "response": answer})
         generated_answers[name] = answers
 
-    reference_answers = extract_reference_answers(conversation_history, generator)
+    reference_answers = extract_reference_answers(conversation_history, judge)
     turn_similarities = score_generated_answers(
         reference_answers,
         generated_answers,
@@ -253,14 +259,14 @@ def create_answer_record(
             generated_answers,
             system_prompts,
             conversation_history,
-            generator,
+            judge,
             user_profile=judge_user_profile,
         )
     elif enable_llm_judge:
         judge_rankings = rank_generated_answers_with_judge(
             reference_answers,
             generated_answers,
-            generator,
+            judge,
         )
     else:
         judge_rankings = []
@@ -283,6 +289,7 @@ def run_example(
     conversation_index: int,
     generator: Generator,
     *,
+    judge: Generator | None = None,
     collection: str = "fiqa",
     persona: str | None = None,
     persona_file: Path | None = None,
@@ -327,6 +334,7 @@ def run_example(
         history,
         system_prompts,
         generator,
+        judge=judge,
         enable_llm_judge=enable_llm_judge,
         use_rubric_judge=use_rubric_judge,
         judge_user_profile=judge_user_profile,
@@ -406,6 +414,9 @@ def build_example_results(
     model: str,
     base_url: str,
     think: bool,
+    judge_model: str,
+    judge_base_url: str,
+    judge_think: bool,
     enable_llm_judge: bool,
     use_rubric_judge: bool = False,
     persona: str | None = None,
@@ -431,6 +442,9 @@ def build_example_results(
             "model": model,
             "base_url": base_url,
             "think": think,
+            "judge_model": judge_model,
+            "judge_base_url": judge_base_url,
+            "judge_think": judge_think,
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
             "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
         },
@@ -531,8 +545,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List available persona slugs for the selected conversation and exit.",
     )
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=(
+            f"vLLM model for persona extraction, system-prompt generation, and answer "
+            f"generation (default: {DEFAULT_MODEL}). Also used for the LLM judge "
+            "when --judge-model is not set."
+        ),
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_MODEL_BASE_URL,
+        help=(
+            f"vLLM server base URL for generation (default: {DEFAULT_MODEL_BASE_URL}). "
+            "Also used for the judge when --judge-base-url is not set."
+        ),
+    )
     parser.add_argument(
         "--think",
         action="store_true",
@@ -542,6 +571,7 @@ def build_parser() -> argparse.ArgumentParser:
             "The thinking block is stripped automatically; only the final answer is used."
         ),
     )
+    add_judge_model_arguments(parser)
     parser.add_argument(
         "--skip-llm-judge",
         action="store_true",
@@ -581,11 +611,14 @@ def main() -> None:
             print("No persona overrides found for this conversation.")
         return
 
+    judge_model, judge_base_url, judge_think = resolve_judge_settings(args)
     generator = build_generator(args.model, args.base_url, think=args.think)
+    judge = build_generator(judge_model, judge_base_url, think=judge_think)
     history, emg, mem0g, system_prompts, answer_record = run_example(
         input_path,
         args.conversation_index,
         generator,
+        judge=judge,
         collection=args.collection,
         persona=args.persona,
         persona_file=args.persona_file,
@@ -604,6 +637,9 @@ def main() -> None:
         model=args.model,
         base_url=args.base_url,
         think=args.think,
+        judge_model=judge_model,
+        judge_base_url=judge_base_url,
+        judge_think=judge_think,
         enable_llm_judge=not args.skip_llm_judge,
         use_rubric_judge=args.rubric_judge,
         persona=args.persona,
