@@ -14,7 +14,9 @@ Examples:
         --seed 123 \\
         --output spikes/biomedical/biomedical-reference.jsonl \\
         --model Qwen/Qwen3.5-4B \\
-        --base-url http://0.0.0.0:8000
+        --base-url http://0.0.0.0:8000 \\
+        --validation-model Qwen/Qwen3.5-4B \\
+        --validation-base-url http://0.0.0.0:8001
 """
 
 from __future__ import annotations
@@ -128,18 +130,48 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
-        help=f"vLLM model name (default: {DEFAULT_MODEL}).",
+        help=(
+            f"vLLM model for conversation generation (default: {DEFAULT_MODEL}). "
+            "Also used for validation when --validation-model is not set."
+        ),
     )
     parser.add_argument(
         "--base-url",
         default=DEFAULT_MODEL_BASE_URL,
-        help=f"vLLM server base URL (default: {DEFAULT_MODEL_BASE_URL}).",
+        help=(
+            f"vLLM server base URL for conversation generation "
+            f"(default: {DEFAULT_MODEL_BASE_URL}). Also used for validation when "
+            "--validation-base-url is not set."
+        ),
     )
     parser.add_argument(
         "--think",
         action="store_true",
         default=False,
-        help="Enable chain-of-thought for Qwen3-style reasoning models.",
+        help=(
+            "Enable chain-of-thought for Qwen3-style reasoning models during "
+            "conversation generation. Also used for validation when "
+            "--validation-think is not set."
+        ),
+    )
+    parser.add_argument(
+        "--validation-model",
+        default=None,
+        help="vLLM model for validation steps (default: same as --model).",
+    )
+    parser.add_argument(
+        "--validation-base-url",
+        default=None,
+        help="vLLM server base URL for validation steps (default: same as --base-url).",
+    )
+    parser.add_argument(
+        "--validation-think",
+        action="store_true",
+        default=None,
+        help=(
+            "Enable chain-of-thought for validation steps. "
+            "Defaults to --think when not set."
+        ),
     )
     parser.add_argument(
         "--bioasq-dir",
@@ -180,7 +212,8 @@ def _build_dataset_summary(
     snippet_context_count: int,
     grounding_confidence_values: list[float],
     answer_length_ratio_values: list[float],
-    model: str,
+    generation_model: str,
+    validation_model: str,
     seed: int,
     output: Path,
 ) -> dict:
@@ -197,7 +230,9 @@ def _build_dataset_summary(
     )
     return {
         "output": str(output),
-        "model": model,
+        "generation_model": generation_model,
+        "validation_model": validation_model,
+        "model": generation_model,
         "seed": seed,
         "conversations_written": conversations_written,
         "fallback_rate": _rate(followup_fallback_count, conversations_written),
@@ -224,6 +259,12 @@ def _build_dataset_summary(
 def main() -> None:
     args = build_parser().parse_args()
 
+    validation_model = args.validation_model or args.model
+    validation_base_url = args.validation_base_url or args.base_url
+    validation_think = (
+        args.think if args.validation_think is None else args.validation_think
+    )
+
     log_path = _configure_logging(DEFAULT_LOG_DIR)
     logger.info("Logging to %s", log_path)
 
@@ -240,8 +281,25 @@ def main() -> None:
     records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
     logger.info("Loaded %d records.", len(records))
 
-    logger.info("Building generator: model=%s base_url=%s think=%s", args.model, args.base_url, args.think)
+    logger.info(
+        "Building generation model: model=%s base_url=%s think=%s",
+        args.model,
+        args.base_url,
+        args.think,
+    )
     generator = build_generator(args.model, args.base_url, think=args.think)
+
+    logger.info(
+        "Building validation model: model=%s base_url=%s think=%s",
+        validation_model,
+        validation_base_url,
+        validation_think,
+    )
+    validator = build_generator(
+        validation_model,
+        validation_base_url,
+        think=validation_think,
+    )
 
     persona_rng = random.Random(args.seed + 1)
     abstract_cache: dict[str, dict[str, str]] = {}
@@ -271,7 +329,7 @@ def main() -> None:
             persona, persona_validation = generate_persona(
                 persona_rng,
                 question=record.body,
-                generator=generator,
+                validator=validator,
             )
             logger.info(
                 "[%d/%d] bioasq_id=%s type=%s persona=%s attempts=%s",
@@ -287,6 +345,7 @@ def main() -> None:
                     record,
                     persona,
                     generator,
+                    validator=validator,
                     abstract_cache=abstract_cache,
                 )
             except Exception:
@@ -391,7 +450,8 @@ def main() -> None:
         snippet_context_count=snippet_context_count,
         grounding_confidence_values=grounding_confidence_values,
         answer_length_ratio_values=answer_length_ratio_values,
-        model=args.model,
+        generation_model=args.model,
+        validation_model=validation_model,
         seed=args.seed,
         output=args.output,
     )

@@ -408,7 +408,7 @@ def _align_followup_grounding_confidences(
     source_items: list[dict[str, Any]],
     fallback_indices: list[int],
     contexts: list[dict[str, Any]],
-    generator: Generator,
+    validator: Generator,
 ) -> list[int | None]:
     conf_by_question = {
         item["question"]: item.get("grounding_confidence")
@@ -424,7 +424,7 @@ def _align_followup_grounding_confidences(
         _, _, confidence = validate_followup_grounding(
             question,
             contexts,
-            generator,
+            validator,
         )
         confidences.append(confidence)
     return confidences
@@ -437,6 +437,7 @@ def generate_followup_questions(
     contexts: list[dict[str, Any]],
     generator: Generator,
     *,
+    validator: Generator | None = None,
     n: int | None = None,
     verify_grounding: bool = True,
     oversample_factor: int = 2,
@@ -458,7 +459,9 @@ def generate_followup_questions(
         contexts: Context passages (follow-ups must be answerable from these).
             These should be the same passages that will be used to generate the
             follow-up answers, so that question generation and answering are aligned.
-        generator: LLM generator.
+        generator: LLM used to generate follow-up question candidates and fallbacks.
+        validator: LLM used for grounding checks on follow-up questions. Defaults
+            to ``generator`` when omitted.
         n: Target number of follow-up questions to return (default
             ``clamp(len(contexts) + FOLLOWUP_EXTRA_TURNS, FOLLOWUP_MIN_TURNS,
             FOLLOWUP_MAX_TURNS)``).
@@ -479,6 +482,7 @@ def generate_followup_questions(
     """
     if n is None:
         n = _target_followup_count(contexts)
+    validator = validator or generator
     raw_n = min(n * oversample_factor, n + 5)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
     prompt = _FOLLOWUP_USER_TEMPLATE.format(
@@ -506,11 +510,17 @@ def generate_followup_questions(
             [],
             fallback_indices,
             contexts,
-            generator,
+            validator,
         )
         return questions, fallback_indices, grounding_confidences
 
-    return _filter_grounded_questions(candidates, contexts, generator, n=n)
+    return _filter_grounded_questions(
+        candidates,
+        contexts,
+        generator,
+        validator=validator,
+        n=n,
+    )
 
 
 def _filter_grounded_questions(
@@ -518,6 +528,7 @@ def _filter_grounded_questions(
     contexts: list[dict[str, Any]],
     generator: Generator,
     *,
+    validator: Generator,
     n: int,
 ) -> tuple[list[str], list[int], list[int | None]]:
     """Drop candidates that reference passages by number or fail a grounding check.
@@ -540,7 +551,7 @@ def _filter_grounded_questions(
         answerable, reason, confidence = validate_followup_grounding(
             q,
             contexts,
-            generator,
+            validator,
         )
         if answerable:
             grounded.append({"question": q, "grounding_confidence": confidence})
@@ -570,7 +581,7 @@ def _filter_grounded_questions(
         grounded,
         fallback_indices,
         contexts,
-        generator,
+        validator,
     )
     return questions, fallback_indices, grounding_confidences
 
@@ -880,6 +891,7 @@ def build_conversation(
     persona: MedicalPersona,
     generator: Generator,
     *,
+    validator: Generator | None = None,
     abstract_cache: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Generate a complete 4-turn conversation from a BioASQ record and persona.
@@ -897,11 +909,14 @@ def build_conversation(
     Args:
         record: A BioASQ-QA record with question body, snippets, and ideal answer.
         persona: The medical user persona to simulate.
-        generator: LLM generator.
+        generator: LLM used to generate conversation queries and answers.
+        validator: LLM used for validation and quality checks. Defaults to
+            ``generator`` when omitted.
 
     Returns:
         A conversation dict ready to be serialised to the output JSONL.
     """
+    validator = validator or generator
     snippet_contexts = record.to_contexts()
     stored_contexts, stored_context_source = _followup_contexts_for_record(
         record,
@@ -915,7 +930,7 @@ def build_conversation(
         record.body, persona, snippet_contexts, record.ideal_answer, generator
     )
     drift_passed, drift_reason = validate_intent_drift(
-        record.body, rewritten, snippet_contexts, generator
+        record.body, rewritten, snippet_contexts, validator
     )
     intent_drift_retried = False
     if not drift_passed:
@@ -927,7 +942,7 @@ def build_conversation(
             record.body, persona, snippet_contexts, record.ideal_answer, generator
         )
         retry_passed, retry_reason = validate_intent_drift(
-            record.body, rewritten_retry, snippet_contexts, generator
+            record.body, rewritten_retry, snippet_contexts, validator
         )
         intent_drift_retried = True
         if retry_passed:
@@ -945,7 +960,7 @@ def build_conversation(
             record.exact_answer,
             ideal_answers=record.ideal_answers,
             question=record.body,
-            generator=generator,
+            generator=validator,
         )
     )
 
@@ -964,6 +979,7 @@ def build_conversation(
             persona,
             followup_contexts,
             generator,
+            validator=validator,
             n=effective_n,
         )
     )
@@ -978,7 +994,7 @@ def build_conversation(
         answered, answer_reason = validate_followup_answer(
             fq,
             fa,
-            generator,
+            validator,
             conversation_history=_format_turn_history(prior_turns),
         )
         followup_answers.append(fa)
