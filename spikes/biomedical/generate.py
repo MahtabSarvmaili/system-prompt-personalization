@@ -1,12 +1,14 @@
 """Conversation generation pipeline for the BioASQ medical PoC dataset.
 
-Generates a 4-turn (8-message) multi-turn conversation for each
-(BioASQRecord, MedicalPersona) pair:
+Generates a multi-turn conversation for each (BioASQRecord, MedicalPersona) pair:
 
     Turn 1: persona-rewritten initial question (with relevant self-background) + assistant answer (with ideal_answer hint)
-    Turn 2: first follow-up question  + assistant answer
-    Turn 3: second follow-up question + assistant answer
-    Turn 4: third follow-up question  + assistant answer
+    Turns 2+: follow-up questions and assistant answers (one pair per follow-up turn)
+
+The target number of follow-up turns is ``clamp(len(contexts) + 2, 3, 9)``, where
+``contexts`` is the set of PubMed abstracts (or snippet fallbacks) used for
+follow-up generation. The effective count may be reduced further when context is
+too thin to support the target.
 
 Turn 1 answers are grounded in the BioASQ snippet contexts.
 Follow-up questions are generated from — and follow-up answers are grounded in —
@@ -16,8 +18,6 @@ abstracts are unavailable. The JSONL ``contexts`` field stores those abstracts
 
 Follow-up questions are filtered by a hallucinated-premise pattern check and
 a predictive LLM grounding check before being committed to the conversation.
-The number of follow-ups is reduced automatically when the available context is
-too thin to support the default of three distinct questions.
 """
 
 from __future__ import annotations
@@ -51,7 +51,10 @@ except ModuleNotFoundError:
 
 logger = logging.getLogger(__name__)
 
-NUM_FOLLOWUPS = 3
+# Extra follow-up turns added on top of the per-document count.
+FOLLOWUP_EXTRA_TURNS = 2
+FOLLOWUP_MIN_TURNS = 3
+FOLLOWUP_MAX_TURNS = 9
 
 # Minimum total context characters required to generate follow-up questions.
 # Below this threshold the follow-up count is reduced to avoid unanswerable turns.
@@ -130,6 +133,12 @@ def _format_contexts_for_generation(
 
 def _total_context_chars(contexts: list[dict[str, Any]]) -> int:
     return sum(len(str(c.get("text", ""))) for c in contexts)
+
+
+def _target_followup_count(contexts: list[dict[str, Any]]) -> int:
+    """Return the desired number of follow-up turns for a context set."""
+    raw = len(contexts) + FOLLOWUP_EXTRA_TURNS
+    return max(FOLLOWUP_MIN_TURNS, min(FOLLOWUP_MAX_TURNS, raw))
 
 
 def compute_answer_length_vs_context_ratio(
@@ -428,7 +437,7 @@ def generate_followup_questions(
     contexts: list[dict[str, Any]],
     generator: Generator,
     *,
-    n: int = NUM_FOLLOWUPS,
+    n: int | None = None,
     verify_grounding: bool = True,
     oversample_factor: int = 2,
 ) -> tuple[list[str], list[int], list[int | None]]:
@@ -450,7 +459,9 @@ def generate_followup_questions(
             These should be the same passages that will be used to generate the
             follow-up answers, so that question generation and answering are aligned.
         generator: LLM generator.
-        n: Target number of follow-up questions to return (default 3).
+        n: Target number of follow-up questions to return (default
+            ``clamp(len(contexts) + FOLLOWUP_EXTRA_TURNS, FOLLOWUP_MIN_TURNS,
+            FOLLOWUP_MAX_TURNS)``).
         verify_grounding: When True, run a predictive grounding check on each
             candidate and drop questions that cannot be answered from ``contexts``.
         oversample_factor: Multiplier applied to ``n`` to determine how many
@@ -466,6 +477,8 @@ def generate_followup_questions(
         candidate pool, and ``grounding_confidences`` lists the 1–5 grounding
         confidence score for each committed question (``None`` when unavailable).
     """
+    if n is None:
+        n = _target_followup_count(contexts)
     raw_n = min(n * oversample_factor, n + 5)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
     prompt = _FOLLOWUP_USER_TEMPLATE.format(
@@ -572,7 +585,7 @@ def _effective_followup_count(contexts: list[dict[str, Any]], max_n: int) -> int
     Thresholds:
         < 300 chars  → 1 follow-up
         300–899 chars → 2 follow-ups
-        ≥ 900 chars  → max_n (default 3)
+        ≥ 900 chars  → max_n (the clamped target from ``_target_followup_count``)
     """
     total_chars = sum(len(str(c.get("text", ""))) for c in contexts)
     if total_chars < _MIN_CONTEXT_CHARS_FOR_FOLLOWUPS:
@@ -936,13 +949,14 @@ def build_conversation(
         )
     )
 
-    # Turns 2-4: follow-up questions and answers
+    # Turns 2+: follow-up questions and answers
     # Both question generation and answering use the same stored_contexts (full
     # PubMed abstracts when available) so that the context scope is identical for
     # both steps — eliminating the generation/answering mismatch.
     followup_contexts = stored_contexts
     followup_context_source = stored_context_source
-    effective_n = _effective_followup_count(followup_contexts, NUM_FOLLOWUPS)
+    target_n = _target_followup_count(followup_contexts)
+    effective_n = _effective_followup_count(followup_contexts, target_n)
     followup_questions, fallback_followup_indices, followup_grounding_confidences = (
         generate_followup_questions(
             rewritten,
@@ -1029,6 +1043,7 @@ def build_conversation(
             },
             "followup_context_source": followup_context_source,
             "followup_context_count": len(followup_contexts),
+            "followup_target_n": target_n,
             "followup_effective_n": effective_n,
             "followup_grounding_confidence": {
                 "turns": followup_grounding_confidence_turns,
