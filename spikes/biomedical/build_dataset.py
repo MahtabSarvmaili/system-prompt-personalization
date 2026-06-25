@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import random
+import shutil
 import sys
 from collections import Counter
 from datetime import datetime
@@ -52,6 +53,7 @@ DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
+DEFAULT_BACKUP_DIR = Path("spikes/biomedical/backups")
 
 
 def _configure_logging(log_dir: Path) -> Path:
@@ -73,6 +75,26 @@ def _configure_logging(log_dir: Path) -> Path:
     root.addHandler(file_handler)
 
     return log_path
+
+
+def _summary_path(output: Path) -> Path:
+    return output.parent / f"{output.stem}.summary.json"
+
+
+def _backup_existing_outputs(output: Path, backup_dir: Path) -> list[Path]:
+    """Copy existing output and summary files to timestamped backups."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    backed_up: list[Path] = []
+    for source in (output, _summary_path(output)):
+        if not source.is_file():
+            continue
+        destination = backup_dir / f"{source.stem}.{timestamp}{source.suffix}"
+        shutil.copy2(source, destination)
+        backed_up.append(destination)
+        logger.info("Backed up %s -> %s", source, destination)
+    return backed_up
 
 
 def build_generator(model: str, base_url: str, *, think: bool = False):
@@ -225,6 +247,13 @@ def main() -> None:
     abstract_cache: dict[str, dict[str, str]] = {}
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    backed_up = _backup_existing_outputs(args.output, DEFAULT_BACKUP_DIR)
+    if not backed_up:
+        logger.info(
+            "No existing output files to back up at %s or %s.",
+            args.output,
+            _summary_path(args.output),
+        )
 
     intent_drift_flagged_count = 0
     coverage_flagged_count = 0
@@ -366,7 +395,7 @@ def main() -> None:
         seed=args.seed,
         output=args.output,
     )
-    summary_path = args.output.parent / f"{args.output.stem}.summary.json"
+    summary_path = _summary_path(args.output)
     summary_path.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
