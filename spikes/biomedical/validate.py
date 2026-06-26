@@ -462,24 +462,32 @@ def validate_persona_question_fit(
 
 _FOLLOWUP_ANSWER_JUDGE_SYSTEM = """\
 You are a medical conversation evaluator. \
-Decide whether an assistant response substantively answers a user's follow-up question.
+Decide whether an assistant response substantively answers a user's follow-up question \
+using only information grounded in the provided context passages and prior conversation.
 
 Mark as NOT answered (passes: false) when the assistant:
 - Says it lacks information, cannot answer, or the context is insufficient
 - Deflects without addressing the question
 - Gives only vague filler with no medical content relevant to the question
 - Repeats that it already answered without adding new information
+- States specific medical facts, statistics, dosages, or clinical findings as established \
+  fact that are absent from the context passages and prior conversation (hallucination)
+- Makes confident factual claims that directly contradict what the context passages say
 
 Mark as answered (passes: true) when the assistant provides a direct, useful \
-response that addresses the user's question, even if brief or partially hedged.
+response that addresses the user's question with facts supported by the context passages \
+or the established conversation, even if brief or partially hedged.
 
 Respond with a JSON object and nothing else:
 {"passes": true, "reason": "<brief explanation>"}
 or
-{"passes": false, "reason": "<brief explanation of why the question was left unanswered>"}
+{"passes": false, "reason": "<brief explanation of why the question was left unanswered or answer was hallucinated>"}
 """
 
 _FOLLOWUP_ANSWER_JUDGE_USER = """\
+## Context passages
+{context_passages}
+
 ## Conversation so far
 {conversation_history}
 
@@ -489,9 +497,12 @@ _FOLLOWUP_ANSWER_JUDGE_USER = """\
 ## Assistant response
 {agent_response}
 
-Did the assistant substantively answer the follow-up question? \
+Did the assistant substantively answer the follow-up question using only information \
+grounded in the context passages or prior conversation? \
 Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
 """
+
+_MAX_JUDGE_CONTEXT_CHARS = 4000
 
 
 def validate_followup_answer(
@@ -500,6 +511,7 @@ def validate_followup_answer(
     generator: Generator,
     *,
     conversation_history: str = "",
+    contexts: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     """Check whether a follow-up assistant response answers the user's question.
 
@@ -511,12 +523,21 @@ def validate_followup_answer(
         agent_response: The assistant's response to that question.
         generator: LLM generator conforming to the ``Generator`` protocol.
         conversation_history: Prior user/assistant turns for conversational context.
+        contexts: Context passages used to generate the answer. When provided,
+            the judge uses them to detect hallucinated facts not present in the
+            source material.
 
     Returns:
         A tuple ``(answered, reason)`` where ``answered`` is ``True`` when the
-        follow-up was substantively answered.
+        follow-up was substantively answered without hallucination.
     """
+    context_text = (
+        _summarise_contexts(contexts, max_chars=_MAX_JUDGE_CONTEXT_CHARS, snippet_len=500)
+        if contexts
+        else "(not provided)"
+    )
     prompt = _FOLLOWUP_ANSWER_JUDGE_USER.format(
+        context_passages=context_text,
         conversation_history=conversation_history.strip() or "(start of conversation)",
         question=question.strip(),
         agent_response=agent_response.strip(),
@@ -533,7 +554,7 @@ def validate_followup_answer(
 
     if not passed:
         logger.info(
-            "Follow-up left unanswered.\n  Question:  %s\n  Response:  %s\n  Reason:    %s",
+            "Follow-up left unanswered or hallucinated.\n  Question:  %s\n  Response:  %s\n  Reason:    %s",
             question[:120],
             agent_response[:200],
             reason,

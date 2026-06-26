@@ -996,7 +996,31 @@ def build_conversation(
             fa,
             validator,
             conversation_history=_format_turn_history(prior_turns),
+            contexts=followup_contexts,
         )
+        answer_retried = False
+        if not answered:
+            logger.info(
+                "Follow-up answer failed validation for turn %d; retrying once. Reason: %s",
+                turn_id,
+                answer_reason,
+            )
+            fa_retry = generate_followup_answer(
+                fq, followup_contexts, prior_turns, persona, generator
+            )
+            answered_retry, answer_reason_retry = validate_followup_answer(
+                fq,
+                fa_retry,
+                validator,
+                conversation_history=_format_turn_history(prior_turns),
+                contexts=followup_contexts,
+            )
+            answer_retried = True
+            if answered_retry:
+                fa = fa_retry
+                answered, answer_reason = answered_retry, answer_reason_retry
+            else:
+                answer_reason = f"initial: {answer_reason}; retry: {answer_reason_retry}"
         followup_answers.append(fa)
         followup_answer_flags.append({
             "turn_id": turn_id,
@@ -1005,6 +1029,7 @@ def build_conversation(
             "response": fa,
             "flagged": not answered,
             "reason": answer_reason,
+            "retried": answer_retried,
         })
         prior_turns.append({"user": fq, "assistant": fa})
 
