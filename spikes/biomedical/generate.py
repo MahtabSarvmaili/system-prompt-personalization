@@ -853,6 +853,107 @@ def _format_turn_history(prior_turns: list[dict[str, str]]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Step 5: extract_followup_exact_answer
+# ---------------------------------------------------------------------------
+
+_EXTRACT_EXACT_ANSWER_SYSTEM = """\
+You are a medical information extractor. Given a follow-up question and an assistant's \
+response, extract the key factual answer(s) in BioASQ exact_answer format.
+
+BioASQ exact_answer format rules:
+- Yes/No question → return the string "yes" or "no"
+- Factoid question (a single specific entity) → return a list containing one inner list, \
+  e.g. [["answer"]] or [["primary name", "synonym"]] when a recognized synonym exists
+- List question (multiple distinct entities) → return a list of inner lists, one per \
+  entity, e.g. [["entity1"], ["entity2", "synonym2"]]
+- Summary or open-ended question where no specific fact can be pinpointed → return null
+
+Extraction rules:
+1. Extract only facts explicitly stated in the assistant's response — never infer or invent.
+2. Use the most specific, concise name for each answer entity.
+3. Place medically recognized synonyms or abbreviations for the same entity together \
+   in the same inner list.
+4. Return null when the question is open-ended, the response is a narrative summary, \
+   or no concrete fact is directly stated.
+
+Respond with a JSON object and nothing else:
+{"exact_answer": "yes"} or {"exact_answer": "no"} for yes/no questions
+{"exact_answer": [["answer"]]} for a single-entity factoid question
+{"exact_answer": [["entity1"], ["entity2"]]} for a list question
+{"exact_answer": null} when no specific exact answer applies\
+"""
+
+_EXTRACT_EXACT_ANSWER_USER = """\
+## Follow-up question
+{question}
+
+## Assistant's response
+{agent_response}
+
+Extract the exact answer(s) from the assistant's response in BioASQ format. \
+Answer with a JSON object: {{"exact_answer": ...}}\
+"""
+
+
+def _parse_exact_answer_extraction(raw: str) -> Any:
+    """Return the ``exact_answer`` value from a JSON extraction response.
+
+    Accepts direct JSON or a JSON object embedded anywhere in the response.
+    Returns ``None`` on parse failure so callers can treat it as "no answer".
+    """
+    raw_stripped = raw.strip()
+    try:
+        data = json.loads(raw_stripped)
+        if isinstance(data, dict) and "exact_answer" in data:
+            return data["exact_answer"]
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    match = re.search(r"\{.*\}", raw_stripped, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            if isinstance(data, dict) and "exact_answer" in data:
+                return data["exact_answer"]
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    return None
+
+
+def extract_followup_exact_answer(
+    question: str,
+    agent_response: str,
+    generator: Generator,
+) -> Any:
+    """Extract exact answers from a follow-up response in BioASQ ``exact_answer`` format.
+
+    The generator reads the question and assistant response and returns the key
+    factual answers as:
+    - ``"yes"`` / ``"no"`` for yes/no questions
+    - ``[["answer"]]`` or ``[["answer", "synonym"], ...]`` for factoid/list questions
+    - ``None`` for open-ended / summary questions or when extraction fails
+
+    Args:
+        question: The follow-up user question.
+        agent_response: The assistant's response to extract answers from.
+        generator: LLM generator conforming to the ``Generator`` protocol.
+
+    Returns:
+        The extracted ``exact_answer`` value, or ``None`` when no specific exact
+        answer applies or extraction fails.
+    """
+    prompt = _EXTRACT_EXACT_ANSWER_USER.format(
+        question=question.strip(),
+        agent_response=agent_response.strip(),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_EXTRACT_EXACT_ANSWER_SYSTEM).strip()
+        return _parse_exact_answer_extraction(raw)
+    except Exception:
+        logger.warning("Exact answer extraction failed for follow-up.", exc_info=True)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Orchestrator: build_conversation
 # ---------------------------------------------------------------------------
 
@@ -988,6 +1089,7 @@ def build_conversation(
 
     prior_turns = [{"user": rewritten, "assistant": answer_1}]
     followup_answers: list[str] = []
+    followup_exact_answers: list[Any] = []
     followup_answer_flags: list[dict[str, Any]] = []
     for turn_id, fq in enumerate(followup_questions, start=2):
         fa = generate_followup_answer(fq, followup_contexts, prior_turns, persona, generator)
@@ -1021,7 +1123,50 @@ def build_conversation(
                 answered, answer_reason = answered_retry, answer_reason_retry
             else:
                 answer_reason = f"initial: {answer_reason}; retry: {answer_reason_retry}"
+
+        # Extract exact answers from the (possibly retried) follow-up answer
+        extracted_ea = extract_followup_exact_answer(fq, fa, generator)
+        ea_validated = extracted_ea is None
+        ea_validation_reason = "no exact answer to validate" if extracted_ea is None else ""
+        ea_extraction_retried = False
+
+        if extracted_ea is not None:
+            ea_passed, ea_reason, _, _ = validate_exact_answer_coverage(
+                fa, extracted_ea, question=fq, generator=validator
+            )
+            if not ea_passed:
+                logger.info(
+                    "Exact answer extraction failed validation for turn %d; retrying once."
+                    " Reason: %s",
+                    turn_id,
+                    ea_reason,
+                )
+                ea_extraction_retried = True
+                extracted_ea_retry = extract_followup_exact_answer(fq, fa, generator)
+                if extracted_ea_retry is None:
+                    extracted_ea = None
+                    ea_validated = True
+                    ea_validation_reason = "extraction returned null on retry"
+                else:
+                    ea_passed_retry, ea_reason_retry, _, _ = validate_exact_answer_coverage(
+                        fa, extracted_ea_retry, question=fq, generator=validator
+                    )
+                    if ea_passed_retry:
+                        extracted_ea = extracted_ea_retry
+                        ea_validated = True
+                        ea_validation_reason = ea_reason_retry
+                    else:
+                        extracted_ea = extracted_ea_retry
+                        ea_validated = False
+                        ea_validation_reason = (
+                            f"initial: {ea_reason}; retry: {ea_reason_retry}"
+                        )
+            else:
+                ea_validated = True
+                ea_validation_reason = ea_reason
+
         followup_answers.append(fa)
+        followup_exact_answers.append(extracted_ea)
         followup_answer_flags.append({
             "turn_id": turn_id,
             "query": fq,
@@ -1030,14 +1175,21 @@ def build_conversation(
             "flagged": not answered,
             "reason": answer_reason,
             "retried": answer_retried,
+            "exact_answer": extracted_ea,
+            "exact_answer_validated": ea_validated,
+            "exact_answer_validation_reason": ea_validation_reason,
+            "exact_answer_extraction_retried": ea_extraction_retried,
         })
         prior_turns.append({"user": fq, "assistant": fa})
 
-    # Assemble turns list (alternating user/agent)
-    turns: list[dict[str, str]] = [{"speaker": "user", "text": rewritten}, {"speaker": "agent", "text": answer_1}]
-    for fq, fa in zip(followup_questions, followup_answers):
+    # Assemble turns list (alternating user/agent); each agent turn carries exact_answer.
+    turns: list[dict[str, Any]] = [
+        {"speaker": "user", "text": rewritten},
+        {"speaker": "agent", "text": answer_1, "exact_answer": record.exact_answer},
+    ]
+    for fq, fa, ea in zip(followup_questions, followup_answers, followup_exact_answers):
         turns.append({"speaker": "user", "text": fq})
-        turns.append({"speaker": "agent", "text": fa})
+        turns.append({"speaker": "agent", "text": fa, "exact_answer": ea})
 
     answer_length_ratio_turns: list[dict[str, Any]] = []
     turn_1_ratio = compute_answer_length_vs_context_ratio(answer_1, snippet_contexts)
