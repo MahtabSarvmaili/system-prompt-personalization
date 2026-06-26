@@ -19,6 +19,7 @@ class Generator(Protocol):
 EMG_MAX_MEMORIES = 20
 EMG_UPDATE_WINDOW = 5
 MEM0G_MAX_TRIPLETS = 30
+MEM0G_UPDATE_WINDOW = 5
 MEM0G_USER_ENTITY_NAME = "user"
 
 
@@ -85,6 +86,48 @@ Rules:
   unrelated personal facts, temporary tasks, or one-off requests.
 - Deduplicate overlapping triplets.
 - If no useful durable graph facts are supported, return empty lists.
+- Do not use smart quotes or formatting in your response.
+
+Return ONLY JSON:
+{{
+  "entities": ["user", "concise answers"],
+  "triplets": [
+    {{"source": "user", "relation": "prefers_depth", "destination": "concise answers"}}
+  ]
+}}
+"""
+
+
+_MEM0G_INCREMENTAL_EXTRACTION_PROMPT = """\
+You are updating a lightweight entity-relation graph for a personalized assistant.
+
+## Existing Graph
+{graph_block}
+
+## Recent Conversation History
+{history_block}
+
+## Latest Turn
+User: {query}
+Assistant: {response}
+
+## Task
+Extract NEW durable entity-relation triplets about the user that can be inferred from \
+the latest turn or recent history, and are NOT already captured in the existing graph.
+
+Focus on the user's professional context, goals, expertise, workflow habits, \
+communication preferences, and RAG/assistant usage preferences.
+
+Rules:
+- Return only NEW triplets not already represented in the existing graph.
+- Use short canonical entity phrases, such as "user", "concise answers",
+  "balance sheet analysis", or "professional tone".
+- Always include "user" as an entity when a triplet describes the user.
+- Use snake_case relation labels, such as prefers_tone, prefers_depth,
+  focuses_on, has_goal, has_role, works_with, or values.
+- Do not include names, timezones, demographics, sensitive traits, secrets,
+  unrelated personal facts, temporary tasks, or one-off requests.
+- If nothing new can be inferred, return empty lists.
 - Do not use smart quotes or formatting in your response.
 
 Return ONLY JSON:
@@ -274,22 +317,79 @@ def build_mem0g_from_history(
     conversation_history: list[dict[str, Any]],
     generator: Generator,
 ) -> KnowledgeGraph:
-    """Extract a compact entity-relation graph from the whole conversation."""
-    prompt = _MEM0G_EXTRACTION_PROMPT.format(
-        history_block=_format_history_block(conversation_history)
+    """Extract a compact entity-relation graph incrementally, one turn at a time."""
+    graph = _empty_knowledge_graph()
+    for index, turn in enumerate(conversation_history):
+        query = str(turn.get("query", "")).strip()
+        response = str(turn.get("response", "")).strip()
+        if not query:
+            continue
+
+        prior_turns = conversation_history[max(0, index - MEM0G_UPDATE_WINDOW) : index]
+        new_triplets = extract_mem0g_triplets(
+            graph,
+            prior_turns,
+            query,
+            response,
+            generator,
+        )
+        graph = insert_mem0g_triplets(graph, new_triplets)
+    return graph
+
+
+def extract_mem0g_triplets(
+    graph: KnowledgeGraph,
+    recent_turns: list[dict[str, Any]],
+    query: str,
+    response: str,
+    generator: Generator,
+) -> list[dict[str, str]]:
+    """Extract new triplets from one conversation turn."""
+    prompt = _MEM0G_INCREMENTAL_EXTRACTION_PROMPT.format(
+        graph_block=graph.to_prompt_summary(),
+        history_block=_format_history_block(recent_turns),
+        query=query,
+        response=response,
     )
     try:
-        parsed = _parse_json(generator.generate(prompt))
+        raw = generator.generate(prompt)
     except Exception:
-        logger.warning("Mem0g persona extraction failed.", exc_info=True)
-        return _empty_knowledge_graph()
+        logger.warning("Mem0g triplet extraction LLM call failed; skipping turn.", exc_info=True)
+        return []
 
-    entity_names, raw_triplets = _parse_mem0g_payload(parsed)
-    graph = _empty_knowledge_graph()
-    for name in entity_names:
-        _find_or_create_entity(graph, name)
+    logger.info("Mem0g extractor raw response:\n%s", raw)
 
-    seen_triplets: set[tuple[str, str, str]] = set()
+    try:
+        parsed = _parse_json(raw)
+    except (json.JSONDecodeError, ValueError):
+        logger.warning(
+            "Could not parse Mem0g triplet JSON; skipping turn.\nRaw response: %s",
+            raw[:500],
+        )
+        return []
+
+    _, raw_triplets = _parse_mem0g_payload(parsed)
+    if not raw_triplets:
+        logger.info("Mem0g extractor returned no new triplets for this turn.")
+    return raw_triplets
+
+
+def insert_mem0g_triplets(
+    graph: KnowledgeGraph,
+    raw_triplets: list[dict[str, str]],
+    max_triplets: int = MEM0G_MAX_TRIPLETS,
+) -> KnowledgeGraph:
+    """Insert unique triplets and trim to ``max_triplets`` (oldest dropped)."""
+    seen_triplets: set[tuple[str, str, str]] = {
+        (
+            e_src.name.lower(),
+            triplet.relation,
+            e_dst.name.lower(),
+        )
+        for triplet in graph.triplets
+        if (e_src := graph.entity_by_id(triplet.source_id))
+        and (e_dst := graph.entity_by_id(triplet.dest_id))
+    }
     now = datetime.now(timezone.utc).isoformat()
     for raw in raw_triplets:
         source = _find_or_create_entity(graph, raw["source"])
@@ -308,8 +408,10 @@ def build_mem0g_from_history(
                 created_at=now,
             )
         )
-        if len(graph.triplets) >= MEM0G_MAX_TRIPLETS:
-            break
+
+    if len(graph.triplets) > max_triplets:
+        graph.triplets = graph.triplets[-max_triplets:]
+
     return graph
 
 
