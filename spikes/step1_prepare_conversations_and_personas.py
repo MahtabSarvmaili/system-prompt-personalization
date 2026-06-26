@@ -741,6 +741,9 @@ def build_example_results(
             "metric": scoring_config["answer_metric"],
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
             "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
+            "method_averages": compute_method_average_scores(
+                answer_record["turn_similarities"],
+            ),
             "turns": _build_evaluation_turns(
                 answer_record["turn_similarities"],
                 answer_record["judge_rankings"],
@@ -759,6 +762,38 @@ def _compact_structured_persona(persona: dict[str, Any]) -> dict[str, Any]:
             isinstance(field, dict) and field.get("value") not in (None, "", [])
         )
     }
+
+
+def compute_method_average_scores(
+    turn_similarities: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute per-method average scores across all evaluated turns."""
+    accumulators: dict[str, dict[str, list[float]]] = {}
+
+    for turn in turn_similarities:
+        for prompt_name, prompt_score in turn.get("generated_answer_scores", {}).items():
+            method_scores = accumulators.setdefault(prompt_name, {})
+            for raw_key, out_key in (
+                ("llm_judge_score", "score"),
+                ("score_to_golden", "score_to_golden"),
+                ("similarity_to_golden", "similarity_to_golden"),
+            ):
+                value = prompt_score.get(raw_key)
+                if isinstance(value, (int, float)):
+                    method_scores.setdefault(out_key, []).append(float(value))
+
+    averages: dict[str, dict[str, Any]] = {}
+    for prompt_name, score_lists in sorted(accumulators.items()):
+        if not score_lists:
+            continue
+        entry: dict[str, Any] = {
+            score_key: sum(values) / len(values)
+            for score_key, values in sorted(score_lists.items())
+        }
+        entry["turn_count"] = len(next(iter(score_lists.values())))
+        averages[prompt_name] = entry
+
+    return averages
 
 
 def _build_evaluation_turns(

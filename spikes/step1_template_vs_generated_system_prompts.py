@@ -48,6 +48,7 @@ try:
         add_judge_model_arguments,
         apply_user_overrides,
         build_generator,
+        compute_method_average_scores,
         default_input_for_collection,
         extract_jsonl_persona,
         format_jsonl_persona_as_user_profile,
@@ -92,6 +93,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         add_judge_model_arguments,
         apply_user_overrides,
         build_generator,
+        compute_method_average_scores,
         default_input_for_collection,
         extract_jsonl_persona,
         format_jsonl_persona_as_user_profile,
@@ -476,6 +478,9 @@ def build_example_results(
         "evaluation": {
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
             "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
+            "method_averages": compute_method_average_scores(
+                answer_record["turn_similarities"],
+            ),
             "turns": _build_evaluation_turns(
                 answer_record["turn_similarities"],
                 answer_record["judge_rankings"],
