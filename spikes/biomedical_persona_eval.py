@@ -826,7 +826,7 @@ def main() -> None:
     judge = VllmGenerator(
         run_config["judge_model"],
         base_url=run_config["judge_base_url"],
-        think=run_config["judge_think"] or None,
+        think=run_config["judge_think"],
         temperature=TEMPERATURE,
     )
 
