@@ -502,7 +502,7 @@ grounded in the context passages or prior conversation? \
 Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
 """
 
-_MAX_JUDGE_CONTEXT_CHARS = 4000
+_MAX_JUDGE_CONTEXT_CHARS = 24000
 
 
 def validate_followup_answer(
@@ -531,8 +531,10 @@ def validate_followup_answer(
         A tuple ``(answered, reason)`` where ``answered`` is ``True`` when the
         follow-up was substantively answered without hallucination.
     """
+    # Use full passages (same budget as answer generation) so the judge can verify
+    # facts that appear after abstract headers/introductions.
     context_text = (
-        _summarise_contexts(contexts, max_chars=_MAX_JUDGE_CONTEXT_CHARS, snippet_len=500)
+        _format_contexts_for_grounding(contexts, max_chars=_MAX_JUDGE_CONTEXT_CHARS)
         if contexts
         else "(not provided)"
     )
