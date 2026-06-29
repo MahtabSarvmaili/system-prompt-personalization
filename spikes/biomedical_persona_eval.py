@@ -92,6 +92,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_INPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
+DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.5-4B"
+DEFAULT_JUDGE_BASE_URL = "http://0.0.0.0:8000"
 ANSWER_WINDOW = 3
 RESULTS_DIR = Path("spikes/results/biomedical_eval")
 CHECKPOINT_FILE = RESULTS_DIR / "checkpoint.json"
@@ -608,8 +610,8 @@ def write_result(
 
 def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
     """Derive the canonical run configuration from parsed CLI arguments."""
-    judge_model = args.judge_model or args.model
-    judge_base_url = args.judge_base_url or args.base_url
+    judge_model = args.judge_model or DEFAULT_JUDGE_MODEL
+    judge_base_url = args.judge_base_url or DEFAULT_JUDGE_BASE_URL
     judge_think = args.think if args.judge_think is None else args.judge_think
     return {
         "input": str(DEFAULT_INPUT),
@@ -763,17 +765,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MODEL,
         help=(
             f"vLLM model for persona extraction, system-prompt generation, and "
-            f"answer generation (default: {DEFAULT_MODEL}). Also used as the judge "
-            "model when --judge-model is not set."
+            f"answer generation (default: {DEFAULT_MODEL})."
         ),
     )
     parser.add_argument(
         "--base-url",
         default=DEFAULT_MODEL_BASE_URL,
-        help=(
-            f"vLLM server base URL (default: {DEFAULT_MODEL_BASE_URL}). "
-            "Also used for the judge when --judge-base-url is not set."
-        ),
+        help=f"vLLM server base URL for generation (default: {DEFAULT_MODEL_BASE_URL}).",
     )
     parser.add_argument(
         "--think",
@@ -787,12 +785,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--judge-model",
         default=None,
-        help="vLLM model for the rubric judge (default: same as --model).",
+        help=f"vLLM model for the rubric judge (default: {DEFAULT_JUDGE_MODEL}).",
     )
     parser.add_argument(
         "--judge-base-url",
         default=None,
-        help="vLLM server base URL for the rubric judge (default: same as --base-url).",
+        help=(
+            f"vLLM server base URL for the rubric judge "
+            f"(default: {DEFAULT_JUDGE_BASE_URL})."
+        ),
     )
     parser.add_argument(
         "--judge-think",
