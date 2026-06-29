@@ -240,6 +240,33 @@ def format_emg_evidence(emg_persona: dict[str, Any]) -> str:
     return "## EMG Memory Graph\n" + ("\n".join(lines) if lines else "(empty)")
 
 
+_RELATION_PHRASES: dict[str, str] = {
+    "has_role": "is a",
+    "has_goal": "has the goal of",
+    "prefers_tone": "prefers",
+    "prefers_depth": "prefers",
+    "focuses_on": "focuses on",
+    "works_with": "works with",
+    "values": "values",
+}
+
+
+def _relation_to_phrase(relation: str) -> str:
+    normalized = relation.strip()
+    if normalized in _RELATION_PHRASES:
+        return _RELATION_PHRASES[normalized]
+    return normalized.replace("_", " ")
+
+
+def _format_mem0g_triplet(source: str, relation: str, destination: str) -> str:
+    phrase = _relation_to_phrase(relation)
+    if source.lower() == "user":
+        if relation == "has_role":
+            return f"The user is a {destination}."
+        return f"The user {phrase} {destination}."
+    return f"{source} {phrase} {destination}."
+
+
 def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
     """Format Mem0g triplets as persona evidence for prompt generation."""
     entities = {
@@ -255,7 +282,7 @@ def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
         destination = entities.get(triplet.get("dest_id"))
         relation = triplet.get("relation")
         if source and relation and destination:
-            lines.append(f"- ({source}) --[{relation}]--> ({destination})")
+            lines.append(f"- {_format_mem0g_triplet(source, relation, destination)}")
     return "## Mem0g Knowledge Graph\n" + ("\n".join(lines) if lines else "(empty)")
 
 
