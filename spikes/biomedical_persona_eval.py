@@ -96,6 +96,7 @@ DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_JUDGE_BASE_URL = "http://0.0.0.0:8000"
 ANSWER_WINDOW = 3
 RESULTS_DIR = Path("spikes/results/biomedical_eval")
+CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
 CHECKPOINT_FILE = RESULTS_DIR / "checkpoint.json"
 TEMPERATURE = 0.0
 
@@ -570,6 +571,48 @@ def build_conversation_result(
 
 
 # ---------------------------------------------------------------------------
+# Conversation cache
+# ---------------------------------------------------------------------------
+
+
+def _conversation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
+    """Return the cache file path for the generation data of a conversation.
+
+    The path encodes the conversation index and generation-model config so that
+    changing the judge model (or any other non-generation parameter) reuses the
+    same cached file.
+    """
+    model_slug = run_config["model"].replace("/", "_").replace(":", "_")
+    think_suffix = "_think" if run_config.get("think") else ""
+    return CONVERSATIONS_DIR / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
+
+
+def _load_conversation_cache(path: Path) -> dict[str, Any] | None:
+    """Load cached generation data from *path*; return None on any failure."""
+    if not path.exists():
+        return None
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        logger.warning(
+            "Conversation cache at %s could not be loaded; regenerating.",
+            path,
+            exc_info=True,
+        )
+        return None
+
+
+def _save_conversation_cache(path: Path, data: dict[str, Any]) -> None:
+    """Write conversation generation data to *path* atomically."""
+    CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------
 # Checkpoint
 # ---------------------------------------------------------------------------
 
@@ -640,6 +683,12 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
     judge_model = args.judge_model or DEFAULT_JUDGE_MODEL
     judge_base_url = args.judge_base_url or DEFAULT_JUDGE_BASE_URL
     judge_think = args.think if args.judge_think is None else args.judge_think
+    if args.generate_only:
+        mode = "generate_only"
+    elif args.evaluate_only:
+        mode = "evaluate_only"
+    else:
+        mode = "full"
     return {
         "input": str(DEFAULT_INPUT),
         "conversation_start": args.conversation_start,
@@ -651,65 +700,128 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "judge_base_url": judge_base_url,
         "judge_think": judge_think,
         "temperature": TEMPERATURE,
+        "mode": mode,
     }
 
 
 def run_conversation(
     conversation: dict[str, Any],
     conversation_index: int,
-    generator: Generator,
-    judge: Generator,
+    generator: Generator | None,
+    judge: Generator | None,
     run_config: dict[str, Any],
-) -> dict[str, Any]:
-    """Run the full evaluation pipeline for a single conversation.
+) -> dict[str, Any] | None:
+    """Run the evaluation pipeline for a single conversation.
 
-    Steps:
+    Generation steps (cached per conversation + model):
       1. Extract turn history (preserving exact_answer per agent turn).
       2. Generate all four persona representations.
       3. Build all 10 system prompts (generated + template variants).
       4. Generate answers for every system prompt across all turns.
       5. Build reference answers from exact_answer + agent response text.
+
+    Evaluation steps (always run fresh, judge-model-dependent):
       6. Score with rubric judge; attach rankings to turn records.
       7. Assemble and return the result dict.
-    """
-    conversation_id = conversation.get("conversation_id", "?")
-    logger.info(
-        "Processing conversation index=%d id=%s",
-        conversation_index,
-        conversation_id,
-    )
 
-    history = to_extractor_history(conversation)
-    if not history:
-        raise ValueError(
-            f"Conversation index={conversation_index} (id={conversation_id}) "
-            "produced no extractable turns."
+    The generation steps are skipped when a cache file already exists for this
+    (conversation_index, model, think) combination, allowing re-evaluation with
+    a different judge model without regenerating all answers.
+
+    ``run_config["mode"]`` controls which steps run:
+      ``"full"``           — generation (cache miss) + evaluation (default)
+      ``"generate_only"``  — generation + caching only; returns None
+      ``"evaluate_only"``  — evaluation only; raises if no cache exists
+    """
+    mode = run_config.get("mode", "full")
+    conversation_id = conversation.get("conversation_id", "?")
+
+    cache_path = _conversation_cache_path(conversation_index, run_config)
+
+    if mode == "evaluate_only" and not cache_path.exists():
+        raise FileNotFoundError(
+            f"--evaluate-only requires cached generation data for conversation "
+            f"index={conversation_index} (id={conversation_id}), but no cache was "
+            f"found at {cache_path}. Run without --evaluate-only (or with "
+            f"--generate-only) first to generate and cache the data."
         )
 
-    logger.info("  Generating personas (%d turns)...", len(history))
-    structured_persona = build_profile_from_history(history, generator).to_dict()
-    freeform_persona = build_persona_from_history(history, generator).markdown
-    emg_persona = build_emg_from_history(history, generator).to_dict()
-    mem0g_persona = build_mem0g_from_history(history, generator).to_dict()
+    gen_data = _load_conversation_cache(cache_path)
 
-    logger.info("  Building system prompts...")
-    system_prompts = build_system_prompts(
-        structured_persona,
-        freeform_persona,
-        emg_persona,
-        mem0g_persona,
-        history,
-        generator,
-    )
+    if gen_data is not None:
+        logger.info(
+            "Conversation index=%d id=%s: loading cached generation data from %s",
+            conversation_index,
+            conversation_id,
+            cache_path,
+        )
+        history = gen_data["history"]
+        structured_persona = gen_data["structured_persona"]
+        freeform_persona = gen_data["freeform_persona"]
+        emg_persona = gen_data["emg_persona"]
+        mem0g_persona = gen_data["mem0g_persona"]
+        system_prompts = gen_data["system_prompts"]
+        generated_answers = gen_data["generated_answers"]
+        reference_answers = gen_data["reference_answers"]
+    else:
+        logger.info(
+            "Processing conversation index=%d id=%s",
+            conversation_index,
+            conversation_id,
+        )
 
-    logger.info(
-        "  Generating answers for %d system prompts x %d turns...",
-        len(system_prompts),
-        len(history),
-    )
-    generated_answers = generate_answers(history, system_prompts, generator)
+        history = to_extractor_history(conversation)
+        if not history:
+            raise ValueError(
+                f"Conversation index={conversation_index} (id={conversation_id}) "
+                "produced no extractable turns."
+            )
 
-    reference_answers = build_reference_answers(history)
+        logger.info("  Generating personas (%d turns)...", len(history))
+        structured_persona = build_profile_from_history(history, generator).to_dict()
+        freeform_persona = build_persona_from_history(history, generator).markdown
+        emg_persona = build_emg_from_history(history, generator).to_dict()
+        mem0g_persona = build_mem0g_from_history(history, generator).to_dict()
+
+        logger.info("  Building system prompts...")
+        system_prompts = build_system_prompts(
+            structured_persona,
+            freeform_persona,
+            emg_persona,
+            mem0g_persona,
+            history,
+            generator,
+        )
+
+        logger.info(
+            "  Generating answers for %d system prompts x %d turns...",
+            len(system_prompts),
+            len(history),
+        )
+        generated_answers = generate_answers(history, system_prompts, generator)
+
+        reference_answers = build_reference_answers(history)
+
+        _save_conversation_cache(
+            cache_path,
+            {
+                "conversation_index": conversation_index,
+                "conversation_id": conversation_id,
+                "history": history,
+                "structured_persona": structured_persona,
+                "freeform_persona": freeform_persona,
+                "emg_persona": emg_persona,
+                "mem0g_persona": mem0g_persona,
+                "system_prompts": system_prompts,
+                "generated_answers": generated_answers,
+                "reference_answers": reference_answers,
+            },
+        )
+        logger.info("  Generation data cached to %s", cache_path)
+
+    if mode == "generate_only":
+        return None
+
     turn_similarities = score_generated_answers(
         reference_answers,
         generated_answers,
@@ -831,6 +943,29 @@ def _build_parser() -> argparse.ArgumentParser:
             "Defaults to --think when not set."
         ),
     )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--generate-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Run only the generation steps (persona extraction, system-prompt "
+            "generation, answer generation) and save results to the conversation "
+            "cache. No judge is run and no result file is written. Useful when "
+            "only the generation model is available."
+        ),
+    )
+    mode_group.add_argument(
+        "--evaluate-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Run only the evaluation (judge) steps using previously cached "
+            "generation data. Errors immediately if no cache exists for the "
+            "requested conversation and generation model. Useful when only the "
+            "judge model is available."
+        ),
+    )
     return parser
 
 
@@ -839,23 +974,29 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     run_config = _build_run_config(args)
+    mode = run_config["mode"]
     multi_conversation = args.conversation_end is not None
 
     conversations = load_conversations(DEFAULT_INPUT)
     selected = select_conversations(conversations, args.conversation_start, args.conversation_end)
 
-    generator = VllmGenerator(
-        args.model,
-        base_url=args.base_url,
-        think=args.think or None,
-        temperature=TEMPERATURE,
-    )
-    judge = VllmGenerator(
-        run_config["judge_model"],
-        base_url=run_config["judge_base_url"],
-        think=run_config["judge_think"],
-        temperature=TEMPERATURE,
-    )
+    generator: VllmGenerator | None = None
+    if mode != "evaluate_only":
+        generator = VllmGenerator(
+            args.model,
+            base_url=args.base_url,
+            think=args.think or None,
+            temperature=TEMPERATURE,
+        )
+
+    judge: VllmGenerator | None = None
+    if mode != "generate_only":
+        judge = VllmGenerator(
+            run_config["judge_model"],
+            base_url=run_config["judge_base_url"],
+            think=run_config["judge_think"],
+            temperature=TEMPERATURE,
+        )
 
     checkpoint = _load_checkpoint()
     completed: dict[str, str] = {}
@@ -890,6 +1031,12 @@ def main() -> None:
                 run_config,
             )
 
+            if result is None:
+                # generate_only mode: no result file to write.
+                cache_path = _conversation_cache_path(conversation_index, run_config)
+                print(f"Generation cached to {cache_path}", flush=True)
+                continue
+
             output_path = write_result(
                 result,
                 multi_conversation=multi_conversation,
@@ -909,7 +1056,8 @@ def main() -> None:
     _delete_checkpoint()
 
     if multi_conversation:
-        print(f"\nAll {len(selected)} conversations completed.", flush=True)
+        label = "cached" if mode == "generate_only" else "completed"
+        print(f"\nAll {len(selected)} conversations {label}.", flush=True)
 
 
 if __name__ == "__main__":
