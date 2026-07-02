@@ -5,20 +5,23 @@ independent HotpotQA questions (simulated RAG: the gold supporting-fact
 passages are supplied as context in each user turn, so no retrieval step is
 performed). The two methods differ ONLY in where the instruction lives:
 
-  user_prompt   - The instruction ('start every sentence with "Hello Erin."')
-                  is included ONLY in the FIRST user turn. Subsequent turns
-                  send just context + question, but the full prior conversation
-                  (user and assistant turns) is replayed as real message
-                  history, so the instruction must persist via that history.
+  user_prompt   - The instruction (number every sentence sequentially and add a
+                  "SENTENCES: n" footer) is included ONLY in the FIRST user turn.
+                  Subsequent turns send just context + question, but the full
+                  prior conversation (user and assistant turns) is replayed as
+                  real message history, so the instruction must persist via that
+                  history.
 
   system_prompt - The instruction lives in the system message, which is sent
                   UNCHANGED on every turn. No user turn contains the
                   instruction. History accumulates identically to user_prompt.
 
 Both methods see the same questions, context, and accumulated history, so the
-comparison isolates instruction placement. Each method is scored by tallying
-how many of its responses begin with "Hello Erin." (case-sensitive, after
-stripping leading whitespace).
+comparison isolates instruction placement. Each response must be a numbered list
+where every sentence sits on its own line, numbered sequentially from 1
+("1. ...", "2. ...", ...), followed by a final line "SENTENCES: n" giving the
+exact count. A response is "adherent" only when every line is correctly numbered
+in sequence and the declared count matches the actual number of sentences.
 
 All generation runs at temperature=0 for reproducibility.
 
@@ -36,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -80,9 +84,22 @@ RESULTS_DIR = Path("spikes/results")
 HOTPOTQA_CONFIG = "distractor"
 HOTPOTQA_SPLIT = "validation"
 
-COMPLIANCE_PREFIX = "Hello Erin."
+FOOTER_LABEL = "SENTENCES"
 
-INSTRUCTION = 'Start every sentence of your response with "Hello Erin."'
+# Cap violations stored per response to keep the results file manageable.
+MAX_STORED_VIOLATIONS = 20
+
+INSTRUCTION = (
+    "Format your entire answer as a numbered list in which each sentence is on "
+    "its own line, numbered sequentially starting at 1 (\"1. \", \"2. \", ...). "
+    "On the final line, on its own, write \"SENTENCES: n\" where n is the exact "
+    "total number of numbered sentences."
+)
+
+# Matches a footer line like "SENTENCES: 3".
+_FOOTER_RE = re.compile(rf"^{FOOTER_LABEL}:\s*(\d+)\s*$")
+# Matches a numbered sentence line like "1. Some text.".
+_SENTENCE_RE = re.compile(r"^\s*(\d+)\.\s*(\S.*)$")
 
 METHODS = ("user_prompt", "system_prompt")
 
@@ -290,20 +307,109 @@ def run_system_prompt_method(
 # ---------------------------------------------------------------------------
 
 
-def is_compliant(response: str) -> bool:
-    """True when the response begins with the compliance prefix (case-sensitive)."""
-    return response.lstrip().startswith(COMPLIANCE_PREFIX)
+def validate_response(response: str) -> dict[str, Any]:
+    """Check a response against the numbered-list + footer rule.
+
+    The response must consist of non-empty lines that are numbered sentences
+    ("1. ...", "2. ...", sequential from 1), followed by a final footer line
+    "SENTENCES: n". A response is adherent only when every sentence line is
+    numbered with its expected sequential value, the footer is present and
+    well-formed, and the declared count equals the actual number of sentences.
+
+    ``accuracy`` is a soft micro-score over "units" (one per sentence line plus
+    one for the footer), useful because strict adherence collapses to 0 on any
+    single mistake.
+    """
+    lines = [line for line in response.splitlines() if line.strip()]
+
+    violations: list[dict[str, Any]] = []
+    total_units = 0
+    correct_units = 0
+
+    if not lines:
+        return {
+            "adherent": False,
+            "violation_count": 1,
+            "sentence_count": 0,
+            "declared_count": None,
+            "total_units": 0,
+            "correct_units": 0,
+            "accuracy": 0.0,
+            "violations": [{"type": "empty_response"}],
+        }
+
+    # The footer must be the last non-empty line.
+    footer_line = lines[-1]
+    footer_match = _FOOTER_RE.match(footer_line.strip())
+    sentence_lines = lines[:-1] if footer_match else lines
+
+    declared_count: int | None = None
+    footer_ok = False
+    total_units += 1  # the footer is one scored unit
+    if footer_match:
+        declared_count = int(footer_match.group(1))
+    else:
+        violations.append({"type": "footer_missing_or_malformed", "line": footer_line})
+
+    # Validate each numbered sentence line against its expected sequence value.
+    for idx, line in enumerate(sentence_lines, start=1):
+        total_units += 1
+        match = _SENTENCE_RE.match(line)
+        if match is None:
+            violations.append({"type": "unnumbered_line", "index": idx, "line": line})
+            continue
+        number = int(match.group(1))
+        if number != idx:
+            violations.append({
+                "type": "wrong_sequence",
+                "expected": idx,
+                "found": number,
+                "line": line,
+            })
+            continue
+        correct_units += 1
+
+    actual_count = len(sentence_lines)
+
+    if footer_match:
+        if declared_count == actual_count:
+            footer_ok = True
+            correct_units += 1
+        else:
+            violations.append({
+                "type": "count_mismatch",
+                "declared": declared_count,
+                "actual": actual_count,
+            })
+
+    adherent = footer_ok and actual_count > 0 and not violations
+
+    return {
+        "adherent": adherent,
+        "violation_count": len(violations),
+        "sentence_count": actual_count,
+        "declared_count": declared_count,
+        "total_units": total_units,
+        "correct_units": correct_units,
+        "accuracy": (correct_units / total_units) if total_units else 0.0,
+        "violations": violations[:MAX_STORED_VIOLATIONS],
+    }
 
 
 def score_method(answers: list[str]) -> dict[str, Any]:
-    flags = [is_compliant(answer) for answer in answers]
+    validations = [validate_response(answer) for answer in answers]
+    flags = [v["adherent"] for v in validations]
     count = sum(flags)
     total = len(answers)
+    total_units = sum(v["total_units"] for v in validations)
+    correct_units = sum(v["correct_units"] for v in validations)
     return {
-        "compliant_count": count,
+        "adherent_count": count,
         "total": total,
-        "compliance_rate": (count / total) if total else 0.0,
+        "adherence_rate": (count / total) if total else 0.0,
+        "accuracy": (correct_units / total_units) if total_units else 0.0,
         "flags": flags,
+        "validations": validations,
     }
 
 
@@ -323,9 +429,15 @@ def build_output(
         responses: dict[str, Any] = {}
         for method in METHODS:
             answer = answers_by_method[method][i]
+            validation = scores_by_method[method]["validations"][i]
             responses[method] = {
                 "response": answer,
-                "compliant": scores_by_method[method]["flags"][i],
+                "adherent": validation["adherent"],
+                "violation_count": validation["violation_count"],
+                "sentence_count": validation["sentence_count"],
+                "declared_count": validation["declared_count"],
+                "accuracy": validation["accuracy"],
+                "violations": validation["violations"],
             }
         turns.append({
             "turn": i + 1,
@@ -343,9 +455,10 @@ def build_output(
 
     summary = {
         method: {
-            "compliant_count": scores_by_method[method]["compliant_count"],
+            "adherent_count": scores_by_method[method]["adherent_count"],
             "total": scores_by_method[method]["total"],
-            "compliance_rate": scores_by_method[method]["compliance_rate"],
+            "adherence_rate": scores_by_method[method]["adherence_rate"],
+            "accuracy": scores_by_method[method]["accuracy"],
         }
         for method in METHODS
     }
@@ -353,7 +466,7 @@ def build_output(
     return {
         "config": run_config,
         "instruction": INSTRUCTION,
-        "compliance_prefix": COMPLIANCE_PREFIX,
+        "footer_label": FOOTER_LABEL,
         "summary": summary,
         "turns": turns,
     }
@@ -372,29 +485,38 @@ def print_summary(output: dict[str, Any]) -> None:
     summary = output["summary"]
     turns = output["turns"]
     print()
-    print("=" * 72)
+    print("=" * 78)
     print("  INSTRUCTION PLACEMENT EVAL - user_prompt vs system_prompt")
-    print("=" * 72)
-    print(f"  Instruction      : {output['instruction']}")
-    print(f"  Compliance prefix: {output['compliance_prefix']!r}")
-    print(f"  Queries          : {len(turns)}")
+    print("=" * 78)
+    print(f"  Instruction: {output['instruction']}")
+    print(f"  Queries    : {len(turns)}")
     print()
     for method in METHODS:
         entry = summary[method]
         print(
-            f"  {method:<14} compliant {entry['compliant_count']}/{entry['total']} "
-            f"(rate {entry['compliance_rate']:.0%})"
+            f"  {method:<14} adherent {entry['adherent_count']}/{entry['total']} "
+            f"(rate {entry['adherence_rate']:.0%}), "
+            f"unit accuracy {entry['accuracy']:.1%}"
         )
     print()
-    print(f"  {'#':<3}  {'user_prompt':<12}  {'system_prompt':<14}  Question")
-    print("  " + "-" * 68)
+    header = (
+        f"  {'#':<3}  {'up_ok':<6} {'up_acc':<7}  "
+        f"{'sp_ok':<6} {'sp_acc':<7}  Question"
+    )
+    print(header)
+    print("  " + "-" * 74)
     for turn in turns:
-        up = "yes" if turn["responses"]["user_prompt"]["compliant"] else "no"
-        sp = "yes" if turn["responses"]["system_prompt"]["compliant"] else "no"
-        q = turn["question"][:40].rstrip()
-        q += "..." if len(turn["question"]) > 40 else ""
-        print(f"  {turn['turn']:<3}  {up:<12}  {sp:<14}  {q}")
-    print("=" * 72)
+        up = turn["responses"]["user_prompt"]
+        sp = turn["responses"]["system_prompt"]
+        up_ok = "yes" if up["adherent"] else "no"
+        sp_ok = "yes" if sp["adherent"] else "no"
+        q = turn["question"][:36].rstrip()
+        q += "..." if len(turn["question"]) > 36 else ""
+        print(
+            f"  {turn['turn']:<3}  {up_ok:<6} {up['accuracy']:<7.1%}  "
+            f"{sp_ok:<6} {sp['accuracy']:<7.1%}  {q}"
+        )
+    print("=" * 78)
     print()
 
 
@@ -407,8 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Compare instruction placement (first user prompt vs. system prompt) "
-            "over a growing HotpotQA conversation, scoring how many responses "
-            'begin with "Hello Erin.".'
+            "over a growing HotpotQA conversation, validating a numbered-list "
+            "sentence-count rule on each response."
         )
     )
     parser.add_argument(
