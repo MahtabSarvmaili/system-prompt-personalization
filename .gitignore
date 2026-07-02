@@ -207,3 +207,5 @@ spikes/step1_output/
 spikes/history/
 spikes/biomedical/biomedical-reference.jsonl
 spikes/biomedical/biomedical-reference.summary.json
+spikes/biomedical/biomedical-reference.checkpoint.json
+spikes/biomedical/backups/

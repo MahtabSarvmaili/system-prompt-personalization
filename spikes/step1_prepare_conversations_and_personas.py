@@ -1,8 +1,11 @@
-"""Generate structured and free-form personas from one MTRAG FiQA conversation.
+"""Generate structured and free-form personas from one reference conversation.
 
 Examples:
 
     PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py
+
+    PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py \\
+        --collection biomedical
 
     PYTHONPATH=src:. python spikes/step1_prepare_conversations_and_personas.py \\
         --persona small_business_owner
@@ -41,6 +44,7 @@ try:
         build_mem0g_from_history,
     )
     from spikes.persona_extractor import Generator, build_profile_from_history
+    from spikes.rubric_judge import rubric_judge_answers
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
         freeform_personalized_system_prompt,
@@ -63,6 +67,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         build_mem0g_from_history,
     )
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
+    from rubric_judge import rubric_judge_answers  # type: ignore
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
         freeform_personalized_system_prompt,
@@ -73,7 +78,8 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     )
 
 
-DEFAULT_INPUT = Path("spikes/mtrag-reference.jsonl")
+DEFAULT_FIQA_INPUT = Path("spikes/mtrag-reference.jsonl")
+DEFAULT_BIOMEDICAL_INPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_PERSONA_FILE = Path("spikes/mtrag-personalized.jsonl")
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
@@ -178,9 +184,9 @@ def list_personas_for_conversation(
 ) -> list[str]:
     """Return persona slugs available for a conversation."""
     return sorted(
-        str(record["persona"])
+        str(record["persona_name"])
         for record in overrides
-        if str(record.get("conversation_id", "")) == conversation_id and record.get("persona")
+        if str(record.get("conversation_id", "")) == conversation_id and record.get("persona_name")
     )
 
 
@@ -195,7 +201,7 @@ def select_persona_override(
         record
         for record in overrides
         if str(record.get("conversation_id", "")) == conversation_id
-        and str(record.get("persona", "")) == persona
+        and str(record.get("persona_name", "")) == persona
     ]
     if not matches:
         available = list_personas_for_conversation(overrides, conversation_id)
@@ -372,6 +378,53 @@ def format_emg_evidence(emg_persona: dict[str, Any]) -> str:
     return "## EMG Memory Graph\n" + ("\n".join(lines) if lines else "(empty)")
 
 
+def extract_jsonl_persona(
+    conversation: dict[str, Any],
+    override_record: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Extract the predetermined persona dict from a JSONL record.
+
+    For personalized MTRAG runs the persona lives at the top level of the
+    override record (``mtrag-personalized.jsonl``).  For biomedical runs it is
+    nested under ``metadata.persona`` in the conversation record
+    (``biomedical-reference.jsonl``).  Returns ``None`` when neither source
+    carries a persona dict, which is the case for plain (non-personalized) MTRAG
+    runs — the rubric judge will then fall back to the per-candidate system prompt.
+    """
+    if override_record is not None:
+        persona = override_record.get("persona")
+        if isinstance(persona, dict) and persona:
+            return persona
+
+    persona = conversation.get("metadata", {}).get("persona")
+    if isinstance(persona, dict) and persona:
+        return persona
+
+    return None
+
+
+def format_jsonl_persona_as_user_profile(persona_dict: dict[str, Any]) -> str:
+    """Format a JSONL persona dict as a human-readable USER_PROFILE string.
+
+    Renders all scalar fields as a bulleted list followed by the goals list.
+    The output is used as the USER_PROFILE input for the rubric judge so it can
+    evaluate expertise calibration, preference alignment, and personalisation
+    depth against the intended audience.
+    """
+    lines: list[str] = ["## User Profile"]
+    goals: list[str] = []
+    for key, value in persona_dict.items():
+        if key == "goals":
+            if isinstance(value, list):
+                goals = [str(g) for g in value]
+        elif isinstance(value, (str, int, float, bool)):
+            lines.append(f"- **{key}**: {value}")
+    if goals:
+        lines.append("- **goals**:")
+        lines.extend(f"  - {g}" for g in goals)
+    return "\n".join(lines)
+
+
 def format_mem0g_evidence(mem0g_persona: dict[str, Any]) -> str:
     """Format Mem0g triplets as persona evidence for prompt generation."""
     entities = {
@@ -398,14 +451,18 @@ def create_answer_record(
     generator: Generator,
     embedder: Any | None,
     *,
+    judge: Generator | None = None,
     answer_metric: AnswerMetric,
     bertscore_model: str,
     bertscore_lang: str,
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    use_rubric_judge: bool = False,
+    judge_user_profile: str | None = None,
 ) -> dict[str, Any]:
     """Generate answers and score each turn against reference baselines."""
+    judge = judge or generator
     generated_answers: dict[str, list[str]] = {}
     for name, system_prompt in system_prompts.items():
         answers: list[str] = []
@@ -420,7 +477,7 @@ def create_answer_record(
             answers.append(answer)
             prior_history.append({"query": turn["query"], "response": answer})
         generated_answers[name] = answers
-    reference_answers = extract_reference_answers(conversation_history, generator)
+    reference_answers = extract_reference_answers(conversation_history, judge)
     turn_similarities = score_generated_answers(
         reference_answers,
         generated_answers,
@@ -431,15 +488,23 @@ def create_answer_record(
         bertscore_device=bertscore_device,
         bertscore_batch_size=bertscore_batch_size,
     )
-    judge_rankings = (
-        rank_generated_answers_with_judge(
+    if enable_llm_judge and use_rubric_judge:
+        judge_rankings = rubric_judge_answers(
             reference_answers,
             generated_answers,
-            generator,
+            system_prompts,
+            conversation_history,
+            judge,
+            user_profile=judge_user_profile,
         )
-        if enable_llm_judge
-        else []
-    )
+    elif enable_llm_judge:
+        judge_rankings = rank_generated_answers_with_judge(
+            reference_answers,
+            generated_answers,
+            judge,
+        )
+    else:
+        judge_rankings = []
     if judge_rankings:
         turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
 
@@ -452,10 +517,23 @@ def create_answer_record(
             "bertscore_device": bertscore_device,
             "bertscore_batch_size": bertscore_batch_size,
             "llm_judge_enabled": enable_llm_judge,
+            "rubric_judge_enabled": use_rubric_judge and enable_llm_judge,
         },
         "turn_similarities": turn_similarities,
         "judge_rankings": judge_rankings,
     }
+
+
+def default_input_for_collection(collection: str) -> Path:
+    """Return the default reference JSONL path for a dataset collection."""
+    if collection == "biomedical":
+        return DEFAULT_BIOMEDICAL_INPUT
+    return DEFAULT_FIQA_INPUT
+
+
+def resolve_input_path(input_path: Path | None, collection: str) -> Path:
+    """Resolve the input JSONL path, using collection-specific defaults when omitted."""
+    return input_path if input_path is not None else default_input_for_collection(collection)
 
 
 def load_conversations(
@@ -464,9 +542,29 @@ def load_conversations(
 ) -> list[dict[str, Any]]:
     """Load conversations from either the FiQA MTRAG format or the biomedical format."""
     if collection == "biomedical":
-        from spikes.biomedical import load_biomedical_conversations
+        try:
+            from spikes.biomedical import load_biomedical_conversations
+        except ModuleNotFoundError:
+            from biomedical import load_biomedical_conversations  # type: ignore
         return load_biomedical_conversations(input_path)
     return load_fiqa_conversations(input_path)
+
+
+def select_conversation(
+    conversations: list[dict[str, Any]],
+    conversation_index: int,
+) -> dict[str, Any]:
+    """Return one conversation, raising a clear error when the index is invalid."""
+    if not conversations:
+        raise ValueError("No conversations found in the input file.")
+    if conversation_index < 0 or conversation_index >= len(conversations):
+        last_index = len(conversations) - 1
+        raise ValueError(
+            f"conversation_index {conversation_index} is out of range; "
+            f"input contains {len(conversations)} conversation(s) "
+            f"(valid 0-based indices: 0..{last_index})."
+        )
+    return conversations[conversation_index]
 
 
 def run_example(
@@ -475,6 +573,7 @@ def run_example(
     generator: Generator,
     embedder: Any | None,
     *,
+    judge: Generator | None = None,
     collection: str = "fiqa",
     persona: str | None = None,
     persona_file: Path | None = None,
@@ -484,6 +583,7 @@ def run_example(
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    use_rubric_judge: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, Any],
@@ -495,8 +595,9 @@ def run_example(
 ]:
     """Generate personas, system prompts, and answer comparisons for one conversation."""
     conversations = load_conversations(input_path, collection)
-    conversation = conversations[conversation_index]
+    conversation = select_conversation(conversations, conversation_index)
     history = to_extractor_history(conversation)
+    override_record: dict[str, Any] | None = None
     if persona is not None:
         override_record = select_persona_override(
             load_persona_overrides(persona_file or DEFAULT_PERSONA_FILE),
@@ -516,18 +617,33 @@ def run_example(
         history,
         generator,
     )
+    # Build the ground-truth USER_PROFILE for the rubric judge directly from the
+    # predetermined persona stored in the JSONL file — not from the LLM-generated
+    # personas.  For personalized MTRAG the persona is in the override record
+    # (mtrag-personalized.jsonl).  For biomedical it lives under metadata.persona
+    # (biomedical-reference.jsonl).  For plain MTRAG with no persona override,
+    # extract_jsonl_persona returns None and the judge falls back to the
+    # per-candidate system prompt.
+    judge_user_profile: str | None = None
+    if use_rubric_judge:
+        jsonl_persona = extract_jsonl_persona(conversation, override_record)
+        if jsonl_persona is not None:
+            judge_user_profile = format_jsonl_persona_as_user_profile(jsonl_persona)
     answer_record = create_answer_record(
         conversation,
         history,
         system_prompts,
         generator,
         embedder,
+        judge=judge,
         answer_metric=answer_metric,
         bertscore_model=bertscore_model,
         bertscore_lang=bertscore_lang,
         bertscore_device=bertscore_device,
         bertscore_batch_size=bertscore_batch_size,
         enable_llm_judge=enable_llm_judge,
+        use_rubric_judge=use_rubric_judge,
+        judge_user_profile=judge_user_profile,
     )
     return history, structured, freeform, emg, mem0g, system_prompts, answer_record
 
@@ -547,6 +663,9 @@ def build_example_results(
     model: str,
     base_url: str,
     think: bool,
+    judge_model: str,
+    judge_base_url: str,
+    judge_think: bool,
     answer_metric: AnswerMetric,
     embedding_model: str,
     embedding_base_url: str,
@@ -555,6 +674,7 @@ def build_example_results(
     bertscore_device: str,
     bertscore_batch_size: int,
     enable_llm_judge: bool,
+    use_rubric_judge: bool = False,
     persona: str | None = None,
     persona_file: Path | None = None,
 ) -> dict[str, Any]:
@@ -578,6 +698,9 @@ def build_example_results(
             "model": model,
             "base_url": base_url,
             "think": think,
+            "judge_model": judge_model,
+            "judge_base_url": judge_base_url,
+            "judge_think": judge_think,
             "answer_metric": scoring_config["answer_metric"],
             "embedding_model": embedding_model,
             "embedding_base_url": embedding_base_url,
@@ -586,6 +709,7 @@ def build_example_results(
             "bertscore_device": scoring_config["bertscore_device"],
             "bertscore_batch_size": scoring_config["bertscore_batch_size"],
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
+            "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
         },
         "conversation": {
             "id": answer_record["conversation_id"],
@@ -616,6 +740,10 @@ def build_example_results(
         "evaluation": {
             "metric": scoring_config["answer_metric"],
             "llm_judge_enabled": scoring_config["llm_judge_enabled"],
+            "rubric_judge_enabled": scoring_config.get("rubric_judge_enabled", False),
+            "method_averages": compute_method_average_scores(
+                answer_record["turn_similarities"],
+            ),
             "turns": _build_evaluation_turns(
                 answer_record["turn_similarities"],
                 answer_record["judge_rankings"],
@@ -634,6 +762,38 @@ def _compact_structured_persona(persona: dict[str, Any]) -> dict[str, Any]:
             isinstance(field, dict) and field.get("value") not in (None, "", [])
         )
     }
+
+
+def compute_method_average_scores(
+    turn_similarities: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute per-method average scores across all evaluated turns."""
+    accumulators: dict[str, dict[str, list[float]]] = {}
+
+    for turn in turn_similarities:
+        for prompt_name, prompt_score in turn.get("generated_answer_scores", {}).items():
+            method_scores = accumulators.setdefault(prompt_name, {})
+            for raw_key, out_key in (
+                ("llm_judge_score", "score"),
+                ("score_to_golden", "score_to_golden"),
+                ("similarity_to_golden", "similarity_to_golden"),
+            ):
+                value = prompt_score.get(raw_key)
+                if isinstance(value, (int, float)):
+                    method_scores.setdefault(out_key, []).append(float(value))
+
+    averages: dict[str, dict[str, Any]] = {}
+    for prompt_name, score_lists in sorted(accumulators.items()):
+        if not score_lists:
+            continue
+        entry: dict[str, Any] = {
+            score_key: sum(values) / len(values)
+            for score_key, values in sorted(score_lists.items())
+        }
+        entry["turn_count"] = len(next(iter(score_lists.values())))
+        averages[prompt_name] = entry
+
+    return averages
 
 
 def _build_evaluation_turns(
@@ -657,6 +817,7 @@ def _build_evaluation_turns(
                 "llm_judge_score",
                 "llm_judge_rank",
                 "llm_judge_reason",
+                "llm_judge_dimension_scores",
                 "score_to_golden",
                 "similarity_to_golden",
                 "surpasses_hallucinated",
@@ -753,11 +914,53 @@ def build_embedder(model: str, base_url: str) -> Any:
     return VllmEmbedder(model, base_url=base_url)
 
 
+def resolve_judge_settings(args: argparse.Namespace) -> tuple[str, str, bool]:
+    """Return judge model settings, defaulting to the generation model settings."""
+    judge_model = args.judge_model or args.model
+    judge_base_url = args.judge_base_url or args.base_url
+    judge_think = args.think if args.judge_think is None else args.judge_think
+    return judge_model, judge_base_url, judge_think
+
+
+def add_judge_model_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add CLI flags for configuring a separate LLM-as-a-judge model."""
+    parser.add_argument(
+        "--judge-model",
+        default=None,
+        help="vLLM model for LLM-as-a-judge evaluation (default: same as --model).",
+    )
+    parser.add_argument(
+        "--judge-base-url",
+        default=None,
+        help="vLLM server base URL for the judge model (default: same as --base-url).",
+    )
+    parser.add_argument(
+        "--judge-think",
+        action="store_true",
+        default=None,
+        help=(
+            "Enable chain-of-thought for the judge model. "
+            "Defaults to --think when not set."
+        ),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate two personas from one MTRAG FiQA conversation."
+        description=(
+            "Generate personas and answer comparisons from one reference conversation."
+        ),
     )
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the reference JSONL file. Defaults to "
+            f"{DEFAULT_BIOMEDICAL_INPUT} for --collection biomedical, "
+            f"otherwise {DEFAULT_FIQA_INPUT}."
+        ),
+    )
     parser.add_argument(
         "--collection",
         choices=["fiqa", "biomedical"],
@@ -787,8 +990,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List available persona slugs for the selected conversation and exit.",
     )
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--base-url", default=DEFAULT_MODEL_BASE_URL)
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=(
+            f"vLLM model for persona extraction, system-prompt generation, and answer "
+            f"generation (default: {DEFAULT_MODEL}). Also used for the LLM judge "
+            "when --judge-model is not set."
+        ),
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_MODEL_BASE_URL,
+        help=(
+            f"vLLM server base URL for generation (default: {DEFAULT_MODEL_BASE_URL}). "
+            "Also used for the judge when --judge-base-url is not set."
+        ),
+    )
+    add_judge_model_arguments(parser)
     parser.add_argument(
         "--answer-metric",
         choices=["none", "bertscore", "embedding_cosine"],
@@ -841,15 +1060,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=not DEFAULT_ENABLE_LLM_JUDGE,
         help="Skip LLM-as-a-judge ranking and only compute metric scores.",
     )
+    parser.add_argument(
+        "--rubric-judge",
+        action="store_true",
+        default=False,
+        help=(
+            "Use the rubric-based LLM judge instead of the simple judge. "
+            "Issues 10 separate LLM calls per candidate per turn (one per rubric dimension) "
+            "and computes a weighted composite score. Recommended for --collection biomedical "
+            "and personalized (--persona) runs."
+        ),
+    )
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
+    input_path = resolve_input_path(args.input, args.collection)
 
     if args.list_personas:
-        conversations = load_conversations(args.input, args.collection)
-        conversation = conversations[args.conversation_index]
+        conversations = load_conversations(input_path, args.collection)
+        conversation = select_conversation(conversations, args.conversation_index)
         overrides = load_persona_overrides(args.persona_file)
         personas = list_personas_for_conversation(
             overrides,
@@ -865,7 +1096,9 @@ def main() -> None:
         return
 
     embedding_base_url = args.embedding_base_url or args.base_url
+    judge_model, judge_base_url, judge_think = resolve_judge_settings(args)
     generator = build_generator(args.model, args.base_url, think=args.think)
+    judge = build_generator(judge_model, judge_base_url, think=judge_think)
     embedder = (
         build_embedder(args.embedding_model, embedding_base_url)
         if args.answer_metric == "embedding_cosine"
@@ -880,10 +1113,11 @@ def main() -> None:
         system_prompts,
         answer_record,
     ) = run_example(
-        args.input,
+        input_path,
         args.conversation_index,
         generator,
         embedder,
+        judge=judge,
         collection=args.collection,
         persona=args.persona,
         persona_file=args.persona_file,
@@ -893,6 +1127,7 @@ def main() -> None:
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
         enable_llm_judge=not args.skip_llm_judge,
+        use_rubric_judge=args.rubric_judge,
     )
     output = build_example_results(
         history,
@@ -903,11 +1138,14 @@ def main() -> None:
         system_prompts,
         answer_record,
         conversation_index=args.conversation_index,
-        input_path=args.input,
+        input_path=input_path,
         collection=args.collection,
         model=args.model,
         base_url=args.base_url,
         think=args.think,
+        judge_model=judge_model,
+        judge_base_url=judge_base_url,
+        judge_think=judge_think,
         answer_metric=args.answer_metric,
         embedding_model=args.embedding_model,
         embedding_base_url=embedding_base_url,
@@ -916,6 +1154,7 @@ def main() -> None:
         bertscore_device=args.bertscore_device,
         bertscore_batch_size=args.bertscore_batch_size,
         enable_llm_judge=not args.skip_llm_judge,
+        use_rubric_judge=args.rubric_judge,
         persona=args.persona,
         persona_file=args.persona_file,
     )

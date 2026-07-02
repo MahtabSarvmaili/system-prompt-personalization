@@ -5,6 +5,19 @@ randomly generated medical persona, generates a 4-turn conversation, and
 writes the results to a JSONL file immediately consumable by the step1
 evaluation pipeline.
 
+Checkpoint / resume
+-------------------
+Progress is checkpointed to ``<output>.checkpoint.json`` after every record.
+If the script is interrupted, re-running it with the same configuration resumes
+from where it left off: already-written conversations are kept (the output file
+is appended to, not rebuilt) and the persona RNG state is restored so the
+remaining records are generated exactly as they would have been in one pass.
+Resuming only happens when the saved configuration fingerprint (seed, record
+count, source dir, type filter, models, base URLs, and think flags) matches the
+current run; otherwise a fresh run starts and existing outputs are backed up.
+Pass ``--no-resume`` to force regeneration from the beginning. The checkpoint is
+deleted once a run finishes cleanly.
+
 Examples:
 
     PYTHONPATH=src:. python spikes/biomedical/build_dataset.py
@@ -14,7 +27,9 @@ Examples:
         --seed 123 \\
         --output spikes/biomedical/biomedical-reference.jsonl \\
         --model Qwen/Qwen3.5-4B \\
-        --base-url http://0.0.0.0:8000
+        --base-url http://0.0.0.0:8000 \\
+        --validation-model Qwen/Qwen3.5-4B \\
+        --validation-base-url http://0.0.0.0:8001
 """
 
 from __future__ import annotations
@@ -22,9 +37,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import random
+import shutil
 import sys
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -49,9 +67,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_NUM_CONVERSATIONS = 15
 DEFAULT_SEED = 42
 DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
-DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
-DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8000"
+DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
+DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
+DEFAULT_VALIDATION_MODEL = "Qwen/Qwen3.5-4B"
+DEFAULT_VALIDATION_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
+DEFAULT_BACKUP_DIR = Path("spikes/biomedical/backups")
+
+# Bumped whenever the checkpoint payload schema changes in a way that makes
+# older checkpoints unsafe to resume from.
+CHECKPOINT_VERSION = 1
 
 
 def _configure_logging(log_dir: Path) -> Path:
@@ -73,6 +98,192 @@ def _configure_logging(log_dir: Path) -> Path:
     root.addHandler(file_handler)
 
     return log_path
+
+
+def _summary_path(output: Path) -> Path:
+    return output.parent / f"{output.stem}.summary.json"
+
+
+def _backup_existing_outputs(output: Path, backup_dir: Path) -> list[Path]:
+    """Copy existing output and summary files to timestamped backups."""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    backed_up: list[Path] = []
+    for source in (output, _summary_path(output)):
+        if not source.is_file():
+            continue
+        destination = backup_dir / f"{source.stem}.{timestamp}{source.suffix}"
+        shutil.copy2(source, destination)
+        backed_up.append(destination)
+        logger.info("Backed up %s -> %s", source, destination)
+    return backed_up
+
+
+def _checkpoint_path(output: Path) -> Path:
+    return output.parent / f"{output.stem}.checkpoint.json"
+
+
+def _run_fingerprint(
+    args: argparse.Namespace,
+    validation_model: str,
+    validation_base_url: str,
+    validation_think: bool,
+) -> dict:
+    """Return the config identity that two runs must share to resume each other.
+
+    Any field that changes which records are selected (seed, count, source dir,
+    type filter) or how conversations are generated (models, base URLs, think
+    flags) is included. If any of these differ, resuming would splice together
+    inconsistent data, so a mismatch forces a fresh run.
+    """
+    return {
+        "seed": args.seed,
+        "num_conversations": args.num_conversations,
+        "bioasq_dir": str(args.bioasq_dir),
+        "all_question_types": bool(args.all_question_types),
+        "model": args.model,
+        "base_url": args.base_url,
+        "validation_model": validation_model,
+        "validation_base_url": validation_base_url,
+        "think": bool(args.think),
+        "validation_think": bool(validation_think),
+    }
+
+
+def _encode_rng_state(state: tuple) -> list:
+    """Convert a ``random.Random.getstate()`` tuple into JSON-serialisable form."""
+    version, internal, gauss_next = state
+    return [version, list(internal), gauss_next]
+
+
+def _decode_rng_state(encoded: object) -> tuple | None:
+    """Rebuild a ``random.Random`` state tuple from its JSON form, or None if invalid."""
+    try:
+        version, internal, gauss_next = encoded  # type: ignore[misc]
+        return (version, tuple(internal), gauss_next)
+    except (TypeError, ValueError):
+        return None
+
+
+def _save_checkpoint(
+    path: Path,
+    fingerprint: dict,
+    *,
+    processed_records: int,
+    written_count: int,
+    rng_state: tuple,
+) -> None:
+    """Atomically persist resume state (temp file + os.replace) so a crash mid-write
+    can never leave a half-written checkpoint."""
+    payload = {
+        "version": CHECKPOINT_VERSION,
+        "fingerprint": fingerprint,
+        "processed_records": processed_records,
+        "written_count": written_count,
+        "rng_state": _encode_rng_state(rng_state),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_resume_state(
+    checkpoint_path: Path,
+    output: Path,
+    fingerprint: dict,
+) -> dict | None:
+    """Return validated resume state, or None to start a fresh run.
+
+    Returns None (with a warning) whenever the checkpoint is missing, unreadable,
+    from an incompatible version, generated with a different configuration, or the
+    output file it refers to is gone.
+    """
+    if not checkpoint_path.is_file():
+        return None
+
+    try:
+        data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        logger.warning(
+            "Checkpoint at %s is unreadable; starting a fresh run.", checkpoint_path
+        )
+        return None
+
+    if data.get("version") != CHECKPOINT_VERSION:
+        logger.warning(
+            "Checkpoint version mismatch at %s (found %s, expected %s); starting fresh.",
+            checkpoint_path,
+            data.get("version"),
+            CHECKPOINT_VERSION,
+        )
+        return None
+
+    if data.get("fingerprint") != fingerprint:
+        logger.warning(
+            "Checkpoint configuration at %s does not match the current run; "
+            "starting a fresh run. Re-run with matching arguments to resume, or "
+            "delete the checkpoint to silence this warning.",
+            checkpoint_path,
+        )
+        return None
+
+    if not output.is_file():
+        logger.warning(
+            "Checkpoint found at %s but output file %s is missing; starting fresh.",
+            checkpoint_path,
+            output,
+        )
+        return None
+
+    rng_state = _decode_rng_state(data.get("rng_state"))
+    if rng_state is None:
+        logger.warning(
+            "Checkpoint at %s has an invalid RNG state; starting fresh.",
+            checkpoint_path,
+        )
+        return None
+
+    return {
+        "processed_records": int(data.get("processed_records", 0)),
+        "written_count": int(data.get("written_count", 0)),
+        "rng_state": rng_state,
+    }
+
+
+def _truncate_output_to(output: Path, written_count: int) -> list[dict]:
+    """Keep the first *written_count* valid JSONL records and rewrite the file.
+
+    Any extra or partially-written trailing lines (from a crash between writing a
+    conversation and saving the checkpoint) are discarded so appended records can
+    never duplicate or corrupt existing ones. Returns the retained conversations.
+    """
+    conversations: list[dict] = []
+    kept_lines: list[str] = []
+    with output.open(encoding="utf-8") as fh:
+        for line in fh:
+            if len(kept_lines) >= written_count:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                conversation = json.loads(stripped)
+            except json.JSONDecodeError:
+                break
+            conversations.append(conversation)
+            kept_lines.append(stripped + "\n")
+
+    with output.open("w", encoding="utf-8") as fh:
+        fh.writelines(kept_lines)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    return conversations
 
 
 def build_generator(model: str, base_url: str, *, think: bool = False):
@@ -106,18 +317,47 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
-        help=f"vLLM model name (default: {DEFAULT_MODEL}).",
+        help=f"vLLM model for conversation generation (default: {DEFAULT_MODEL}).",
     )
     parser.add_argument(
         "--base-url",
         default=DEFAULT_MODEL_BASE_URL,
-        help=f"vLLM server base URL (default: {DEFAULT_MODEL_BASE_URL}).",
+        help=(
+            f"vLLM server base URL for conversation generation "
+            f"(default: {DEFAULT_MODEL_BASE_URL})."
+        ),
     )
     parser.add_argument(
         "--think",
         action="store_true",
         default=False,
-        help="Enable chain-of-thought for Qwen3-style reasoning models.",
+        help=(
+            "Enable chain-of-thought for Qwen3-style reasoning models during "
+            "conversation generation. Also used for validation when "
+            "--validation-think is not set."
+        ),
+    )
+    parser.add_argument(
+        "--validation-model",
+        default=None,
+        help=f"vLLM model for validation steps (default: {DEFAULT_VALIDATION_MODEL}).",
+    )
+    parser.add_argument(
+        "--validation-base-url",
+        default=None,
+        help=(
+            f"vLLM server base URL for validation steps "
+            f"(default: {DEFAULT_VALIDATION_BASE_URL})."
+        ),
+    )
+    parser.add_argument(
+        "--validation-think",
+        action="store_true",
+        default=None,
+        help=(
+            "Enable chain-of-thought for validation steps. "
+            "Defaults to --think when not set."
+        ),
     )
     parser.add_argument(
         "--bioasq-dir",
@@ -130,6 +370,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Include all BioASQ question types (default: factoid and list only).",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        default=False,
+        help=(
+            "Ignore any existing checkpoint and regenerate from the beginning. "
+            "By default an interrupted run with a matching configuration resumes "
+            "from where it left off."
+        ),
     )
     return parser
 
@@ -145,52 +395,179 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4)
 
 
+@dataclass
+class RunMetrics:
+    """Running dataset-level counters accumulated across all written conversations.
+
+    Every field is derived purely from a conversation's ``metadata``, which lets
+    us rebuild the exact same totals on resume by replaying already-written
+    records through :func:`accumulate` — no counter state needs to be persisted
+    in the checkpoint itself.
+    """
+
+    intent_drift_flagged_count: int = 0
+    coverage_flagged_count: int = 0
+    followup_unanswered_count: int = 0
+    followup_fallback_count: int = 0
+    abstract_context_count: int = 0
+    snippet_context_count: int = 0
+    total_followup_slots: int = 0
+    total_unanswered_followup_turns: int = 0
+    grounding_confidence_values: list[float] = field(default_factory=list)
+    answer_length_ratio_values: list[float] = field(default_factory=list)
+    persona_distribution: Counter = field(default_factory=Counter)
+
+    def accumulate(
+        self,
+        conversation: dict,
+        *,
+        index: int,
+        total: int,
+        log_warnings: bool,
+    ) -> None:
+        """Fold one conversation's metadata into the running totals.
+
+        When *log_warnings* is True, per-conversation quality warnings are logged
+        (used for freshly generated records). Replayed records from a resumed run
+        pass False to avoid re-emitting warnings for work done in a prior run.
+        """
+        metadata = conversation.get("metadata", {})
+        bioasq_id = metadata.get("source", {}).get("bioasq_id", "unknown")
+
+        persona_meta = metadata.get("persona", {})
+        persona_key = (
+            f"{persona_meta.get('role', 'unknown')}|"
+            f"{persona_meta.get('medical_literacy', 'unknown')}"
+        )
+        self.persona_distribution[persona_key] += 1
+
+        self.total_followup_slots += metadata.get("followup_effective_n", 0)
+        unanswered_meta = metadata.get("followup_unanswered_flag", {})
+        self.total_unanswered_followup_turns += unanswered_meta.get("flagged_count", 0)
+
+        context_source = metadata.get("context_source", "unknown")
+        if context_source == "pubmed_abstracts":
+            self.abstract_context_count += 1
+        elif context_source == "snippets":
+            self.snippet_context_count += 1
+
+        persona_validation = metadata.get("persona_validation", {})
+        if log_warnings and (
+            persona_validation.get("final_issues")
+            or persona_validation.get("question_fit_flagged")
+        ):
+            logger.warning(
+                "Persona validation residual issues for conversation %d (%s): "
+                "final_issues=%s question_fit=%s",
+                index,
+                bioasq_id,
+                persona_validation.get("final_issues"),
+                persona_validation.get("question_fit_reason"),
+            )
+
+        if metadata.get("intent_drift_flag", {}).get("flagged"):
+            self.intent_drift_flagged_count += 1
+            if log_warnings:
+                logger.warning(
+                    "Intent drift flagged for conversation %d (%s): %s",
+                    index,
+                    bioasq_id,
+                    metadata["intent_drift_flag"].get("reason"),
+                )
+
+        if metadata.get("exact_answer_coverage_flag", {}).get("flagged"):
+            self.coverage_flagged_count += 1
+            if log_warnings:
+                logger.warning(
+                    "Exact answer coverage flagged for conversation %d (%s): %s",
+                    index,
+                    bioasq_id,
+                    metadata["exact_answer_coverage_flag"].get("reason"),
+                )
+
+        if unanswered_meta.get("flagged"):
+            self.followup_unanswered_count += 1
+            if log_warnings:
+                flagged_turns = [
+                    turn["turn_id"]
+                    for turn in unanswered_meta.get("turns", [])
+                    if turn.get("flagged")
+                ]
+                logger.warning(
+                    "Unanswered follow-up(s) flagged for conversation %d (%s): turns %s",
+                    index,
+                    bioasq_id,
+                    flagged_turns,
+                )
+
+        fallback_meta = metadata.get("followup_fallback_flag", {})
+        if fallback_meta.get("count", 0):
+            self.followup_fallback_count += 1
+            if log_warnings:
+                logger.warning(
+                    "Fallback follow-up question(s) used for conversation %d (%s): "
+                    "count=%s turns %s",
+                    index,
+                    bioasq_id,
+                    fallback_meta.get("count"),
+                    fallback_meta.get("turn_ids"),
+                )
+
+        mean_grounding = metadata.get("followup_grounding_confidence", {}).get(
+            "mean_confidence"
+        )
+        if mean_grounding is not None:
+            self.grounding_confidence_values.append(mean_grounding)
+
+        mean_ratio = metadata.get("answer_length_vs_context_ratio", {}).get("mean_ratio")
+        if mean_ratio is not None:
+            self.answer_length_ratio_values.append(mean_ratio)
+
+
 def _build_dataset_summary(
+    metrics: RunMetrics,
     *,
     conversations_written: int,
-    intent_drift_flagged_count: int,
-    coverage_flagged_count: int,
-    followup_fallback_count: int,
-    total_followup_slots: int,
-    total_unanswered_followup_turns: int,
-    persona_distribution: dict[str, int],
-    abstract_context_count: int,
-    snippet_context_count: int,
-    grounding_confidence_values: list[float],
-    answer_length_ratio_values: list[float],
-    model: str,
+    generation_model: str,
+    validation_model: str,
     seed: int,
     output: Path,
 ) -> dict:
     """Assemble dataset-level summary metrics for logging and comparison across runs."""
+    grounding_values = metrics.grounding_confidence_values
+    answer_ratio_values = metrics.answer_length_ratio_values
     dataset_mean_grounding = (
-        round(sum(grounding_confidence_values) / len(grounding_confidence_values), 4)
-        if grounding_confidence_values
+        round(sum(grounding_values) / len(grounding_values), 4)
+        if grounding_values
         else None
     )
     dataset_mean_answer_ratio = (
-        round(sum(answer_length_ratio_values) / len(answer_length_ratio_values), 4)
-        if answer_length_ratio_values
+        round(sum(answer_ratio_values) / len(answer_ratio_values), 4)
+        if answer_ratio_values
         else None
     )
     return {
         "output": str(output),
-        "model": model,
+        "generation_model": generation_model,
+        "validation_model": validation_model,
+        "model": generation_model,
         "seed": seed,
         "conversations_written": conversations_written,
-        "fallback_rate": _rate(followup_fallback_count, conversations_written),
-        "unanswered_rate": _rate(total_unanswered_followup_turns, total_followup_slots),
-        "intent_drift_rate": _rate(intent_drift_flagged_count, conversations_written),
-        "coverage_flag_rate": _rate(coverage_flagged_count, conversations_written),
-        "persona_distribution": persona_distribution,
+        "fallback_rate": _rate(metrics.followup_fallback_count, conversations_written),
+        "unanswered_rate": _rate(
+            metrics.total_unanswered_followup_turns, metrics.total_followup_slots
+        ),
+        "intent_drift_rate": _rate(metrics.intent_drift_flagged_count, conversations_written),
+        "coverage_flag_rate": _rate(metrics.coverage_flagged_count, conversations_written),
+        "persona_distribution": dict(sorted(metrics.persona_distribution.items())),
         "counts": {
-            "intent_drift_flagged": intent_drift_flagged_count,
-            "coverage_flagged": coverage_flagged_count,
-            "conversations_with_fallback_followups": followup_fallback_count,
-            "unanswered_followup_turns": total_unanswered_followup_turns,
-            "followup_turn_slots": total_followup_slots,
-            "pubmed_abstract_contexts": abstract_context_count,
-            "snippet_fallback_contexts": snippet_context_count,
+            "intent_drift_flagged": metrics.intent_drift_flagged_count,
+            "coverage_flagged": metrics.coverage_flagged_count,
+            "conversations_with_fallback_followups": metrics.followup_fallback_count,
+            "unanswered_followup_turns": metrics.total_unanswered_followup_turns,
+            "followup_turn_slots": metrics.total_followup_slots,
+            "pubmed_abstract_contexts": metrics.abstract_context_count,
+            "snippet_fallback_contexts": metrics.snippet_context_count,
         },
         "aggregate_metrics": {
             "mean_followup_grounding_confidence": dataset_mean_grounding,
@@ -201,6 +578,12 @@ def _build_dataset_summary(
 
 def main() -> None:
     args = build_parser().parse_args()
+
+    validation_model = args.validation_model or DEFAULT_VALIDATION_MODEL
+    validation_base_url = args.validation_base_url or DEFAULT_VALIDATION_BASE_URL
+    validation_think = (
+        args.think if args.validation_think is None else args.validation_think
+    )
 
     log_path = _configure_logging(DEFAULT_LOG_DIR)
     logger.info("Logging to %s", log_path)
@@ -218,31 +601,90 @@ def main() -> None:
     records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
     logger.info("Loaded %d records.", len(records))
 
-    logger.info("Building generator: model=%s base_url=%s think=%s", args.model, args.base_url, args.think)
+    logger.info(
+        "Building generation model: model=%s base_url=%s think=%s",
+        args.model,
+        args.base_url,
+        args.think,
+    )
     generator = build_generator(args.model, args.base_url, think=args.think)
+
+    logger.info(
+        "Building validation model: model=%s base_url=%s think=%s",
+        validation_model,
+        validation_base_url,
+        validation_think,
+    )
+    validator = build_generator(
+        validation_model,
+        validation_base_url,
+        think=validation_think,
+    )
 
     persona_rng = random.Random(args.seed + 1)
     abstract_cache: dict[str, dict[str, str]] = {}
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
-    intent_drift_flagged_count = 0
-    coverage_flagged_count = 0
-    followup_unanswered_count = 0
-    followup_fallback_count = 0
-    abstract_context_count = 0
-    snippet_context_count = 0
-    grounding_confidence_values: list[float] = []
-    answer_length_ratio_values: list[float] = []
-    total_followup_slots = 0
-    total_unanswered_followup_turns = 0
-    persona_distribution: Counter[str] = Counter()
-    with args.output.open("w", encoding="utf-8") as out_fh:
+    fingerprint = _run_fingerprint(
+        args, validation_model, validation_base_url, validation_think
+    )
+    checkpoint_path = _checkpoint_path(args.output)
+    resume_state = (
+        None if args.no_resume else _load_resume_state(checkpoint_path, args.output, fingerprint)
+    )
+
+    metrics = RunMetrics()
+    start_index = 0
+    written_count = 0
+    file_mode = "w"
+
+    if resume_state is not None:
+        start_index = resume_state["processed_records"]
+        written_count = resume_state["written_count"]
+        # Drop any records written after the last saved checkpoint (e.g. a crash
+        # between writing a line and persisting the checkpoint) so appends never
+        # duplicate or corrupt existing conversations, then rebuild the metrics
+        # totals by replaying the retained records.
+        existing = _truncate_output_to(args.output, written_count)
+        written_count = len(existing)
+        for replay_index, conversation in enumerate(existing, start=1):
+            metrics.accumulate(
+                conversation,
+                index=replay_index,
+                total=len(records),
+                log_warnings=False,
+            )
+        persona_rng.setstate(resume_state["rng_state"])
+        file_mode = "a"
+        logger.info(
+            "Resuming from checkpoint %s: %d/%d records already processed, "
+            "%d conversation(s) retained.",
+            checkpoint_path,
+            start_index,
+            len(records),
+            written_count,
+        )
+    else:
+        backed_up = _backup_existing_outputs(args.output, DEFAULT_BACKUP_DIR)
+        if not backed_up:
+            logger.info(
+                "No existing output files to back up at %s or %s.",
+                args.output,
+                _summary_path(args.output),
+            )
+        # A fresh run must not inherit a stale checkpoint from a previous config.
+        checkpoint_path.unlink(missing_ok=True)
+
+    with args.output.open(file_mode, encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
+            if i <= start_index:
+                continue
+
             persona, persona_validation = generate_persona(
                 persona_rng,
                 question=record.body,
-                generator=generator,
+                validator=validator,
             )
             logger.info(
                 "[%d/%d] bioasq_id=%s type=%s persona=%s attempts=%s",
@@ -258,119 +700,64 @@ def main() -> None:
                     record,
                     persona,
                     generator,
+                    validator=validator,
                     abstract_cache=abstract_cache,
                 )
             except Exception:
                 logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
+                # Record i is permanently consumed: the RNG has advanced past its
+                # persona generation, so mark it processed to avoid re-running it.
+                _save_checkpoint(
+                    checkpoint_path,
+                    fingerprint,
+                    processed_records=i,
+                    written_count=written_count,
+                    rng_state=persona_rng.getstate(),
+                )
                 continue
 
             conversation["metadata"]["persona_validation"] = persona_validation
 
-            persona_meta = conversation["metadata"].get("persona", {})
-            persona_key = (
-                f"{persona_meta.get('role', 'unknown')}|"
-                f"{persona_meta.get('medical_literacy', 'unknown')}"
-            )
-            persona_distribution[persona_key] += 1
-
-            total_followup_slots += conversation["metadata"].get("followup_effective_n", 0)
-            unanswered_meta = conversation["metadata"].get("followup_unanswered_flag", {})
-            total_unanswered_followup_turns += unanswered_meta.get("flagged_count", 0)
-
-            context_source = conversation["metadata"].get("context_source", "unknown")
-            if context_source == "pubmed_abstracts":
-                abstract_context_count += 1
-            elif context_source == "snippets":
-                snippet_context_count += 1
-
-            if persona_validation.get("final_issues") or persona_validation.get("question_fit_flagged"):
-                logger.warning(
-                    "Persona validation residual issues for conversation %d (%s): "
-                    "final_issues=%s question_fit=%s",
-                    i,
-                    record.bioasq_id,
-                    persona_validation.get("final_issues"),
-                    persona_validation.get("question_fit_reason"),
-                )
-
-            if conversation["metadata"]["intent_drift_flag"]["flagged"]:
-                intent_drift_flagged_count += 1
-                logger.warning(
-                    "Intent drift flagged for conversation %d (%s): %s",
-                    i,
-                    record.bioasq_id,
-                    conversation["metadata"]["intent_drift_flag"]["reason"],
-                )
-
-            if conversation["metadata"]["exact_answer_coverage_flag"]["flagged"]:
-                coverage_flagged_count += 1
-                logger.warning(
-                    "Exact answer coverage flagged for conversation %d (%s): %s",
-                    i,
-                    record.bioasq_id,
-                    conversation["metadata"]["exact_answer_coverage_flag"]["reason"],
-                )
-
-            if conversation["metadata"]["followup_unanswered_flag"]["flagged"]:
-                followup_unanswered_count += 1
-                flagged_turns = [
-                    turn["turn_id"]
-                    for turn in conversation["metadata"]["followup_unanswered_flag"]["turns"]
-                    if turn["flagged"]
-                ]
-                logger.warning(
-                    "Unanswered follow-up(s) flagged for conversation %d (%s): turns %s",
-                    i,
-                    record.bioasq_id,
-                    flagged_turns,
-                )
-
-            fallback_meta = conversation["metadata"].get("followup_fallback_flag", {})
-            if fallback_meta.get("count", 0):
-                followup_fallback_count += 1
-                logger.warning(
-                    "Fallback follow-up question(s) used for conversation %d (%s): "
-                    "count=%s turns %s",
-                    i,
-                    record.bioasq_id,
-                    fallback_meta.get("count"),
-                    fallback_meta.get("turn_ids"),
-                )
-
-            grounding_meta = conversation["metadata"].get("followup_grounding_confidence", {})
-            mean_grounding = grounding_meta.get("mean_confidence")
-            if mean_grounding is not None:
-                grounding_confidence_values.append(mean_grounding)
-
-            ratio_meta = conversation["metadata"].get("answer_length_vs_context_ratio", {})
-            mean_ratio = ratio_meta.get("mean_ratio")
-            if mean_ratio is not None:
-                answer_length_ratio_values.append(mean_ratio)
-
             out_fh.write(json.dumps(_serialise(conversation), ensure_ascii=False) + "\n")
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+            written_count += 1
+
+            metrics.accumulate(
+                conversation,
+                index=i,
+                total=len(records),
+                log_warnings=True,
+            )
+
+            # Persist the checkpoint only after the conversation is durably on
+            # disk, so the checkpoint never claims progress the output lacks.
+            _save_checkpoint(
+                checkpoint_path,
+                fingerprint,
+                processed_records=i,
+                written_count=written_count,
+                rng_state=persona_rng.getstate(),
+            )
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
     summary = _build_dataset_summary(
+        metrics,
         conversations_written=written,
-        intent_drift_flagged_count=intent_drift_flagged_count,
-        coverage_flagged_count=coverage_flagged_count,
-        followup_fallback_count=followup_fallback_count,
-        total_followup_slots=total_followup_slots,
-        total_unanswered_followup_turns=total_unanswered_followup_turns,
-        persona_distribution=dict(sorted(persona_distribution.items())),
-        abstract_context_count=abstract_context_count,
-        snippet_context_count=snippet_context_count,
-        grounding_confidence_values=grounding_confidence_values,
-        answer_length_ratio_values=answer_length_ratio_values,
-        model=args.model,
+        generation_model=args.model,
+        validation_model=validation_model,
         seed=args.seed,
         output=args.output,
     )
-    summary_path = args.output.parent / f"{args.output.stem}.summary.json"
+    summary_path = _summary_path(args.output)
     summary_path.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+    # The run finished cleanly; drop the checkpoint so the next run with this
+    # configuration starts fresh instead of resuming a completed dataset.
+    checkpoint_path.unlink(missing_ok=True)
 
     logger.info(
         "Done. Wrote %d conversations to %s\n"
@@ -395,12 +782,12 @@ def main() -> None:
         written,
         args.output,
         summary_path,
-        abstract_context_count,
-        snippet_context_count,
-        intent_drift_flagged_count,
-        coverage_flagged_count,
-        followup_unanswered_count,
-        followup_fallback_count,
+        metrics.abstract_context_count,
+        metrics.snippet_context_count,
+        metrics.intent_drift_flagged_count,
+        metrics.coverage_flagged_count,
+        metrics.followup_unanswered_count,
+        metrics.followup_fallback_count,
         summary["fallback_rate"],
         summary["unanswered_rate"],
         summary["intent_drift_rate"],

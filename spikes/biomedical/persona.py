@@ -418,20 +418,22 @@ def generate_persona(
     *,
     question: str | None = None,
     generator: Any | None = None,
+    validator: Any | None = None,
     max_attempts: int = DEFAULT_PERSONA_MAX_ATTEMPTS,
 ) -> tuple[MedicalPersona, dict[str, Any]]:
     """Generate a coherent persona, resampling when the question-fit check fails.
 
     Every candidate produced by ``_sample_random_persona`` is coherent by
     construction (all rule-based constraints are satisfied), so no repair step
-    is needed. When ``question`` and ``generator`` are provided, an LLM
+    is needed. When ``question`` and a validator are provided, an LLM
     question-fit check is also run and the candidate is resampled if the
     persona would not naturally ask that question.
 
     Args:
         rng: Random source for sampling.
         question: Optional BioASQ question used for contextual fit validation.
-        generator: Optional LLM used for contextual fit validation.
+        generator: Deprecated alias for ``validator``.
+        validator: Optional LLM used for contextual fit validation.
         max_attempts: Maximum resample cycles before returning the last
             candidate regardless of question-fit result.
 
@@ -440,6 +442,8 @@ def generate_persona(
     """
     if rng is None:
         rng = random.Random()
+
+    validation_generator = validator if validator is not None else generator
 
     try:
         from spikes.biomedical.validate import validate_persona_question_fit
@@ -454,11 +458,11 @@ def generate_persona(
         candidate = _sample_random_persona(rng)
         last_candidate = candidate
 
-        if question and generator is not None:
+        if question and validation_generator is not None:
             question_fit_passed, question_fit_reason = validate_persona_question_fit(
                 candidate,
                 question,
-                generator,
+                validation_generator,
             )
             if not question_fit_passed:
                 continue
@@ -478,6 +482,8 @@ def generate_persona(
         "repaired": False,
         "initial_issues": [],
         "final_issues": [],
-        "question_fit_flagged": bool(question and generator is not None and not question_fit_passed),
+        "question_fit_flagged": bool(
+            question and validation_generator is not None and not question_fit_passed
+        ),
         "question_fit_reason": question_fit_reason or "not checked",
     }

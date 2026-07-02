@@ -25,6 +25,9 @@ class VllmGenerator(BaseGenerator):
         think: When set, passes ``chat_template_kwargs.enable_thinking`` so
             Qwen3-style models can enable or disable chain-of-thought. ``None``
             omits the flag and uses the server default.
+        temperature: Sampling temperature passed to the model. ``None`` omits
+            the parameter and uses the server default. Set to ``0.0`` for
+            fully deterministic (greedy) decoding.
         timeout: HTTP request timeout in seconds.
     """
 
@@ -34,11 +37,13 @@ class VllmGenerator(BaseGenerator):
         *,
         base_url: str = _DEFAULT_BASE_URL,
         think: bool | None = None,
+        temperature: float | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
     ) -> None:
         self._model_name = model_name
         self._base_url = base_url.rstrip("/")
         self._think = think
+        self._temperature = temperature
         self._timeout = timeout
 
     def generate(self, prompt: str, system_prompt: str | None = None) -> str:
@@ -70,6 +75,8 @@ class VllmGenerator(BaseGenerator):
         }
         if think is not None:
             body["chat_template_kwargs"] = {"enable_thinking": think}
+        if self._temperature is not None:
+            body["temperature"] = self._temperature
 
         payload = json.dumps(body).encode("utf-8")
         request = urllib.request.Request(

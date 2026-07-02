@@ -136,6 +136,30 @@ Output the system prompt text directly. Do not write "Step 1", "Step 2", "Step 3
 word of the system prompt itself.
 """
 
+_PERSONA_TEMPLATE_SYSTEM_PROMPT = """\
+You are a helpful assistant. Answer the user's requests accurately, clearly, and
+directly using the provided context. Ask for clarification when needed, state
+uncertainty honestly, and do not invent facts.
+
+When formulating your response, keep in mind the user's persona details:
+
+{persona}
+"""
+
+_PERSONA_HISTORY_TEMPLATE_SYSTEM_PROMPT = """\
+You are a helpful assistant. Answer the user's requests accurately, clearly, and
+directly using the provided context. Ask for clarification when needed, state
+uncertainty honestly, and do not invent facts.
+
+When formulating your response, keep in mind the user's persona details:
+
+{persona}
+
+Relevant patterns from the user's recent conversation history:
+
+{history}
+"""
+
 _FREEFORM_PERSONA_HISTORY_PROMPT = """\
 You are writing a personalized system prompt for a helpful assistant.
 
@@ -273,6 +297,42 @@ def freeform_personalized_history_system_prompt(
         generator,
     )
     return system_prompt or static_system_prompt()
+
+
+def template_personalized_system_prompt(persona: Any) -> str:
+    """Return a fixed template system prompt with structured persona details inserted."""
+    return _PERSONA_TEMPLATE_SYSTEM_PROMPT.format(
+        persona=_format_persona(persona),
+    ).strip()
+
+
+def template_personalized_history_system_prompt(
+    persona: Any,
+    conversation_history: list[dict[str, Any]],
+) -> str:
+    """Return a fixed template system prompt with persona and history inserted."""
+    return _PERSONA_HISTORY_TEMPLATE_SYSTEM_PROMPT.format(
+        persona=_format_persona(persona),
+        history=_format_history(conversation_history),
+    ).strip()
+
+
+def template_freeform_personalized_system_prompt(persona: str) -> str:
+    """Return a fixed template system prompt with free-form persona details inserted."""
+    return _PERSONA_TEMPLATE_SYSTEM_PROMPT.format(
+        persona=_format_persona(persona),
+    ).strip()
+
+
+def template_freeform_personalized_history_system_prompt(
+    persona: str,
+    conversation_history: list[dict[str, Any]],
+) -> str:
+    """Return a fixed template system prompt with free-form persona and history inserted."""
+    return _PERSONA_HISTORY_TEMPLATE_SYSTEM_PROMPT.format(
+        persona=_format_persona(persona),
+        history=_format_history(conversation_history),
+    ).strip()
 
 
 def _generate_system_prompt(prompt: str, generator: Generator) -> str:

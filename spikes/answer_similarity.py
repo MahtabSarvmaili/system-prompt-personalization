@@ -391,6 +391,9 @@ def attach_judge_rankings(
             prompt_score["llm_judge_score"] = prompt_judgment.get("score")
             prompt_score["llm_judge_rank"] = prompt_judgment["rank"]
             prompt_score["llm_judge_reason"] = prompt_judgment.get("reason", "")
+            dim_scores = prompt_judgment.get("dimension_scores")
+            if dim_scores is not None:
+                prompt_score["llm_judge_dimension_scores"] = dim_scores
 
     return turn_scores
 
