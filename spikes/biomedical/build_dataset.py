@@ -54,6 +54,8 @@ DEFAULT_SEED = 42
 DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
+DEFAULT_VALIDATION_MODEL = "Qwen/Qwen3.5-4B"
+DEFAULT_VALIDATION_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
 DEFAULT_BACKUP_DIR = Path("spikes/biomedical/backups")
 
@@ -130,18 +132,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
-        help=(
-            f"vLLM model for conversation generation (default: {DEFAULT_MODEL}). "
-            "Also used for validation when --validation-model is not set."
-        ),
+        help=f"vLLM model for conversation generation (default: {DEFAULT_MODEL}).",
     )
     parser.add_argument(
         "--base-url",
         default=DEFAULT_MODEL_BASE_URL,
         help=(
             f"vLLM server base URL for conversation generation "
-            f"(default: {DEFAULT_MODEL_BASE_URL}). Also used for validation when "
-            "--validation-base-url is not set."
+            f"(default: {DEFAULT_MODEL_BASE_URL})."
         ),
     )
     parser.add_argument(
@@ -157,12 +155,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--validation-model",
         default=None,
-        help="vLLM model for validation steps (default: same as --model).",
+        help=f"vLLM model for validation steps (default: {DEFAULT_VALIDATION_MODEL}).",
     )
     parser.add_argument(
         "--validation-base-url",
         default=None,
-        help="vLLM server base URL for validation steps (default: same as --base-url).",
+        help=(
+            f"vLLM server base URL for validation steps "
+            f"(default: {DEFAULT_VALIDATION_BASE_URL})."
+        ),
     )
     parser.add_argument(
         "--validation-think",
@@ -259,8 +260,8 @@ def _build_dataset_summary(
 def main() -> None:
     args = build_parser().parse_args()
 
-    validation_model = args.validation_model or args.model
-    validation_base_url = args.validation_base_url or args.base_url
+    validation_model = args.validation_model or DEFAULT_VALIDATION_MODEL
+    validation_base_url = args.validation_base_url or DEFAULT_VALIDATION_BASE_URL
     validation_think = (
         args.think if args.validation_think is None else args.validation_think
     )
