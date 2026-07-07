@@ -152,26 +152,31 @@ def load_bioasq_sample(
     seed: int = 42,
     data_dir: Path | str | None = None,
     allowed_types: frozenset[str] | None = _DEFAULT_ALLOWED_TYPES,
+    exclude_ids: frozenset[str] | None = None,
 ) -> list[BioASQRecord]:
     """Load a reproducible sample of ``n`` BioASQ records from local JSON files.
 
     Applies the following transformations in order:
     1. Optionally filter to ``allowed_types`` (default: factoid and list).
     2. Deduplicate on the question body (case-insensitive).
-    3. Shuffle with ``seed`` and take the first ``n`` records.
+    3. Optionally remove records whose ``id`` is in ``exclude_ids``.
+    4. Shuffle with ``seed`` and take the first ``n`` records.
 
     Args:
         n: Number of records to return.
         seed: Random seed for reproducible sampling.
         data_dir: Directory containing BioASQ golden JSON files.
         allowed_types: Question types to include. Pass ``None`` to include all types.
+        exclude_ids: BioASQ record IDs to omit from the sampling pool. When every
+            record is excluded, returns an empty list instead of raising.
 
     Returns:
         A list of at most ``n`` ``BioASQRecord`` instances.
 
     Raises:
         FileNotFoundError: If ``data_dir`` is missing or contains no JSON files.
-        ValueError: If no records remain after filtering.
+        ValueError: If no records remain after filtering (excluding the
+            all-excluded case handled by returning an empty list).
     """
     raw_questions = load_bioasq_questions(data_dir)
 
@@ -196,6 +201,14 @@ def load_bioasq_sample(
 
     if not deduped:
         raise ValueError("No unique BioASQ questions remain after deduplication.")
+
+    if exclude_ids:
+        deduped = [
+            row for row in deduped
+            if str(row.get("id", "")).strip() not in exclude_ids
+        ]
+        if not deduped:
+            return []
 
     rng = random.Random(seed)
     rng.shuffle(deduped)

@@ -20,8 +20,10 @@ deleted once a run finishes cleanly.
 
 Pass ``--append`` to add new conversations to an existing output file instead of
 replacing it. Existing records are preserved, included in summary metrics, and
-not backed up. Interrupted append runs resume the same way as normal runs when
-the configuration matches.
+not backed up. BioASQ IDs already present in the output are excluded from the
+sampling pool so each ``conversation_id`` appears at most once. Interrupted
+append runs resume the same way as normal runs when the configuration matches.
+A warning is emitted when fewer new conversations are written than requested.
 
 Examples:
 
@@ -84,6 +86,7 @@ DEFAULT_VALIDATION_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_VALIDATION_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
 DEFAULT_BACKUP_DIR = Path("spikes/biomedical/backups")
+_CONVERSATION_ID_PREFIX = "bioasq-"
 
 # Bumped whenever the checkpoint payload schema changes in a way that makes
 # older checkpoints unsafe to resume from.
@@ -270,6 +273,29 @@ def _load_resume_state(
     }
 
 
+def _extract_bioasq_ids(conversations: list[dict]) -> set[str]:
+    """Collect BioASQ IDs from conversations already stored in the output file.
+
+    Uses ``conversation_id`` (``bioasq-<id>``) when present, falling back to
+    ``metadata.source.bioasq_id``. Duplicate IDs in the file are collapsed.
+    """
+    ids: set[str] = set()
+    for conversation in conversations:
+        bioasq_id = ""
+        conv_id = conversation.get("conversation_id")
+        if isinstance(conv_id, str) and conv_id.startswith(_CONVERSATION_ID_PREFIX):
+            bioasq_id = conv_id[len(_CONVERSATION_ID_PREFIX) :].strip()
+        if not bioasq_id:
+            metadata = conversation.get("metadata", {})
+            if isinstance(metadata, dict):
+                source = metadata.get("source", {})
+                if isinstance(source, dict):
+                    bioasq_id = str(source.get("bioasq_id", "")).strip()
+        if bioasq_id:
+            ids.add(bioasq_id)
+    return ids
+
+
 def _load_jsonl_conversations(output: Path) -> list[dict]:
     """Read every valid JSON object from *output*, stopping at the first bad line."""
     conversations: list[dict] = []
@@ -417,8 +443,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Append new conversations to an existing output file instead of "
-            "replacing it. Existing records are kept and included in the summary "
-            "metrics. Does not create a backup of the output file."
+            "replacing it. BioASQ IDs already in the output are excluded from "
+            "sampling so conversation IDs stay unique. Existing records are kept "
+            "and included in the summary metrics. Does not create a backup of the "
+            "output file."
         ),
     )
     return parser
@@ -645,19 +673,6 @@ def main() -> None:
     logger.info("Logging to %s", log_path)
 
     logger.info(
-        "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
-        args.num_conversations,
-        args.seed,
-        args.bioasq_dir,
-        args.all_question_types,
-    )
-    sample_kwargs: dict = {"seed": args.seed, "data_dir": args.bioasq_dir}
-    if args.all_question_types:
-        sample_kwargs["allowed_types"] = None
-    records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
-    logger.info("Loaded %d records.", len(records))
-
-    logger.info(
         "Building generation model: model=%s base_url=%s think=%s",
         args.model,
         args.base_url,
@@ -695,6 +710,8 @@ def main() -> None:
     written_count = 0
     file_offset = 0
     file_mode = "w"
+    exclude_bioasq_ids: frozenset[str] = frozenset()
+    existing_conversations: list[dict] = []
 
     if resume_state is not None:
         start_index = resume_state["processed_records"]
@@ -702,45 +719,27 @@ def main() -> None:
         file_offset = resume_state["file_offset"]
         # Drop any records written after the last saved checkpoint (e.g. a crash
         # between writing a line and persisting the checkpoint) so appends never
-        # duplicate or corrupt existing conversations, then rebuild the metrics
-        # totals by replaying the retained records.
+        # duplicate or corrupt existing conversations.
         keep_count = file_offset + written_count
-        existing = _truncate_output_to(args.output, keep_count)
-        written_count = len(existing) - file_offset
-        for replay_index, conversation in enumerate(existing, start=1):
-            metrics.accumulate(
-                conversation,
-                index=replay_index,
-                total=len(records),
-                log_warnings=False,
+        existing_conversations = _truncate_output_to(args.output, keep_count)
+        written_count = len(existing_conversations) - file_offset
+        if file_offset:
+            exclude_bioasq_ids = frozenset(
+                _extract_bioasq_ids(existing_conversations[:file_offset])
             )
         persona_rng.setstate(resume_state["rng_state"])
         file_mode = "a"
-        logger.info(
-            "Resuming from checkpoint %s: %d/%d records already processed, "
-            "%d conversation(s) retained (%d pre-existing, %d from this run).",
-            checkpoint_path,
-            start_index,
-            len(records),
-            len(existing),
-            file_offset,
-            written_count,
-        )
     elif args.append:
         if args.output.is_file():
-            existing = _load_jsonl_conversations(args.output)
-            file_offset = len(existing)
-            for replay_index, conversation in enumerate(existing, start=1):
-                metrics.accumulate(
-                    conversation,
-                    index=replay_index,
-                    total=len(records),
-                    log_warnings=False,
-                )
+            existing_conversations = _load_jsonl_conversations(args.output)
+            file_offset = len(existing_conversations)
+            exclude_bioasq_ids = frozenset(_extract_bioasq_ids(existing_conversations))
             logger.info(
-                "Appending to existing output at %s (%d conversation(s) retained).",
+                "Appending to existing output at %s (%d conversation(s) retained, "
+                "%d unique BioASQ ID(s) excluded from sampling).",
                 args.output,
                 file_offset,
+                len(exclude_bioasq_ids),
             )
         else:
             logger.info(
@@ -759,6 +758,48 @@ def main() -> None:
             )
         # A fresh run must not inherit a stale checkpoint from a previous config.
         checkpoint_path.unlink(missing_ok=True)
+
+    logger.info(
+        "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
+        args.num_conversations,
+        args.seed,
+        args.bioasq_dir,
+        args.all_question_types,
+    )
+    sample_kwargs: dict = {"seed": args.seed, "data_dir": args.bioasq_dir}
+    if args.all_question_types:
+        sample_kwargs["allowed_types"] = None
+    if exclude_bioasq_ids:
+        sample_kwargs["exclude_ids"] = exclude_bioasq_ids
+    records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
+    logger.info("Loaded %d records.", len(records))
+    if args.append and len(records) < args.num_conversations:
+        logger.warning(
+            "Append mode: only %d new BioASQ record(s) available after excluding "
+            "%d existing ID(s); requested %d.",
+            len(records),
+            len(exclude_bioasq_ids),
+            args.num_conversations,
+        )
+
+    for replay_index, conversation in enumerate(existing_conversations, start=1):
+        metrics.accumulate(
+            conversation,
+            index=replay_index,
+            total=len(records),
+            log_warnings=False,
+        )
+    if resume_state is not None:
+        logger.info(
+            "Resuming from checkpoint %s: %d/%d records already processed, "
+            "%d conversation(s) retained (%d pre-existing, %d from this run).",
+            checkpoint_path,
+            start_index,
+            len(records),
+            len(existing_conversations),
+            file_offset,
+            written_count,
+        )
 
     with args.output.open(file_mode, encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
@@ -844,6 +885,13 @@ def main() -> None:
     # The run finished cleanly; drop the checkpoint so the next run with this
     # configuration starts fresh instead of resuming a completed dataset.
     checkpoint_path.unlink(missing_ok=True)
+
+    if args.append and written_count < args.num_conversations:
+        logger.warning(
+            "Append mode: wrote %d new conversation(s), fewer than the requested %d.",
+            written_count,
+            args.num_conversations,
+        )
 
     logger.info(
         "Done. Wrote %d conversations to %s\n"
