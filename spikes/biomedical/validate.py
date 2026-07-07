@@ -3,6 +3,7 @@
 Includes:
 - Persona question-fit validation (LLM-based, soft flag).
 - Intent drift validation for persona-rewritten questions (LLM-based, soft flag).
+- Duplicate user-query validation across conversation turns (LLM-based, soft flag).
 - Exact answer coverage validation for the first agent response (deterministic, with LLM judge fallback).
 - Follow-up answer validation to flag unanswered user queries (LLM-based, soft flag).
 - Follow-up grounding validation with answerability and 1–5 confidence scoring.
@@ -169,6 +170,128 @@ def validate_intent_drift(
             reason,
         )
     return passed, reason
+
+
+_DUPLICATE_QUERY_SYSTEM = """\
+You are a medical conversation quality checker. \
+Determine whether any user queries in a multi-turn conversation are \
+functionally identical — meaning they ask for the same information, \
+would elicit substantively the same answer, or are mere rephrasings \
+of each other.
+
+Minor wording differences or added persona context do NOT make queries distinct \
+if the underlying information need is the same.
+
+Respond with a JSON object and nothing else:
+{"passes": true, "reason": "<brief explanation>"}
+or
+{"passes": false, "reason": "<summary>", "duplicates": [{"turn_ids": [1, 3], "reason": "<why these are functionally identical>"}]}
+"""
+
+_DUPLICATE_QUERY_USER = """\
+## User queries (by turn number)
+{queries}
+
+Are any of these queries functionally identical to another? \
+Answer with a JSON object: {{"passes": true/false, "reason": "...", "duplicates": [...]}}\
+"""
+
+
+def _format_numbered_queries(queries: list[tuple[int, str]]) -> str:
+    lines: list[str] = []
+    for turn_id, text in queries:
+        lines.append(f"Turn {turn_id}: {text.strip()}")
+    return "\n\n".join(lines)
+
+
+def _parse_duplicate_queries_response(
+    raw: str,
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Extract (passes, reason, duplicate_pairs) from the LLM response."""
+    raw_stripped = raw.strip()
+    candidates = [raw_stripped]
+    match = re.search(r"\{.*\}", raw_stripped, re.DOTALL)
+    if match:
+        candidates.append(match.group())
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        passes = bool(data.get("passes", True))
+        reason = str(data.get("reason", "")).strip()
+        duplicates: list[dict[str, Any]] = []
+        raw_dups = data.get("duplicates", [])
+        if isinstance(raw_dups, list):
+            for item in raw_dups:
+                if not isinstance(item, dict):
+                    continue
+                turn_ids = item.get("turn_ids", [])
+                if not isinstance(turn_ids, list) or len(turn_ids) < 2:
+                    continue
+                try:
+                    normalised_ids = [int(turn_id) for turn_id in turn_ids]
+                except (TypeError, ValueError):
+                    continue
+                duplicates.append({
+                    "turn_ids": normalised_ids,
+                    "reason": str(item.get("reason", "")).strip(),
+                })
+        if not passes and not duplicates:
+            passes = False
+        return passes, reason, duplicates
+
+    lower = raw_stripped.lower()
+    if '"passes": false' in lower or "'passes': false" in lower or "passes: false" in lower:
+        return False, raw_stripped[:200], []
+    return True, raw_stripped[:200], []
+
+
+def validate_duplicate_user_queries(
+    queries: list[tuple[int, str]],
+    generator: Generator,
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Check whether any user queries in a conversation are functionally identical.
+
+    This is a *soft* validation: the result is stored as a flag in the
+    conversation metadata but does not cause the item to be discarded.
+
+    Args:
+        queries: ``(turn_id, query_text)`` pairs for each user turn, in order.
+        generator: LLM generator conforming to the ``Generator`` protocol.
+
+    Returns:
+        A tuple ``(passed, reason, duplicate_pairs)`` where ``passed`` is
+        ``True`` when no functional duplicates were found, ``reason`` is a
+        short summary, and ``duplicate_pairs`` lists any flagged turn pairs.
+    """
+    if len(queries) < 2:
+        return True, "only one user query", []
+
+    prompt = _DUPLICATE_QUERY_USER.format(
+        queries=_format_numbered_queries(queries),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_DUPLICATE_QUERY_SYSTEM)
+        passed, reason, duplicates = _parse_duplicate_queries_response(raw)
+    except Exception:
+        logger.warning(
+            "Duplicate user-query validation failed (LLM error); assuming no duplicates.",
+            exc_info=True,
+        )
+        return True, "validation skipped due to LLM error", []
+
+    if not passed:
+        logger.info(
+            "Duplicate user queries flagged.\n  Pairs: %s\n  Reason: %s",
+            duplicates,
+            reason,
+        )
+    return passed, reason, duplicates
 
 
 def flatten_exact_answer(exact_answer: Any) -> list[list[str]]:

@@ -447,6 +447,7 @@ class RunMetrics:
 
     intent_drift_flagged_count: int = 0
     coverage_flagged_count: int = 0
+    duplicate_user_query_flagged_count: int = 0
     followup_unanswered_count: int = 0
     followup_fallback_count: int = 0
     abstract_context_count: int = 0
@@ -525,6 +526,17 @@ class RunMetrics:
                     metadata["exact_answer_coverage_flag"].get("reason"),
                 )
 
+        if metadata.get("duplicate_user_query_flag", {}).get("flagged"):
+            self.duplicate_user_query_flagged_count += 1
+            if log_warnings:
+                logger.warning(
+                    "Duplicate user queries flagged for conversation %d (%s): %s",
+                    index,
+                    bioasq_id,
+                    metadata["duplicate_user_query_flag"].get("pairs")
+                    or metadata["duplicate_user_query_flag"].get("reason"),
+                )
+
         if unanswered_meta.get("flagged"):
             self.followup_unanswered_count += 1
             if log_warnings:
@@ -599,10 +611,14 @@ def _build_dataset_summary(
         ),
         "intent_drift_rate": _rate(metrics.intent_drift_flagged_count, conversations_written),
         "coverage_flag_rate": _rate(metrics.coverage_flagged_count, conversations_written),
+        "duplicate_user_query_rate": _rate(
+            metrics.duplicate_user_query_flagged_count, conversations_written
+        ),
         "persona_distribution": dict(sorted(metrics.persona_distribution.items())),
         "counts": {
             "intent_drift_flagged": metrics.intent_drift_flagged_count,
             "coverage_flagged": metrics.coverage_flagged_count,
+            "duplicate_user_query_flagged": metrics.duplicate_user_query_flagged_count,
             "conversations_with_fallback_followups": metrics.followup_fallback_count,
             "unanswered_followup_turns": metrics.total_unanswered_followup_turns,
             "followup_turn_slots": metrics.total_followup_slots,
@@ -838,6 +854,7 @@ def main() -> None:
         "  quality flags:\n"
         "    intent drift:          %d\n"
         "    exact answers not covered: %d\n"
+        "    duplicate user queries:  %d\n"
         "    follow-up unanswered:  %d\n"
         "    fallback follow-ups:   %d\n"
         "  summary rates:\n"
@@ -845,6 +862,7 @@ def main() -> None:
         "    unanswered_rate:       %s\n"
         "    intent_drift_rate:     %s\n"
         "    coverage_flag_rate:    %s\n"
+        "    duplicate_user_query_rate: %s\n"
         "  persona_distribution:\n%s"
         "  aggregate metrics:\n"
         "    mean grounding confidence: %s\n"
@@ -856,12 +874,14 @@ def main() -> None:
         metrics.snippet_context_count,
         metrics.intent_drift_flagged_count,
         metrics.coverage_flagged_count,
+        metrics.duplicate_user_query_flagged_count,
         metrics.followup_unanswered_count,
         metrics.followup_fallback_count,
         summary["fallback_rate"],
         summary["unanswered_rate"],
         summary["intent_drift_rate"],
         summary["coverage_flag_rate"],
+        summary["duplicate_user_query_rate"],
         "".join(
             f"    {key}: {count}\n"
             for key, count in summary["persona_distribution"].items()

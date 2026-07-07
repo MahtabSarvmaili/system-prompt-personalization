@@ -32,6 +32,7 @@ try:
     from spikes.biomedical.persona import MedicalPersona
     from spikes.biomedical.pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from spikes.biomedical.validate import (
+        validate_duplicate_user_queries,
         validate_exact_answer_coverage,
         validate_followup_answer,
         validate_followup_grounding,
@@ -42,6 +43,7 @@ except ModuleNotFoundError:
     from persona import MedicalPersona
     from pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from validate import (
+        validate_duplicate_user_queries,
         validate_exact_answer_coverage,
         validate_followup_answer,
         validate_followup_grounding,
@@ -1209,6 +1211,14 @@ def build_conversation(
         for turn_id, confidence in enumerate(followup_grounding_confidences, start=2)
     ]
 
+    user_queries = [(1, rewritten)] + [
+        (turn_id, fq) for turn_id, fq in enumerate(followup_questions, start=2)
+    ]
+    duplicate_passed, duplicate_reason, duplicate_pairs = validate_duplicate_user_queries(
+        user_queries,
+        validator,
+    )
+
     return {
         "conversation_id": conversation_id,
         "turns": turns,
@@ -1233,6 +1243,11 @@ def build_conversation(
                 "reason": coverage_reason,
                 "missing": missing_groups,
                 **coverage_details,
+            },
+            "duplicate_user_query_flag": {
+                "flagged": not duplicate_passed,
+                "reason": duplicate_reason,
+                "pairs": duplicate_pairs,
             },
             "followup_context_source": followup_context_source,
             "followup_context_count": len(followup_contexts),
