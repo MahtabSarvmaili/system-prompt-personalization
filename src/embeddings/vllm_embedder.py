@@ -12,7 +12,7 @@ from embeddings.base_embedder import BaseEmbedder
 
 _DEFAULT_BASE_URL = "http://localhost:8001"
 _DEFAULT_MODEL = "Qwen/Qwen3-Embedding-0.6B"
-_DEFAULT_TIMEOUT = 300.0
+_DEFAULT_TIMEOUT = 600.0
 
 
 class _VllmEmbeddings(Embeddings):
