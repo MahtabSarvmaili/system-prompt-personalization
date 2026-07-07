@@ -18,6 +18,11 @@ current run; otherwise a fresh run starts and existing outputs are backed up.
 Pass ``--no-resume`` to force regeneration from the beginning. The checkpoint is
 deleted once a run finishes cleanly.
 
+Pass ``--append`` to add new conversations to an existing output file instead of
+replacing it. Existing records are preserved, included in summary metrics, and
+not backed up. Interrupted append runs resume the same way as normal runs when
+the configuration matches.
+
 Examples:
 
     PYTHONPATH=src:. python spikes/biomedical/build_dataset.py
@@ -30,6 +35,12 @@ Examples:
         --base-url http://0.0.0.0:8000 \\
         --validation-model Qwen/Qwen3.5-4B \\
         --validation-base-url http://0.0.0.0:8001
+
+    # Append a new batch to an existing dataset instead of replacing it:
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --append \\
+        --num-conversations 10 \\
+        --seed 99
 """
 
 from __future__ import annotations
@@ -148,6 +159,7 @@ def _run_fingerprint(
         "validation_base_url": validation_base_url,
         "think": bool(args.think),
         "validation_think": bool(validation_think),
+        "append": bool(args.append),
     }
 
 
@@ -173,6 +185,7 @@ def _save_checkpoint(
     processed_records: int,
     written_count: int,
     rng_state: tuple,
+    file_offset: int = 0,
 ) -> None:
     """Atomically persist resume state (temp file + os.replace) so a crash mid-write
     can never leave a half-written checkpoint."""
@@ -181,6 +194,7 @@ def _save_checkpoint(
         "fingerprint": fingerprint,
         "processed_records": processed_records,
         "written_count": written_count,
+        "file_offset": file_offset,
         "rng_state": _encode_rng_state(rng_state),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -251,8 +265,24 @@ def _load_resume_state(
     return {
         "processed_records": int(data.get("processed_records", 0)),
         "written_count": int(data.get("written_count", 0)),
+        "file_offset": int(data.get("file_offset", 0)),
         "rng_state": rng_state,
     }
+
+
+def _load_jsonl_conversations(output: Path) -> list[dict]:
+    """Read every valid JSON object from *output*, stopping at the first bad line."""
+    conversations: list[dict] = []
+    with output.open(encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                conversations.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                break
+    return conversations
 
 
 def _truncate_output_to(output: Path, written_count: int) -> list[dict]:
@@ -379,6 +409,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Ignore any existing checkpoint and regenerate from the beginning. "
             "By default an interrupted run with a matching configuration resumes "
             "from where it left off."
+        ),
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        default=False,
+        help=(
+            "Append new conversations to an existing output file instead of "
+            "replacing it. Existing records are kept and included in the summary "
+            "metrics. Does not create a backup of the output file."
         ),
     )
     return parser
@@ -637,17 +677,20 @@ def main() -> None:
     metrics = RunMetrics()
     start_index = 0
     written_count = 0
+    file_offset = 0
     file_mode = "w"
 
     if resume_state is not None:
         start_index = resume_state["processed_records"]
         written_count = resume_state["written_count"]
+        file_offset = resume_state["file_offset"]
         # Drop any records written after the last saved checkpoint (e.g. a crash
         # between writing a line and persisting the checkpoint) so appends never
         # duplicate or corrupt existing conversations, then rebuild the metrics
         # totals by replaying the retained records.
-        existing = _truncate_output_to(args.output, written_count)
-        written_count = len(existing)
+        keep_count = file_offset + written_count
+        existing = _truncate_output_to(args.output, keep_count)
+        written_count = len(existing) - file_offset
         for replay_index, conversation in enumerate(existing, start=1):
             metrics.accumulate(
                 conversation,
@@ -659,12 +702,37 @@ def main() -> None:
         file_mode = "a"
         logger.info(
             "Resuming from checkpoint %s: %d/%d records already processed, "
-            "%d conversation(s) retained.",
+            "%d conversation(s) retained (%d pre-existing, %d from this run).",
             checkpoint_path,
             start_index,
             len(records),
+            len(existing),
+            file_offset,
             written_count,
         )
+    elif args.append:
+        if args.output.is_file():
+            existing = _load_jsonl_conversations(args.output)
+            file_offset = len(existing)
+            for replay_index, conversation in enumerate(existing, start=1):
+                metrics.accumulate(
+                    conversation,
+                    index=replay_index,
+                    total=len(records),
+                    log_warnings=False,
+                )
+            logger.info(
+                "Appending to existing output at %s (%d conversation(s) retained).",
+                args.output,
+                file_offset,
+            )
+        else:
+            logger.info(
+                "Append mode enabled; output file %s does not exist yet, creating it.",
+                args.output,
+            )
+        file_mode = "a"
+        checkpoint_path.unlink(missing_ok=True)
     else:
         backed_up = _backup_existing_outputs(args.output, DEFAULT_BACKUP_DIR)
         if not backed_up:
@@ -713,6 +781,7 @@ def main() -> None:
                     processed_records=i,
                     written_count=written_count,
                     rng_state=persona_rng.getstate(),
+                    file_offset=file_offset,
                 )
                 continue
 
@@ -738,6 +807,7 @@ def main() -> None:
                 processed_records=i,
                 written_count=written_count,
                 rng_state=persona_rng.getstate(),
+                file_offset=file_offset,
             )
 
     written = sum(1 for _ in args.output.open(encoding="utf-8"))
