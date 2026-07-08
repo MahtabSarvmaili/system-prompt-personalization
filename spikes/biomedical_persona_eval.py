@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,7 @@ try:
         build_emg_from_history,
         build_mem0g_from_history,
     )
+    from spikes.pairwise_judge import build_pairwise_summary, pairwise_judge_answers
     from spikes.persona_extractor import Generator, build_profile_from_history
     from spikes.rubric_judge import rubric_judge_answers
     from spikes.system_prompt_generator import (
@@ -75,6 +77,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         build_emg_from_history,
         build_mem0g_from_history,
     )
+    from pairwise_judge import build_pairwise_summary, pairwise_judge_answers  # type: ignore
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
     from rubric_judge import rubric_judge_answers  # type: ignore
     from system_prompt_generator import (  # type: ignore
@@ -534,11 +537,24 @@ def build_conversation_result(
     turn_similarities: list[dict[str, Any]],
     judge_rankings: list[dict[str, Any]],
     run_config: dict[str, Any],
+    pairwise_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON-serializable result record for a single conversation."""
     context_counts = {
         turn["turn_id"]: len(turn.get("contexts", [])) for turn in history
     }
+
+    judge_mode = run_config.get("judge_mode", "both")
+    run_rubric = judge_mode in ("both", "rubric-only")
+    run_pairwise = judge_mode in ("both", "pairwise-only")
+
+    evaluation: dict[str, Any] = {}
+    if run_rubric:
+        evaluation["method_averages"] = compute_method_average_scores(turn_similarities)
+        evaluation["turns"] = _build_evaluation_turns(turn_similarities, judge_rankings)
+    if run_pairwise and pairwise_data is not None:
+        evaluation["pairwise"] = build_pairwise_summary(pairwise_data)
+
     return {
         "config": {**run_config, "conversation_index": conversation_index},
         "conversation": {
@@ -563,10 +579,7 @@ def build_conversation_result(
             "mem0g_evidence": format_mem0g_evidence(mem0g_persona),
         },
         "system_prompts": system_prompts,
-        "evaluation": {
-            "method_averages": compute_method_average_scores(turn_similarities),
-            "turns": _build_evaluation_turns(turn_similarities, judge_rankings),
-        },
+        "evaluation": evaluation,
     }
 
 
@@ -701,6 +714,8 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "judge_think": judge_think,
         "temperature": TEMPERATURE,
         "mode": mode,
+        "judge_mode": args.judge_mode,
+        "pairwise_swap": not args.no_pairwise_swap,
     }
 
 
@@ -834,22 +849,49 @@ def run_conversation(
     if isinstance(jsonl_persona, dict) and jsonl_persona:
         judge_user_profile = format_jsonl_persona_as_user_profile(jsonl_persona)
 
-    logger.info(
-        "  Running rubric judge (%d candidates x %d dimensions x %d turns)...",
-        len(system_prompts),
-        10,
-        len(history),
-    )
-    judge_rankings = rubric_judge_answers(
-        reference_answers,
-        generated_answers,
-        system_prompts,
-        history,
-        judge,
-        user_profile=judge_user_profile,
-    )
-    if judge_rankings:
-        turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
+    judge_mode = run_config.get("judge_mode", "both")
+    run_rubric = judge_mode in ("both", "rubric-only")
+    run_pairwise = judge_mode in ("both", "pairwise-only")
+
+    judge_rankings: list[dict[str, Any]] = []
+    pairwise_data: dict[str, Any] | None = None
+
+    if run_rubric:
+        logger.info(
+            "  Running rubric judge (%d candidates × %d dimensions × %d turns)...",
+            len(system_prompts),
+            10,
+            len(history),
+        )
+        judge_rankings = rubric_judge_answers(
+            reference_answers,
+            generated_answers,
+            system_prompts,
+            history,
+            judge,
+            user_profile=judge_user_profile,
+        )
+        if judge_rankings:
+            turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
+
+    if run_pairwise:
+        swap = run_config.get("pairwise_swap", True)
+        n_pairs = math.comb(len(system_prompts), 2)
+        logger.info(
+            "  Running pairwise judge (%d pairs × %d orderings × %d turns = %d calls)...",
+            n_pairs,
+            2 if swap else 1,
+            len(history),
+            n_pairs * (2 if swap else 1) * len(history),
+        )
+        pairwise_data = pairwise_judge_answers(
+            reference_answers,
+            generated_answers,
+            history,
+            judge,
+            user_profile=judge_user_profile,
+            swap=swap,
+        )
 
     return build_conversation_result(
         conversation=conversation,
@@ -863,6 +905,7 @@ def run_conversation(
         turn_similarities=turn_similarities,
         judge_rankings=judge_rankings,
         run_config=run_config,
+        pairwise_data=pairwise_data,
     )
 
 
@@ -941,6 +984,30 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Enable chain-of-thought for the judge model. "
             "Defaults to --think when not set."
+        ),
+    )
+    parser.add_argument(
+        "--judge-mode",
+        choices=["both", "rubric-only", "pairwise-only"],
+        default="both",
+        help=(
+            "Which judge(s) to run during evaluation (default: both). "
+            "'both' runs the rubric judge and the pairwise judge. "
+            "'rubric-only' runs only the rubric judge (100 calls/turn for k=10). "
+            "'pairwise-only' runs only the pairwise judge and skips per-dimension "
+            "scoring (90 calls/turn for k=10 with swap, 45 without)."
+        ),
+    )
+    parser.add_argument(
+        "--no-pairwise-swap",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable position-swapping in the pairwise judge. By default, each pair "
+            "is compared in both orderings (A vs B and B vs A) so that disagreements "
+            "are recorded as ties, fully controlling for positional bias. This flag "
+            "halves the pairwise call count (45 vs 90 per turn for k=10) at the cost "
+            "of leaving positional bias uncontrolled."
         ),
     )
     mode_group = parser.add_mutually_exclusive_group()
