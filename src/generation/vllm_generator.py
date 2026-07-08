@@ -123,3 +123,23 @@ def _is_thinking_error(exc: Exception) -> bool:
         kw in msg
         for kw in ("chat_template_kwargs", "enable_thinking", "thinking", "unsupported")
     )
+
+
+def _is_context_length_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        kw in msg
+        for kw in (
+            "exceed_context_size_error",
+            "available context size",
+            "exceeds the available context size",
+            "maximum context length",
+            "context_length_exceeded",
+            "context length exceeded",
+            "input too long",
+            "exceeds the model",
+            "exceeds model",
+            "token limit",
+            "too many tokens",
+        )
+    )

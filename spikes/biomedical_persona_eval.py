@@ -48,7 +48,7 @@ if _src_path not in sys.path:
     sys.path.insert(0, _src_path)
 
 from generation.prompt_builder import build_personalized_prompt
-from generation.vllm_generator import VllmGenerator
+from generation.vllm_generator import VllmGenerator, _is_context_length_error
 from langchain_core.documents import Document
 
 try:
@@ -538,6 +538,7 @@ def build_conversation_result(
     judge_rankings: list[dict[str, Any]],
     run_config: dict[str, Any],
     pairwise_data: dict[str, Any] | None = None,
+    trimmed_turns: int = 0,
 ) -> dict[str, Any]:
     """Build the JSON-serializable result record for a single conversation."""
     context_counts = {
@@ -559,6 +560,7 @@ def build_conversation_result(
         "config": {**run_config, "conversation_index": conversation_index},
         "conversation": {
             "id": conversation["conversation_id"],
+            "trimmed_turns": trimmed_turns,
             "turns": [
                 {
                     "turn_id": turn["turn_id"],
@@ -778,6 +780,7 @@ def run_conversation(
         system_prompts = gen_data["system_prompts"]
         generated_answers = gen_data["generated_answers"]
         reference_answers = gen_data["reference_answers"]
+        trimmed_turns: int = gen_data.get("trimmed_turns", 0)
     else:
         logger.info(
             "Processing conversation index=%d id=%s",
@@ -785,35 +788,66 @@ def run_conversation(
             conversation_id,
         )
 
-        history = to_extractor_history(conversation)
-        if not history:
+        full_history = to_extractor_history(conversation)
+        if not full_history:
             raise ValueError(
                 f"Conversation index={conversation_index} (id={conversation_id}) "
                 "produced no extractable turns."
             )
 
-        logger.info("  Generating personas (%d turns)...", len(history))
-        structured_persona = build_profile_from_history(history, generator).to_dict()
-        freeform_persona = build_persona_from_history(history, generator).markdown
-        emg_persona = build_emg_from_history(history, generator).to_dict()
-        mem0g_persona = build_mem0g_from_history(history, generator).to_dict()
+        trimmed_turns = 0
+        while True:
+            if trimmed_turns >= len(full_history):
+                raise RuntimeError(
+                    f"Conversation index={conversation_index} (id={conversation_id}) "
+                    "context length exceeded even after trimming all turns."
+                )
 
-        logger.info("  Building system prompts...")
-        system_prompts = build_system_prompts(
-            structured_persona,
-            freeform_persona,
-            emg_persona,
-            mem0g_persona,
-            history,
-            generator,
-        )
+            history = full_history[: len(full_history) - trimmed_turns]
 
-        logger.info(
-            "  Generating answers for %d system prompts x %d turns...",
-            len(system_prompts),
-            len(history),
-        )
-        generated_answers = generate_answers(history, system_prompts, generator)
+            try:
+                logger.info(
+                    "  Generating personas (%d turns, trimmed_turns=%d)...",
+                    len(history),
+                    trimmed_turns,
+                )
+                structured_persona = build_profile_from_history(history, generator).to_dict()
+                freeform_persona = build_persona_from_history(history, generator).markdown
+                emg_persona = build_emg_from_history(history, generator).to_dict()
+                mem0g_persona = build_mem0g_from_history(history, generator).to_dict()
+
+                logger.info("  Building system prompts...")
+                system_prompts = build_system_prompts(
+                    structured_persona,
+                    freeform_persona,
+                    emg_persona,
+                    mem0g_persona,
+                    history,
+                    generator,
+                )
+
+                logger.info(
+                    "  Generating answers for %d system prompts x %d turns...",
+                    len(system_prompts),
+                    len(history),
+                )
+                generated_answers = generate_answers(history, system_prompts, generator)
+
+            except Exception as exc:
+                if not _is_context_length_error(exc):
+                    raise
+                trimmed_turns += 1
+                logger.warning(
+                    "Conversation index=%d id=%s: context length exceeded "
+                    "(trimmed_turns now %d); retrying. Error: %s",
+                    conversation_index,
+                    conversation_id,
+                    trimmed_turns,
+                    exc,
+                )
+                continue
+
+            break
 
         reference_answers = build_reference_answers(history)
 
@@ -830,9 +864,14 @@ def run_conversation(
                 "system_prompts": system_prompts,
                 "generated_answers": generated_answers,
                 "reference_answers": reference_answers,
+                "trimmed_turns": trimmed_turns,
             },
         )
-        logger.info("  Generation data cached to %s", cache_path)
+        logger.info(
+            "  Generation data cached to %s (trimmed_turns=%d)",
+            cache_path,
+            trimmed_turns,
+        )
 
     if mode == "generate_only":
         return None
@@ -906,6 +945,7 @@ def run_conversation(
         judge_rankings=judge_rankings,
         run_config=run_config,
         pairwise_data=pairwise_data,
+        trimmed_turns=trimmed_turns,
     )
 
 
