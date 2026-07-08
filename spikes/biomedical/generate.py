@@ -1245,7 +1245,7 @@ def build_conversation(
                 **coverage_details,
             },
             "duplicate_user_query_flag": {
-                "flagged": not duplicate_passed,
+                "flagged": duplicate_passed,
                 "reason": duplicate_reason,
                 "pairs": duplicate_pairs,
             },

@@ -266,7 +266,7 @@ def validate_duplicate_user_queries(
 
     Returns:
         A tuple ``(passed, reason, duplicate_pairs)`` where ``passed`` is
-        ``True`` when no functional duplicates were found, ``reason`` is a
+        ``True`` when functional duplicates were found, ``reason`` is a
         short summary, and ``duplicate_pairs`` lists any flagged turn pairs.
     """
     if len(queries) < 2:
@@ -285,7 +285,7 @@ def validate_duplicate_user_queries(
         )
         return True, "validation skipped due to LLM error", []
 
-    if not passed:
+    if passed:
         logger.info(
             "Duplicate user queries flagged.\n  Pairs: %s\n  Reason: %s",
             duplicates,
