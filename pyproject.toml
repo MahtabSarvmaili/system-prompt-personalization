@@ -25,6 +25,11 @@ dependencies = [
     "huggingface-hub>=1.14.0",
 ]
 
+[project.optional-dependencies]
+spikes = [
+    "llm-verifier>=0.1.0",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = [
     "src/core",

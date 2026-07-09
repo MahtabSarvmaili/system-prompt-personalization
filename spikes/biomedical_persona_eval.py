@@ -40,6 +40,18 @@ Examples:
         --evaluate-only --judge-mode rubric-only \\
         --dump-judge-queries
 
+    # Evaluate with LLM-as-a-Verifier instead of the JSON rubric judge:
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --evaluate-only --judge-mode rubric-only \\
+        --judge-backend verifier \\
+        --conversation-start 1
+
+    # Verifier tournament ranking (no per-dimension breakdown):
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --evaluate-only --judge-mode rubric-only \\
+        --judge-backend verifier --verifier-mode rank \\
+        --conversation-start 1
+
     # Fill in spikes/results/biomedical_eval/dump/responses/... manually, then:
 
     # Step 3 — load the filled responses and produce a results JSON:
@@ -78,6 +90,7 @@ try:
     from spikes.pairwise_judge import build_pairwise_summary, pairwise_judge_answers
     from spikes.persona_extractor import Generator, build_profile_from_history
     from spikes.rubric_judge import _DIMENSIONS, rubric_judge_answers
+    from spikes.verifier_judge import VerifierConfig, verifier_judge_answers
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
         misleading_system_prompt,
@@ -97,6 +110,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     from pairwise_judge import build_pairwise_summary, pairwise_judge_answers  # type: ignore
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
     from rubric_judge import _DIMENSIONS, rubric_judge_answers  # type: ignore
+    from verifier_judge import VerifierConfig, verifier_judge_answers  # type: ignore
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
         misleading_system_prompt,
@@ -119,6 +133,7 @@ RESULTS_DIR = Path("spikes/results/biomedical_eval")
 CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
 CHECKPOINT_FILE = RESULTS_DIR / "checkpoint.json"
 DEFAULT_JUDGE_IO_DIR = RESULTS_DIR / "dump"
+VERIFIER_CACHE_DIR = RESULTS_DIR / "verifier_cache"
 TEMPERATURE = 0.0
 
 
@@ -964,6 +979,11 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "temperature": TEMPERATURE,
         "mode": mode,
         "judge_mode": args.judge_mode,
+        "judge_backend": args.judge_backend,
+        "verifier_mode": args.verifier_mode,
+        "verifier_n_evaluations": args.verifier_n_evaluations,
+        "verifier_pivots": args.verifier_pivots,
+        "verifier_max_workers": args.verifier_max_workers,
         "pairwise_swap": not args.no_pairwise_swap,
     }
 
@@ -1143,6 +1163,16 @@ def run_conversation(
     run_pairwise = judge_mode in ("both", "pairwise-only")
     swap = run_config.get("pairwise_swap", True)
 
+    if (
+        run_rubric
+        and run_config.get("judge_backend", "rubric") == "verifier"
+        and (dump_dir is not None or load_dir is not None)
+    ):
+        raise ValueError(
+            "--dump-judge-queries and --load-judge-responses are only "
+            "supported with --judge-backend rubric."
+        )
+
     judge_rankings: list[dict[str, Any]] = []
     pairwise_data: dict[str, Any] | None = None
 
@@ -1185,20 +1215,46 @@ def run_conversation(
             effective_judge = LoadingGenerator(entries, prompts_dir, responses_dir)
 
     if run_rubric:
-        logger.info(
-            "  Running rubric judge (%d candidates × %d dimensions × %d turns)...",
-            len(system_prompts),
-            10,
-            len(history),
-        )
-        judge_rankings = rubric_judge_answers(
-            reference_answers,
-            generated_answers,
-            system_prompts,
-            history,
-            effective_judge,
-            user_profile=judge_user_profile,
-        )
+        judge_backend = run_config.get("judge_backend", "rubric")
+        if judge_backend == "verifier":
+            logger.info(
+                "  Running verifier judge (%d candidates × %s × %d turns)...",
+                len(system_prompts),
+                "tournament" if run_config.get("verifier_mode") == "rank" else "10 dimensions",
+                len(history),
+            )
+            verifier_config = VerifierConfig(
+                judge_base_url=run_config["judge_base_url"],
+                judge_model=run_config["judge_model"],
+                mode=run_config.get("verifier_mode", "absolute"),
+                n_evaluations=run_config.get("verifier_n_evaluations", 1),
+                pivots=run_config.get("verifier_pivots", 2),
+                max_workers=run_config.get("verifier_max_workers", 8),
+                cache_dir=VERIFIER_CACHE_DIR,
+            )
+            judge_rankings = verifier_judge_answers(
+                reference_answers,
+                generated_answers,
+                system_prompts,
+                history,
+                verifier_config,
+                user_profile=judge_user_profile,
+            )
+        else:
+            logger.info(
+                "  Running rubric judge (%d candidates × %d dimensions × %d turns)...",
+                len(system_prompts),
+                10,
+                len(history),
+            )
+            judge_rankings = rubric_judge_answers(
+                reference_answers,
+                generated_answers,
+                system_prompts,
+                history,
+                effective_judge,
+                user_profile=judge_user_profile,
+            )
         if judge_rankings:
             turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
 
@@ -1315,6 +1371,55 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--judge-backend",
+        choices=["rubric", "verifier"],
+        default="rubric",
+        help=(
+            "Scoring backend for rubric-mode evaluation (default: rubric). "
+            "'rubric' uses the JSON per-dimension rubric judge. "
+            "'verifier' uses LLM-as-a-Verifier logprob-based scoring "
+            "(requires llm-verifier and a judge server with logprobs)."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-mode",
+        choices=["absolute", "rank"],
+        default="absolute",
+        help=(
+            "Verifier scoring strategy when --judge-backend verifier "
+            "(default: absolute). 'absolute' scores each candidate on all "
+            "rubric dimensions (schema-compatible with rubric judge). "
+            "'rank' runs a pivot tournament per turn (ranking only)."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-n-evaluations",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Repeated LAaV evaluations per comparison when using the verifier "
+            "backend (default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-pivots",
+        type=int,
+        default=2,
+        metavar="K",
+        help=(
+            "Number of pivot candidates in verifier rank mode "
+            "(default: 2). Ignored in absolute mode."
+        ),
+    )
+    parser.add_argument(
+        "--verifier-max-workers",
+        type=int,
+        default=8,
+        metavar="N",
+        help="Concurrent verifier API calls (default: 8).",
+    )
+    parser.add_argument(
         "--judge-mode",
         choices=["both", "rubric-only", "pairwise-only"],
         default="both",
@@ -1417,9 +1522,22 @@ def main() -> None:
         )
 
     # Skip creating a real judge when a DumpingGenerator or LoadingGenerator
-    # will be used in its place.
+    # will be used in its place, or when the verifier backend handles rubric
+    # scoring directly.
     judge: VllmGenerator | None = None
-    if mode != "generate_only" and dump_dir is None and load_dir is None:
+    needs_vllm_judge = (
+        mode != "generate_only"
+        and dump_dir is None
+        and load_dir is None
+        and (
+            run_config.get("judge_mode") in ("both", "pairwise-only")
+            or (
+                run_config.get("judge_mode") in ("both", "rubric-only")
+                and run_config.get("judge_backend", "rubric") == "rubric"
+            )
+        )
+    )
+    if needs_vllm_judge:
         judge = VllmGenerator(
             run_config["judge_model"],
             base_url=run_config["judge_base_url"],
