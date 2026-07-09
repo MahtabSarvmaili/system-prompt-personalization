@@ -30,11 +30,28 @@ Examples:
         --conversation-start 0 --conversation-end 9 \\
         --judge-model NousResearch/Hermes-4-14B \\
         --judge-base-url http://0.0.0.0:8080
+
+    # Step 1 — cache generation data without running the judge:
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --generate-only
+
+    # Step 2 — dump all rubric judge prompts to files (no LLM calls made):
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --evaluate-only --judge-mode rubric-only \\
+        --dump-judge-queries
+
+    # Fill in spikes/results/biomedical_eval/dump/responses/... manually, then:
+
+    # Step 3 — load the filled responses and produce a results JSON:
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --evaluate-only --judge-mode rubric-only \\
+        --load-judge-responses
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import logging
 import math
@@ -60,7 +77,7 @@ try:
     )
     from spikes.pairwise_judge import build_pairwise_summary, pairwise_judge_answers
     from spikes.persona_extractor import Generator, build_profile_from_history
-    from spikes.rubric_judge import rubric_judge_answers
+    from spikes.rubric_judge import _DIMENSIONS, rubric_judge_answers
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
         misleading_system_prompt,
@@ -79,7 +96,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     )
     from pairwise_judge import build_pairwise_summary, pairwise_judge_answers  # type: ignore
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
-    from rubric_judge import rubric_judge_answers  # type: ignore
+    from rubric_judge import _DIMENSIONS, rubric_judge_answers  # type: ignore
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
         misleading_system_prompt,
@@ -101,6 +118,7 @@ ANSWER_WINDOW = 3
 RESULTS_DIR = Path("spikes/results/biomedical_eval")
 CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
 CHECKPOINT_FILE = RESULTS_DIR / "checkpoint.json"
+DEFAULT_JUDGE_IO_DIR = RESULTS_DIR / "dump"
 TEMPERATURE = 0.0
 
 
@@ -689,6 +707,235 @@ def write_result(
 
 
 # ---------------------------------------------------------------------------
+# Judge query dump / load
+# ---------------------------------------------------------------------------
+
+_RUBRIC_PLACEHOLDER = '{"reasoning": "Manual evaluation pending.", "score": null}'
+_PAIRWISE_PLACEHOLDER = (
+    '{"winner": "tie", "margin": "slight", "reasoning": "Manual evaluation pending."}'
+)
+
+
+def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
+    """Build the per-conversation directory name used in dump/load path trees."""
+    model_slug = run_config["model"].replace("/", "_").replace(":", "_")
+    think_suffix = "_think" if run_config.get("think") else ""
+    return f"conv_{conversation_index}_{model_slug}{think_suffix}"
+
+
+def _build_rubric_entries(
+    reference_answers: list[dict[str, Any]],
+    prompt_names: list[str],
+    conv_prefix: str,
+    prompts_dir: Path,
+) -> list[tuple[Path, dict[str, str]]]:
+    """Return one (path, metadata) entry per rubric judge generate() call.
+
+    Iteration order mirrors rubric_judge.rubric_judge_answers:
+      reference_answers × prompt_names × _DIMENSIONS.keys()
+    """
+    entries: list[tuple[Path, dict[str, str]]] = []
+    for ref in reference_answers:
+        turn_label = f"turn_{int(ref['turn_id']):02d}"
+        for prompt_name in prompt_names:
+            for dim in _DIMENSIONS:
+                path = (
+                    prompts_dir
+                    / conv_prefix
+                    / turn_label
+                    / "rubric"
+                    / prompt_name
+                    / f"{dim}.txt"
+                )
+                entries.append((path, {
+                    "judge_type": "rubric",
+                    "conversation": conv_prefix,
+                    "turn": turn_label,
+                    "method": prompt_name,
+                    "dimension": dim,
+                }))
+    return entries
+
+
+def _build_pairwise_entries(
+    reference_answers: list[dict[str, Any]],
+    prompt_names: list[str],
+    swap: bool,
+    conv_prefix: str,
+    prompts_dir: Path,
+) -> list[tuple[Path, dict[str, str]]]:
+    """Return one (path, metadata) entry per pairwise judge generate() call.
+
+    Iteration order mirrors pairwise_judge.pairwise_judge_answers:
+      reference_answers × combinations(prompt_names, 2) × [AB, (BA if swap)]
+
+    For the AB call the file is ``{name_a}_vs_{name_b}.txt``.
+    For the BA call (response_b presented as "A") the file is
+    ``{name_b}_vs_{name_a}.txt``, so the first name is always "Response A".
+    """
+    entries: list[tuple[Path, dict[str, str]]] = []
+    pairs = list(itertools.combinations(prompt_names, 2))
+    for ref in reference_answers:
+        turn_label = f"turn_{int(ref['turn_id']):02d}"
+        for name_a, name_b in pairs:
+            ab_path = (
+                prompts_dir
+                / conv_prefix
+                / turn_label
+                / "pairwise"
+                / f"{name_a}_vs_{name_b}.txt"
+            )
+            entries.append((ab_path, {
+                "judge_type": "pairwise",
+                "conversation": conv_prefix,
+                "turn": turn_label,
+                "response_A": name_a,
+                "response_B": name_b,
+                "ordering": "AB",
+            }))
+            if swap:
+                ba_path = (
+                    prompts_dir
+                    / conv_prefix
+                    / turn_label
+                    / "pairwise"
+                    / f"{name_b}_vs_{name_a}.txt"
+                )
+                entries.append((ba_path, {
+                    "judge_type": "pairwise",
+                    "conversation": conv_prefix,
+                    "turn": turn_label,
+                    "response_A": name_b,
+                    "response_B": name_a,
+                    "ordering": "BA",
+                }))
+    return entries
+
+
+def _format_prompt_file(
+    system_prompt: str | None,
+    user_prompt: str,
+    metadata: dict[str, str],
+) -> str:
+    """Format a prompt file: metadata header then the combined system+user prompt."""
+    lines = [f"# {k}: {v}" for k, v in metadata.items()]
+    if metadata.get("judge_type") == "pairwise":
+        lines.append(
+            '# note: paste the JSON response '
+            '{"winner": "A"|"B"|"tie", "margin": "clear"|"slight", "reasoning": "..."}'
+            " into the corresponding responses/ file"
+        )
+    else:
+        lines.append(
+            '# note: paste the JSON response '
+            '{"reasoning": "...", "score": 0|0.25|0.5|0.75|1.0|null}'
+            " into the corresponding responses/ file"
+        )
+    lines.append("# === PROMPT START ===")
+    lines.append("")
+    if system_prompt:
+        lines.append(system_prompt)
+        lines.append("")
+    lines.append(user_prompt)
+    return "\n".join(lines)
+
+
+class DumpingGenerator:
+    """Generator stub that writes judge prompts to disk and returns placeholders.
+
+    Satisfies the Generator protocol.  Before creating an instance the caller
+    must pre-compute the exact ordered list of (path, metadata) entries — one
+    entry per expected generate() call — in the same order the judge modules
+    will issue calls.  See _build_rubric_entries and _build_pairwise_entries.
+    """
+
+    def __init__(
+        self,
+        entries: list[tuple[Path, dict[str, str]]],
+        prompts_dir: Path,
+        responses_dir: Path,
+    ) -> None:
+        self._entries = entries
+        self._prompts_dir = prompts_dir
+        self._responses_dir = responses_dir
+        self._index = 0
+
+    def generate(self, prompt: str, system_prompt: str | None = None) -> str:
+        if self._index >= len(self._entries):
+            raise IndexError(
+                f"DumpingGenerator received more generate() calls than the "
+                f"{len(self._entries)} expected entries.  The iteration order "
+                "in rubric_judge or pairwise_judge may have changed."
+            )
+        path, meta = self._entries[self._index]
+        self._index += 1
+
+        content = _format_prompt_file(system_prompt, prompt, meta)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+        response_path = self._responses_dir / path.relative_to(self._prompts_dir)
+        response_path.parent.mkdir(parents=True, exist_ok=True)
+        if not response_path.exists():
+            response_path.write_text("", encoding="utf-8")
+
+        if meta.get("judge_type") == "pairwise":
+            return _PAIRWISE_PLACEHOLDER
+        return _RUBRIC_PLACEHOLDER
+
+
+class LoadingGenerator:
+    """Generator that reads manually-filled response files instead of calling an LLM.
+
+    Call ``LoadingGenerator.validate()`` before constructing an instance to
+    ensure all response files exist and are non-empty; any missing or empty
+    files are reported together as a single FileNotFoundError.
+    """
+
+    def __init__(
+        self,
+        entries: list[tuple[Path, dict[str, str]]],
+        prompts_dir: Path,
+        responses_dir: Path,
+    ) -> None:
+        self._entries = entries
+        self._prompts_dir = prompts_dir
+        self._responses_dir = responses_dir
+        self._index = 0
+
+    @classmethod
+    def validate(
+        cls,
+        entries: list[tuple[Path, dict[str, str]]],
+        prompts_dir: Path,
+        responses_dir: Path,
+    ) -> None:
+        """Raise FileNotFoundError listing every missing or empty response file."""
+        missing: list[str] = []
+        for path, _meta in entries:
+            rp = responses_dir / path.relative_to(prompts_dir)
+            if not rp.exists() or not rp.read_text(encoding="utf-8").strip():
+                missing.append(str(rp))
+        if missing:
+            raise FileNotFoundError(
+                f"Missing or empty response files ({len(missing)}):\n"
+                + "\n".join(f"  {p}" for p in missing)
+            )
+
+    def generate(self, prompt: str, system_prompt: str | None = None) -> str:
+        if self._index >= len(self._entries):
+            raise IndexError(
+                f"LoadingGenerator received more generate() calls than the "
+                f"{len(self._entries)} expected entries.  The iteration order "
+                "in rubric_judge or pairwise_judge may have changed."
+            )
+        path, _meta = self._entries[self._index]
+        self._index += 1
+        rp = self._responses_dir / path.relative_to(self._prompts_dir)
+        return rp.read_text(encoding="utf-8").strip()
+
+
+# ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
 
@@ -727,6 +974,9 @@ def run_conversation(
     generator: Generator | None,
     judge: Generator | None,
     run_config: dict[str, Any],
+    *,
+    dump_dir: Path | None = None,
+    load_dir: Path | None = None,
 ) -> dict[str, Any] | None:
     """Run the evaluation pipeline for a single conversation.
 
@@ -891,9 +1141,48 @@ def run_conversation(
     judge_mode = run_config.get("judge_mode", "both")
     run_rubric = judge_mode in ("both", "rubric-only")
     run_pairwise = judge_mode in ("both", "pairwise-only")
+    swap = run_config.get("pairwise_swap", True)
 
     judge_rankings: list[dict[str, Any]] = []
     pairwise_data: dict[str, Any] | None = None
+
+    # Build a DumpingGenerator or LoadingGenerator when a dump/load dir is set.
+    # Both wrap the full ordered sequence of judge generate() calls so that file
+    # paths can be derived from call position rather than prompt content.
+    effective_judge: Generator | None = judge
+    if dump_dir is not None or load_dir is not None:
+        base_dir = (dump_dir or load_dir)
+        assert base_dir is not None
+        prompts_dir = base_dir / "prompts"
+        responses_dir = base_dir / "responses"
+        prefix = _conv_prefix(conversation_index, run_config)
+        prompt_names = list(generated_answers)
+
+        entries: list[tuple[Path, dict[str, str]]] = []
+        if run_rubric:
+            entries += _build_rubric_entries(
+                reference_answers, prompt_names, prefix, prompts_dir
+            )
+        if run_pairwise:
+            entries += _build_pairwise_entries(
+                reference_answers, prompt_names, swap, prefix, prompts_dir
+            )
+
+        if dump_dir is not None:
+            logger.info(
+                "  Dumping %d judge prompts to %s/prompts/...",
+                len(entries),
+                dump_dir,
+            )
+            effective_judge = DumpingGenerator(entries, prompts_dir, responses_dir)
+        else:
+            logger.info(
+                "  Loading %d judge responses from %s/responses/...",
+                len(entries),
+                load_dir,
+            )
+            LoadingGenerator.validate(entries, prompts_dir, responses_dir)
+            effective_judge = LoadingGenerator(entries, prompts_dir, responses_dir)
 
     if run_rubric:
         logger.info(
@@ -907,14 +1196,13 @@ def run_conversation(
             generated_answers,
             system_prompts,
             history,
-            judge,
+            effective_judge,
             user_profile=judge_user_profile,
         )
         if judge_rankings:
             turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
 
     if run_pairwise:
-        swap = run_config.get("pairwise_swap", True)
         n_pairs = math.comb(len(system_prompts), 2)
         logger.info(
             "  Running pairwise judge (%d pairs × %d orderings × %d turns = %d calls)...",
@@ -927,7 +1215,7 @@ def run_conversation(
             reference_answers,
             generated_answers,
             history,
-            judge,
+            effective_judge,
             user_profile=judge_user_profile,
             swap=swap,
         )
@@ -1073,12 +1361,44 @@ def _build_parser() -> argparse.ArgumentParser:
             "judge model is available."
         ),
     )
+    query_group = parser.add_mutually_exclusive_group()
+    query_group.add_argument(
+        "--dump-judge-queries",
+        action="store_true",
+        default=False,
+        help=(
+            "Write every judge prompt to "
+            f"{DEFAULT_JUDGE_IO_DIR}/prompts/<conv>/<turn>/<type>/... and create "
+            f"blank counterpart files under {DEFAULT_JUDGE_IO_DIR}/responses/ "
+            "ready to fill in manually. No real judge LLM calls are made and no "
+            "results JSON is written. Pair with --evaluate-only to reuse cached "
+            "generation data without re-running the generation model. Use "
+            "--load-judge-responses in a subsequent run to feed the filled "
+            "responses back in."
+        ),
+    )
+    query_group.add_argument(
+        "--load-judge-responses",
+        action="store_true",
+        default=False,
+        help=(
+            "Read judge responses from the manually-filled files under "
+            f"{DEFAULT_JUDGE_IO_DIR}/responses/ (created by a prior "
+            "--dump-judge-queries run) instead of calling a judge LLM. Errors "
+            "immediately if any expected response file is missing or empty, "
+            "listing all gaps. Pair with --evaluate-only to reuse cached "
+            "generation data."
+        ),
+    )
     return parser
 
 
 def main() -> None:
     args = _build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    dump_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.dump_judge_queries else None
+    load_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.load_judge_responses else None
 
     run_config = _build_run_config(args)
     mode = run_config["mode"]
@@ -1096,8 +1416,10 @@ def main() -> None:
             temperature=TEMPERATURE,
         )
 
+    # Skip creating a real judge when a DumpingGenerator or LoadingGenerator
+    # will be used in its place.
     judge: VllmGenerator | None = None
-    if mode != "generate_only":
+    if mode != "generate_only" and dump_dir is None and load_dir is None:
         judge = VllmGenerator(
             run_config["judge_model"],
             base_url=run_config["judge_base_url"],
@@ -1136,12 +1458,28 @@ def main() -> None:
                 generator,
                 judge,
                 run_config,
+                dump_dir=dump_dir,
+                load_dir=load_dir,
             )
 
             if result is None:
                 # generate_only mode: no result file to write.
                 cache_path = _conversation_cache_path(conversation_index, run_config)
                 print(f"Generation cached to {cache_path}", flush=True)
+                continue
+
+            if dump_dir is not None:
+                # Prompts have been written; evaluation results are placeholder-only.
+                prefix = _conv_prefix(conversation_index, run_config)
+                print(
+                    f"Judge prompts written to {dump_dir}/prompts/{prefix}/\n"
+                    f"Blank response files created under {dump_dir}/responses/{prefix}/\n"
+                    f"Fill in the response files, then re-run with "
+                    "--load-judge-responses",
+                    flush=True,
+                )
+                completed[key] = str(dump_dir)
+                _save_checkpoint({"run_config": run_config, "completed": completed})
                 continue
 
             output_path = write_result(
@@ -1163,7 +1501,12 @@ def main() -> None:
     _delete_checkpoint()
 
     if multi_conversation:
-        label = "cached" if mode == "generate_only" else "completed"
+        if mode == "generate_only":
+            label = "cached"
+        elif dump_dir is not None:
+            label = "dumped"
+        else:
+            label = "completed"
         print(f"\nAll {len(selected)} conversations {label}.", flush=True)
 
 
