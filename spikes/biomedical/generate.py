@@ -37,6 +37,8 @@ try:
         validate_followup_answer,
         validate_followup_grounding,
         validate_intent_drift,
+        extract_article_followup_seeds,
+        validate_turn1_answer_grounding,
     )
 except ModuleNotFoundError:
     from dataset import BioASQRecord, MashQARecord
@@ -48,6 +50,8 @@ except ModuleNotFoundError:
         validate_followup_answer,
         validate_followup_grounding,
         validate_intent_drift,
+        extract_article_followup_seeds,
+        validate_turn1_answer_grounding,
     )
 
 
@@ -143,22 +147,64 @@ def _target_followup_count(contexts: list[dict[str, Any]]) -> int:
     return max(FOLLOWUP_MIN_TURNS, min(FOLLOWUP_MAX_TURNS, raw))
 
 
-def _target_followup_count_for_article(article_len: int) -> int:
-    """Return the desired number of follow-up turns based on article length in chars.
+def _target_followup_count_for_article(article_len: int, *, section_count: int = 0) -> int:
+    """Return the desired number of follow-up turns for a WebMD article.
 
-    Thresholds (chosen so that the median WebMD article ~3 700 chars yields
-    4–5 turns, and very long articles up to ~18 000 chars reach the 9-turn cap):
+    Uses section density rather than length alone so long repetitive articles
+    do not request more follow-ups than there are distinct topics.
+
+    Thresholds (length-based cap, further limited by section count):
 
         < 2 000 chars  → 3 follow-ups  (FOLLOWUP_MIN_TURNS)
         2 000–3 999    → 4 follow-ups
-        4 000–5 999    → 5 follow-ups
-        6 000–7 999    → 6 follow-ups
-        8 000–9 999    → 7 follow-ups
-        10 000–11 999  → 8 follow-ups
-        ≥ 12 000 chars → 9 follow-ups  (FOLLOWUP_MAX_TURNS)
+        ...
+        ≥ 12 000 chars → up to 9 follow-ups  (FOLLOWUP_MAX_TURNS)
+
+    When ``section_count`` is provided, the result is capped at
+    ``min(5, max(3, section_count - 1))``.
     """
     raw = article_len // 2000 + 3
-    return max(FOLLOWUP_MIN_TURNS, min(FOLLOWUP_MAX_TURNS, raw))
+    length_based = max(FOLLOWUP_MIN_TURNS, min(FOLLOWUP_MAX_TURNS, raw))
+    if section_count <= 0:
+        return length_based
+    section_based = max(FOLLOWUP_MIN_TURNS, min(5, section_count - 1))
+    return min(length_based, section_based)
+
+
+def _count_article_sections(article_text: str) -> int:
+    """Estimate distinct topical sections in a WebMD article."""
+    paragraphs = [p.strip() for p in article_text.split("\n\n") if p.strip()]
+    substantive = 0
+    for paragraph in paragraphs:
+        if len(paragraph) < 60:
+            continue
+        # Short title-like lines often precede sections in WebMD exports.
+        if len(paragraph) < 100 and paragraph.endswith(":"):
+            substantive += 1
+            continue
+        substantive += 1
+    return max(1, substantive)
+
+
+def _extract_context_around_answer(
+    article_text: str,
+    answer_span: str,
+    *,
+    window_chars: int = 1200,
+) -> str:
+    """Return article text surrounding the reference answer span."""
+    article = article_text.strip()
+    span = answer_span.strip()
+    if not article:
+        return ""
+    if not span:
+        return article[:window_chars]
+    index = article.lower().find(span[:80].lower())
+    if index < 0:
+        return article[:window_chars]
+    start = max(0, index - window_chars // 2)
+    end = min(len(article), index + len(span) + window_chars // 2)
+    return article[start:end]
 
 
 def compute_answer_length_vs_context_ratio(
@@ -231,7 +277,18 @@ Reflect their literacy level, emotional context, and communication style natural
 Output only the rewritten user message.\
 """
 
+# MASH-QA follow-up oversampling (higher than BioASQ to reduce fallback rate).
+_MASHQA_FOLLOWUP_OVERSAMPLE_FACTOR = 3
+
+# Maximum share of follow-up slots that may be fallbacks before resampling.
+_MASHQA_MAX_FALLBACK_RATIO = 0.5
+
+# Intent-drift rewrite attempts for MASH-QA before falling back to light framing.
+_MASHQA_INTENT_DRIFT_MAX_ATTEMPTS = 3
+
 _CONTEXT_SUMMARY_CHARS = 800
+_MASHQA_CONTEXT_SUMMARY_CHARS = 2000
+_MASHQA_ANSWER_ANCHOR_CHARS = 400
 
 
 def rewrite_question(
@@ -278,6 +335,211 @@ def rewrite_question(
     )
     result = generator.generate(prompt, system_prompt=_REWRITE_SYSTEM)
     return result.strip() or original
+
+
+# ---------------------------------------------------------------------------
+# MASH-QA question rewrite (consumer health / WebMD)
+# ---------------------------------------------------------------------------
+
+_REWRITE_MASHQA_SYSTEM = """\
+You are simulating a lay health information seeker on a consumer health website. \
+Rewrite the given medical question as this user would naturally open a conversation \
+with a health assistant.
+
+The rewritten message must:
+1. Preserve the original medical intent completely — ask about the same condition, \
+symptom, treatment, or fact. Keep the core question wording as close to the \
+original as possible.
+2. Begin with at most one short sentence of relevant background (who they are or \
+why they are asking). Do not add clinical details not implied by the question.
+3. Use plain, everyday language appropriate for a general audience.
+4. Do NOT reframe the question as a clinical decision, literature review, or \
+professional consultation.
+
+Do NOT add new medical topics or remove key medical specifics. \
+Output only the rewritten user message, with no preamble or explanation.\
+"""
+
+_REWRITE_MASHQA_LIGHT_SYSTEM = """\
+You are simulating a lay health information seeker. Add at most one brief sentence \
+of personal context, then ask the original medical question with minimal changes.
+
+Rules:
+- Preserve the original question's wording and medical intent exactly.
+- Use plain everyday language.
+- Output only the user message.\
+"""
+
+_REWRITE_MASHQA_USER = """\
+## User profile
+- Role: {role}
+- Medical literacy: {medical_literacy}
+- Emotional context: {emotional_context}
+- Communication style: {communication_style}
+- Goal: {primary_goal}
+
+## Original medical question
+{original_question}
+
+## Relevant article excerpt (scope for this question)
+{context_summary}
+{answer_anchor_section}
+Rewrite this as the user's opening message. Keep the core medical question intact. \
+Reflect their emotional context and communication style naturally but briefly. \
+Output only the rewritten user message.\
+"""
+
+_REWRITE_MASHQA_LIGHT_USER = """\
+## User profile
+- Role: {role}
+- Emotional context: {emotional_context}
+
+## Original medical question (preserve wording)
+{original_question}
+
+Add at most one short sentence of context, then ask this question. \
+Output only the user message.\
+"""
+
+
+def _mashqa_primary_goal(persona: MedicalPersona) -> str:
+    return persona.goals[0] if persona.goals else "understand this health topic clearly"
+
+
+def _light_persona_framing(
+    original: str,
+    persona: MedicalPersona,
+    generator: Generator,
+) -> str:
+    """Fallback rewrite: minimal persona framing around the original question."""
+    prompt = _REWRITE_MASHQA_LIGHT_USER.format(
+        role=persona.role,
+        emotional_context=persona.emotional_context,
+        original_question=original.strip(),
+    )
+    result = generator.generate(prompt, system_prompt=_REWRITE_MASHQA_LIGHT_SYSTEM).strip()
+    if result:
+        return result
+    return f"I'm a {persona.role} and I'm {persona.emotional_context} about this. {original.strip()}"
+
+
+def rewrite_question_mashqa(
+    original: str,
+    persona: MedicalPersona,
+    contexts: list[dict[str, Any]],
+    answer_span: str,
+    generator: Generator,
+    *,
+    light_mode: bool = False,
+) -> str:
+    """Rewrite a MASH-QA question for a consumer-health persona."""
+    article_text = str(contexts[0].get("text", "")) if contexts else ""
+    context_summary = _extract_context_around_answer(
+        article_text,
+        answer_span,
+        window_chars=_MASHQA_CONTEXT_SUMMARY_CHARS,
+    )
+    if not context_summary:
+        context_summary = _format_contexts(contexts, max_chars=_MASHQA_CONTEXT_SUMMARY_CHARS)
+
+    answer_anchor_section = ""
+    if answer_span.strip():
+        answer_anchor_section = (
+            "\n## Reference answer span from the article (for scope — do not quote directly)\n"
+            f"{answer_span.strip()[:_MASHQA_ANSWER_ANCHOR_CHARS]}\n"
+        )
+
+    if light_mode:
+        return _light_persona_framing(original, persona, generator)
+
+    prompt = _REWRITE_MASHQA_USER.format(
+        role=persona.role,
+        medical_literacy=persona.medical_literacy,
+        emotional_context=persona.emotional_context,
+        communication_style=persona.communication_style,
+        primary_goal=_mashqa_primary_goal(persona),
+        original_question=original.strip(),
+        context_summary=context_summary,
+        answer_anchor_section=answer_anchor_section,
+    )
+    result = generator.generate(prompt, system_prompt=_REWRITE_MASHQA_SYSTEM).strip()
+    return result or original
+
+
+def rewrite_question_with_drift_recovery(
+    original: str,
+    persona: MedicalPersona,
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+    validator: Generator,
+    *,
+    ideal_answer: str = "",
+    answer_span: str = "",
+    mashqa: bool = False,
+    max_attempts: int = 1,
+) -> tuple[str, dict[str, Any]]:
+    """Rewrite a question with intent-drift validation and recovery."""
+    metadata: dict[str, Any] = {
+        "attempts": 0,
+        "retried": False,
+        "fallback_light_framing": False,
+        "passed": True,
+        "reason": "",
+    }
+    best_rewritten = original
+    best_passed = False
+    best_reason = ""
+
+    attempts = _MASHQA_INTENT_DRIFT_MAX_ATTEMPTS if mashqa else max(1, max_attempts)
+    light_mode = False
+
+    for attempt in range(1, attempts + 1):
+        metadata["attempts"] = attempt
+        if mashqa:
+            rewritten = rewrite_question_mashqa(
+                original,
+                persona,
+                contexts,
+                answer_span,
+                generator,
+                light_mode=light_mode or attempt >= 2,
+            )
+        else:
+            rewritten = rewrite_question(
+                original, persona, contexts, ideal_answer, generator
+            )
+
+        passed, reason = validate_intent_drift(
+            original, rewritten, contexts, validator
+        )
+        if passed:
+            metadata["passed"] = True
+            metadata["reason"] = reason
+            metadata["retried"] = attempt > 1
+            return rewritten, metadata
+
+        best_rewritten = rewritten
+        best_passed = passed
+        best_reason = reason
+        metadata["retried"] = True
+
+    if mashqa and not best_passed:
+        light = _light_persona_framing(original, persona, generator)
+        light_passed, light_reason = validate_intent_drift(
+            original, light, contexts, validator
+        )
+        metadata["fallback_light_framing"] = True
+        metadata["passed"] = light_passed
+        metadata["reason"] = (
+            light_reason
+            if light_passed
+            else f"drift after {attempts} attempts: {best_reason}; light fallback: {light_reason}"
+        )
+        return light if light_passed else light, metadata
+
+    metadata["passed"] = best_passed
+    metadata["reason"] = best_reason
+    return best_rewritten, metadata
 
 
 # ---------------------------------------------------------------------------
@@ -337,9 +599,73 @@ def generate_answer(
     return generator.generate(prompt, system_prompt=system_prompt).strip()
 
 
+def generate_answer_with_grounding_retry(
+    question: str,
+    persona: MedicalPersona,
+    contexts: list[dict[str, Any]],
+    ideal_answer: str,
+    generator: Generator,
+    validator: Generator,
+    *,
+    answer_span: str = "",
+    max_attempts: int = 2,
+) -> tuple[str, dict[str, Any]]:
+    """Generate a turn-1 answer with optional MASH-QA grounding validation."""
+    metadata: dict[str, Any] = {
+        "attempts": 0,
+        "grounded": True,
+        "reason": "not checked",
+        "retried": False,
+    }
+    answer = ""
+    for attempt in range(1, max_attempts + 1):
+        metadata["attempts"] = attempt
+        answer = generate_answer(question, persona, contexts, ideal_answer, generator)
+        if not answer_span:
+            metadata["grounded"] = True
+            metadata["reason"] = "no answer span to validate"
+            return answer, metadata
+
+        grounded, reason = validate_turn1_answer_grounding(
+            question,
+            answer,
+            contexts,
+            validator,
+            answer_span=answer_span,
+        )
+        metadata["grounded"] = grounded
+        metadata["reason"] = reason
+        if grounded:
+            metadata["retried"] = attempt > 1
+            return answer, metadata
+        metadata["retried"] = True
+
+    return answer, metadata
+
+
 # ---------------------------------------------------------------------------
 # Step 3: generate_followup_questions
 # ---------------------------------------------------------------------------
+
+_FOLLOWUP_MASHQA_SYSTEM = """\
+You are simulating a lay health information seeker asking follow-up questions \
+after reading a consumer health article. Generate realistic, plain-language \
+follow-up questions this user would ask next.
+
+RULES — follow every rule strictly:
+1. Every question must be directly answerable from the context passages shown \
+in the user message. Ask only about facts explicitly stated in those passages \
+or in the assistant's previous answer.
+2. Each question must deepen, clarify, or extend a specific point already raised \
+in the conversation — do not jump to a new topic.
+3. Use everyday language — avoid clinical jargon, guidelines, trial names, or \
+dosing unless the article uses them.
+4. NEVER reference a passage or abstract by number.
+5. NEVER introduce a factual premise that is not stated in the passages.
+6. Pick distinct angles from the suggested follow-up seeds when provided.
+
+Output ONLY a valid JSON array of question strings — no preamble, no commentary.\
+"""
 
 _FOLLOWUP_SYSTEM = """\
 You are simulating a medical user asking follow-up questions after receiving \
@@ -396,7 +722,13 @@ Base each question only on facts explicitly present in the passages or the \
 assistant's answer above — do not assume or invent additional details. \
 If the assistant's answer noted that certain information was unavailable, \
 focus your questions on what IS covered in the passages, not on the gaps. \
+{seed_section}\
 Output only a JSON array of {n} question strings.\
+"""
+
+_FOLLOWUP_SEED_SECTION = """\
+## Suggested follow-up angles (each question should target a different angle)
+{seeds}
 """
 
 # ---------------------------------------------------------------------------
@@ -474,6 +806,8 @@ def generate_followup_questions(
     n: int | None = None,
     verify_grounding: bool = True,
     oversample_factor: int = 2,
+    followup_seeds: list[str] | None = None,
+    mashqa: bool = False,
 ) -> tuple[list[str], list[int], list[int | None]]:
     """Generate follow-up questions seeded by persona goals and constrained to the context.
 
@@ -503,7 +837,9 @@ def generate_followup_questions(
         oversample_factor: Multiplier applied to ``n`` to determine how many
             candidates to request from the model. Higher values reduce fallback
             risk at the cost of a slightly larger prompt. Capped so that
-            ``raw_n`` never exceeds ``n + 5``.
+            ``raw_n`` never exceeds ``n + 8`` for MASH-QA or ``n + 5`` otherwise.
+        followup_seeds: Optional article-derived angles to guide follow-up generation.
+        mashqa: When True, use consumer-health prompts and higher oversampling.
 
     Returns:
         A tuple of ``(questions, fallback_indices, grounding_confidences)``
@@ -516,8 +852,21 @@ def generate_followup_questions(
     if n is None:
         n = _target_followup_count(contexts)
     validator = validator or generator
-    raw_n = min(n * oversample_factor, n + 5)
+    effective_oversample = (
+        _MASHQA_FOLLOWUP_OVERSAMPLE_FACTOR if mashqa else oversample_factor
+    )
+    raw_cap = n + 8 if mashqa else n + 5
+    raw_n = min(n * effective_oversample, raw_cap)
     goals_text = "; ".join(persona.goals) if persona.goals else "get a clear and accurate answer"
+    if mashqa and persona.role in ("patient", "caregiver"):
+        goals_text = _mashqa_primary_goal(persona)
+
+    seed_section = ""
+    if followup_seeds:
+        seed_lines = "\n".join(f"- {seed}" for seed in followup_seeds[:8])
+        seed_section = _FOLLOWUP_SEED_SECTION.format(seeds=seed_lines)
+
+    system_prompt = _FOLLOWUP_MASHQA_SYSTEM if mashqa else _FOLLOWUP_SYSTEM
     prompt = _FOLLOWUP_USER_TEMPLATE.format(
         role=persona.role,
         medical_literacy=persona.medical_literacy,
@@ -527,8 +876,9 @@ def generate_followup_questions(
         question=question.strip(),
         answer=answer.strip()[:_FOLLOWUP_ANSWER_CONTEXT_CHARS],
         n=raw_n,
+        seed_section=seed_section,
     )
-    raw = generator.generate(prompt, system_prompt=_FOLLOWUP_SYSTEM).strip()
+    raw = generator.generate(prompt, system_prompt=system_prompt).strip()
     candidates = _parse_followup_list(raw, n=raw_n)
 
     if not verify_grounding:
@@ -537,6 +887,7 @@ def generate_followup_questions(
             n,
             contexts,
             generator,
+            validator=validator,
         )
         grounding_confidences = _align_followup_grounding_confidences(
             questions,
@@ -608,6 +959,7 @@ def _filter_grounded_questions(
         n,
         contexts,
         generator,
+        validator=validator,
     )
     grounding_confidences = _align_followup_grounding_confidences(
         questions,
@@ -776,6 +1128,8 @@ def _pad_with_fallbacks(
     n: int,
     contexts: list[dict[str, Any]],
     generator: Generator,
+    *,
+    validator: Generator | None = None,
 ) -> tuple[list[str], list[int]]:
     """Pad ``questions`` to exactly ``n`` items using context-grounded fallbacks.
 
@@ -784,13 +1138,15 @@ def _pad_with_fallbacks(
     already-committed questions passed as negative examples to prevent repetition.
 
     Falls back to individual single-shot generation if batch parsing fails, and
-    finally to a generic safe question if that also fails.
+    finally to a generic safe question if that also fails. When ``validator`` is
+    provided, fallback questions are checked for grounding before being committed.
 
     Returns:
         A tuple of ``(questions, fallback_indices)`` where ``fallback_indices``
         lists the 0-based positions in ``questions`` that were filled via fallback
         generation (batch or single-shot) rather than the main candidate pool.
     """
+    validator = validator or generator
     result = list(questions[:n])
     fallback_indices: list[int] = []
     needed = n - len(result)
@@ -802,6 +1158,10 @@ def _pad_with_fallbacks(
         contexts, generator, n=needed, prior_questions=result
     )
     for q in batch[:needed]:
+        if validator is not None:
+            answerable, _, _ = validate_followup_grounding(q, contexts, validator)
+            if not answerable:
+                continue
         fallback_indices.append(len(result))
         result.append(q)
 
@@ -813,8 +1173,15 @@ def _pad_with_fallbacks(
             len(result),
             n,
         )
+        candidate = _generate_grounded_fallback(contexts, generator)
+        if validator is not None:
+            answerable, _, _ = validate_followup_grounding(
+                candidate, contexts, validator
+            )
+            if not answerable and candidate != _SAFE_FALLBACK:
+                candidate = _SAFE_FALLBACK
         fallback_indices.append(len(result))
-        result.append(_generate_grounded_fallback(contexts, generator))
+        result.append(candidate)
 
     return result, fallback_indices
 
@@ -1338,9 +1705,9 @@ def build_conversation_mashqa(
 
     * The full WebMD article is used as the single context document for both
       turn-1 and follow-up generation — no PubMed abstract fetching is performed.
-    * No ideal-answer hint is passed; the LLM is grounded solely in the article.
-    * The number of follow-up turns is determined by article length rather than
-      document count (see :func:`_target_followup_count_for_article`).
+    * ``record.answer_text`` anchors question rewrite scope and turn-1 grounding.
+    * Follow-up count is capped by article section density, not length alone.
+    * Article-derived follow-up seeds guide question generation.
     * ``validate_exact_answer_coverage`` is skipped — MASH-QA has no structured
       exact-answer field on the source record.
 
@@ -1350,37 +1717,44 @@ def build_conversation_mashqa(
     validator = validator or generator
     contexts = record.to_contexts()
     conversation_id = f"mash-qa-{record.mashqa_id}"
+    section_count = _count_article_sections(record.context)
 
-    # Turn 1: rewrite and validate (no ideal-answer hint — context-only)
-    rewritten = rewrite_question(
-        record.question, persona, contexts, "", generator
+    # Turn 1: consumer-health rewrite with drift recovery
+    rewritten, drift_meta = rewrite_question_with_drift_recovery(
+        record.question,
+        persona,
+        contexts,
+        generator,
+        validator,
+        answer_span=record.answer_text,
+        mashqa=True,
     )
-    drift_passed, drift_reason = validate_intent_drift(
-        record.question, rewritten, contexts, validator
+    drift_passed = drift_meta["passed"]
+    drift_reason = drift_meta["reason"]
+    intent_drift_retried = drift_meta.get("retried", False)
+
+    # Turn-1 answer with grounding check against the article answer span
+    answer_1, turn1_grounding_meta = generate_answer_with_grounding_retry(
+        rewritten,
+        persona,
+        contexts,
+        record.answer_text,
+        generator,
+        validator,
+        answer_span=record.answer_text,
     )
-    intent_drift_retried = False
-    if not drift_passed:
-        logger.info(
-            "Intent drift flagged for mashqa_id=%s; retrying question rewrite once.",
-            record.mashqa_id,
-        )
-        rewritten_retry = rewrite_question(
-            record.question, persona, contexts, "", generator
-        )
-        retry_passed, retry_reason = validate_intent_drift(
-            record.question, rewritten_retry, contexts, validator
-        )
-        intent_drift_retried = True
-        if retry_passed:
-            rewritten = rewritten_retry
-            drift_passed, drift_reason = retry_passed, retry_reason
-        else:
-            drift_reason = f"initial: {drift_reason}; retry: {retry_reason}"
 
-    answer_1 = generate_answer(rewritten, persona, contexts, "", generator)
-
-    # Follow-up turns: count is driven by article length
-    target_n = _target_followup_count_for_article(len(record.context))
+    # Follow-up seeds and count
+    followup_seeds = extract_article_followup_seeds(
+        record.context,
+        record.question,
+        generator,
+        max_seeds=8,
+    )
+    target_n = _target_followup_count_for_article(
+        len(record.context),
+        section_count=section_count,
+    )
     effective_n = _effective_followup_count(contexts, target_n)
     followup_questions, fallback_followup_indices, followup_grounding_confidences = (
         generate_followup_questions(
@@ -1391,6 +1765,8 @@ def build_conversation_mashqa(
             generator,
             validator=validator,
             n=effective_n,
+            followup_seeds=followup_seeds,
+            mashqa=True,
         )
     )
     fallback_turn_ids = [idx + 2 for idx in fallback_followup_indices]
@@ -1534,7 +1910,17 @@ def build_conversation_mashqa(
                 "flagged": not drift_passed,
                 "reason": drift_reason,
                 "retried": intent_drift_retried,
+                "fallback_light_framing": drift_meta.get("fallback_light_framing", False),
+                "attempts": drift_meta.get("attempts", 1),
             },
+            "turn1_grounding_flag": {
+                "flagged": not turn1_grounding_meta.get("grounded", True),
+                "reason": turn1_grounding_meta.get("reason", ""),
+                "retried": turn1_grounding_meta.get("retried", False),
+                "attempts": turn1_grounding_meta.get("attempts", 1),
+            },
+            "article_section_count": section_count,
+            "followup_seeds": followup_seeds,
             "exact_answer_coverage_flag": {
                 "flagged": False,
                 "reason": "skipped — no structured exact answer in MASH-QA source",
@@ -1574,6 +1960,27 @@ def build_conversation_mashqa(
             "followup_fallback_flag": {
                 "count": len(fallback_turn_ids),
                 "turn_ids": fallback_turn_ids,
+                "ratio": (
+                    round(len(fallback_turn_ids) / effective_n, 4)
+                    if effective_n
+                    else None
+                ),
             },
         },
     }
+
+
+def mashqa_conversation_quality_ok(
+    conversation: dict[str, Any],
+    *,
+    max_fallback_ratio: float = _MASHQA_MAX_FALLBACK_RATIO,
+) -> bool:
+    """Return False when a MASH-QA conversation has too many fallback follow-ups."""
+    metadata = conversation.get("metadata", {})
+    effective_n = int(metadata.get("followup_effective_n", 0) or 0)
+    if effective_n <= 0:
+        return True
+    fallback_meta = metadata.get("followup_fallback_flag", {})
+    fallback_count = int(fallback_meta.get("count", 0) or 0)
+    ratio = fallback_count / effective_n
+    return ratio <= max_fallback_ratio

@@ -1,4 +1,4 @@
-"""Medical user persona dataclass and random generation for the BioASQ PoC dataset."""
+"""Medical user persona dataclass and random generation for biomedical datasets."""
 
 from __future__ import annotations
 
@@ -201,6 +201,57 @@ _LITERACY_FORMAT: dict[str, frozenset[str]] = {
 
 DEFAULT_PERSONA_MAX_ATTEMPTS = 8
 
+# Weighted role distribution for MASH-QA (WebMD consumer health audience).
+_MASHQA_ROLE_WEIGHTS: list[tuple[str, float]] = [
+    ("patient", 0.60),
+    ("caregiver", 0.22),
+    ("medical_student", 0.05),
+    ("general_practitioner", 0.04),
+    ("nurse", 0.03),
+    ("pharmacist", 0.03),
+    ("specialist", 0.02),
+    ("researcher", 0.01),
+]
+
+_MASHQA_CONSUMER_ROLES = frozenset({"patient", "caregiver", "medical_student"})
+_MASHQA_CONSUMER_FORMATS = frozenset({"plain_language", "brief_summary", "detailed_explanation"})
+_MASHQA_CONSUMER_EMOTIONAL = frozenset({"anxious", "curious", "pragmatic"})
+
+# First-person / appointment phrasing strongly implies a consumer WebMD user.
+_CONSUMER_QUESTION_MARKERS = (
+    "my doctor",
+    "should i",
+    "can i",
+    "what should i",
+    "how do i",
+    "for me",
+    "my child",
+    "my parent",
+    "my husband",
+    "my wife",
+    "my mom",
+    "my dad",
+    "my baby",
+    "i was diagnosed",
+    "i have been",
+    "i've been",
+    "i am worried",
+    "i'm worried",
+)
+
+
+def _weighted_choice(
+    rng: random.Random,
+    weights: list[tuple[str, float]],
+) -> str:
+    labels, probs = zip(*weights)
+    return rng.choices(labels, weights=probs, k=1)[0]
+
+
+def _question_implies_consumer(question: str) -> bool:
+    lower = question.lower()
+    return any(marker in lower for marker in _CONSUMER_QUESTION_MARKERS)
+
 
 def _pick_goals(role: str, information_goal: str, rng: random.Random) -> list[str]:
     candidates = _GOAL_TEMPLATES.get((role, information_goal), _GENERIC_GOALS)
@@ -303,13 +354,24 @@ def repair_persona(persona: MedicalPersona, rng: random.Random) -> MedicalPerson
     )
 
 
-def _sample_random_persona(rng: random.Random) -> MedicalPersona:
+def _sample_random_persona(
+    rng: random.Random,
+    *,
+    dataset: str = "bioasq",
+    question: str | None = None,
+) -> MedicalPersona:
     """Sample a persona that is coherent by construction.
 
     Each dependent field is drawn from the allowed set for the already-chosen
     upstream field, so the result always satisfies every rule in
     ``persona_coherence_issues`` without any subsequent repair step.
+
+    When ``dataset`` is ``"mashqa"``, roles are drawn from a consumer-weighted
+    distribution and formats/emotional context favour lay WebMD-style users.
     """
+    if dataset == "mashqa":
+        return _sample_mashqa_persona(rng, question=question)
+
     role = rng.choice(ROLES)
     medical_literacy = rng.choice(sorted(_ROLE_LITERACY[role]))
     information_goal = _pick_information_goal(role, rng)
@@ -322,6 +384,64 @@ def _sample_random_persona(rng: random.Random) -> MedicalPersona:
         information_goal=information_goal,
         preferred_format=preferred_format,
         communication_style=rng.choice(COMMUNICATION_STYLES),
+        goals=_pick_goals(role, information_goal, rng),
+    )
+
+
+def _sample_mashqa_persona(
+    rng: random.Random,
+    *,
+    question: str | None = None,
+) -> MedicalPersona:
+    """Sample a persona aligned with typical WebMD / MASH-QA users."""
+    if question and _question_implies_consumer(question):
+        role = rng.choices(
+            ["patient", "caregiver"],
+            weights=[0.72, 0.28],
+            k=1,
+        )[0]
+    else:
+        role = _weighted_choice(rng, _MASHQA_ROLE_WEIGHTS)
+
+    medical_literacy = rng.choice(sorted(_ROLE_LITERACY[role]))
+    if role in _MASHQA_CONSUMER_ROLES:
+        # Lay users dominate WebMD; occasional informed layperson.
+        medical_literacy = rng.choices(
+            ["lay", "informed_layperson"],
+            weights=[0.70, 0.30],
+            k=1,
+        )[0]
+
+    information_goal = _pick_information_goal(role, rng)
+    if role in _MASHQA_CONSUMER_ROLES:
+        information_goal = rng.choice(
+            ["understand_diagnosis", "evaluate_treatment", "prepare_for_appointment"]
+        )
+
+    if role in _MASHQA_CONSUMER_ROLES:
+        emotional_context = rng.choice(sorted(_MASHQA_CONSUMER_EMOTIONAL))
+        preferred_format = rng.choices(
+            sorted(_MASHQA_CONSUMER_FORMATS),
+            weights=[0.45, 0.35, 0.20],
+            k=1,
+        )[0]
+        communication_style = rng.choices(
+            COMMUNICATION_STYLES,
+            weights=[0.45, 0.45, 0.10],
+            k=1,
+        )[0]
+    else:
+        emotional_context = rng.choice(sorted(_ROLE_EMOTIONAL[role]))
+        preferred_format = rng.choice(sorted(_LITERACY_FORMAT[medical_literacy]))
+        communication_style = rng.choice(COMMUNICATION_STYLES)
+
+    return MedicalPersona(
+        role=role,
+        medical_literacy=medical_literacy,
+        emotional_context=emotional_context,
+        information_goal=information_goal,
+        preferred_format=preferred_format,
+        communication_style=communication_style,
         goals=_pick_goals(role, information_goal, rng),
     )
 
@@ -401,7 +521,11 @@ class MedicalPersona:
 # Random generation
 # ---------------------------------------------------------------------------
 
-def generate_random_persona(rng: random.Random | None = None) -> MedicalPersona:
+def generate_random_persona(
+    rng: random.Random | None = None,
+    *,
+    dataset: str = "bioasq",
+) -> MedicalPersona:
     """Return a randomly sampled, rule-coherent MedicalPersona.
 
     Equivalent to a single call of ``generate_persona`` without a question or
@@ -410,13 +534,14 @@ def generate_random_persona(rng: random.Random | None = None) -> MedicalPersona:
     """
     if rng is None:
         rng = random.Random()
-    return _sample_random_persona(rng)
+    return _sample_random_persona(rng, dataset=dataset)
 
 
 def generate_persona(
     rng: random.Random | None = None,
     *,
     question: str | None = None,
+    dataset: str = "bioasq",
     generator: Any | None = None,
     validator: Any | None = None,
     max_attempts: int = DEFAULT_PERSONA_MAX_ATTEMPTS,
@@ -431,7 +556,8 @@ def generate_persona(
 
     Args:
         rng: Random source for sampling.
-        question: Optional BioASQ question used for contextual fit validation.
+        question: Optional source question used for contextual fit validation.
+        dataset: ``"bioasq"`` (default) or ``"mashqa"`` — controls persona sampling.
         generator: Deprecated alias for ``validator``.
         validator: Optional LLM used for contextual fit validation.
         max_attempts: Maximum resample cycles before returning the last
@@ -455,7 +581,7 @@ def generate_persona(
     question_fit_reason = ""
 
     for attempt in range(1, max_attempts + 1):
-        candidate = _sample_random_persona(rng)
+        candidate = _sample_random_persona(rng, dataset=dataset, question=question)
         last_candidate = candidate
 
         if question and validation_generator is not None:
@@ -463,6 +589,7 @@ def generate_persona(
                 candidate,
                 question,
                 validation_generator,
+                dataset=dataset,
             )
             if not question_fit_passed:
                 continue

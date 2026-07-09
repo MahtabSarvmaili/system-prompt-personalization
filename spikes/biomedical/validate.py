@@ -520,6 +520,22 @@ or
 {"passes": false, "reason": "<brief explanation of the mismatch>"}
 """
 
+_PERSONA_FIT_MASHQA_SYSTEM = """\
+You are a medical conversation realism checker for consumer health (WebMD-style) questions. \
+Decide whether the described user persona would naturally ask this question while \
+browsing a general health website — not while conducting clinical research or \
+reviewing medical literature.
+
+Reject personas whose role is primarily clinical or research-oriented (e.g. specialist, \
+researcher) when the question is written in everyday consumer language about personal \
+health, symptoms, or appointments.
+
+Respond with a JSON object and nothing else:
+{"passes": true, "reason": "<brief explanation>"}
+or
+{"passes": false, "reason": "<brief explanation of the mismatch>"}
+"""
+
 _PERSONA_FIT_USER = """\
 ## User persona
 - Role: {role}
@@ -540,16 +556,19 @@ def validate_persona_question_fit(
     persona: Any,
     question: str,
     generator: Generator,
+    *,
+    dataset: str = "bioasq",
 ) -> tuple[bool, str]:
-    """Check whether a persona would naturally ask the given BioASQ question.
+    """Check whether a persona would naturally ask the given medical question.
 
     This is a *soft* validation used during persona generation to trigger
     regeneration when the persona does not fit the question context.
 
     Args:
         persona: A ``MedicalPersona`` instance (or any object with the expected fields).
-        question: The source BioASQ question body.
+        question: The source question body.
         generator: LLM generator conforming to the ``Generator`` protocol.
+        dataset: When ``"mashqa"``, applies stricter consumer-health fit criteria.
 
     Returns:
         A tuple ``(passed, reason)``.
@@ -563,8 +582,11 @@ def validate_persona_question_fit(
         goals=goals_text or "(none)",
         question=question.strip(),
     )
+    system_prompt = (
+        _PERSONA_FIT_MASHQA_SYSTEM if dataset == "mashqa" else _PERSONA_FIT_SYSTEM
+    )
     try:
-        raw = generator.generate(prompt, system_prompt=_PERSONA_FIT_SYSTEM)
+        raw = generator.generate(prompt, system_prompt=system_prompt)
         passed, reason = _parse_response(raw)
     except Exception:
         logger.warning(
@@ -827,3 +849,143 @@ def validate_followup_grounding(
             exc_info=True,
         )
         return True, "grounding check skipped due to LLM error", None
+
+
+# ---------------------------------------------------------------------------
+# MASH-QA: turn-1 answer grounding and follow-up seed extraction
+# ---------------------------------------------------------------------------
+
+_TURN1_GROUNDING_SYSTEM = """\
+You are a medical answer grounding checker for consumer health articles. \
+Decide whether an assistant response is supported by the provided article passages \
+and reference answer span.
+
+Mark as NOT grounded (passes: false) when the response:
+- States specific medical facts, statistics, dosages, or recommendations not \
+  present in the passages or reference span
+- Contradicts the passages or reference span
+- Goes far beyond what the passages support
+
+Mark as grounded (passes: true) when the response addresses the question using \
+facts from the passages or reference span, including reasonable paraphrase.
+
+Respond with a JSON object and nothing else:
+{"passes": true, "reason": "<brief explanation>"}
+or
+{"passes": false, "reason": "<brief explanation>"}
+"""
+
+_TURN1_GROUNDING_USER = """\
+## Article passages
+{context}
+
+## Reference answer span from the article
+{answer_span}
+
+## User question
+{question}
+
+## Assistant response
+{agent_response}
+
+Is the assistant response grounded in the article passages and reference span? \
+Answer with a JSON object: {{"passes": true/false, "reason": "..."}}\
+"""
+
+_FOLLOWUP_SEED_SYSTEM = """\
+You are analyzing a consumer health article. Extract distinct follow-up question \
+angles a lay reader might ask after reading the article — each angle must be \
+answerable from text explicitly present in the article.
+
+Focus on: causes, symptoms, treatments, lifestyle changes, when to see a doctor, \
+risks, and comparisons mentioned in the article. Use plain consumer language.
+
+Respond with a JSON object and nothing else:
+{"seeds": ["angle 1", "angle 2", ...]}
+"""
+
+_FOLLOWUP_SEED_USER = """\
+## Article
+{article_excerpt}
+
+## Initial question already asked
+{question}
+
+Extract up to {max_seeds} distinct follow-up question angles answerable from this \
+article. Do not repeat the initial question's topic. \
+Answer with a JSON object: {{"seeds": [...]}}\
+"""
+
+
+def validate_turn1_answer_grounding(
+    question: str,
+    agent_response: str,
+    contexts: list[dict[str, Any]],
+    generator: Generator,
+    *,
+    answer_span: str = "",
+) -> tuple[bool, str]:
+    """Check whether a turn-1 answer is grounded in the article and answer span."""
+    context_text = _format_contexts_for_grounding(
+        contexts,
+        max_chars=8000,
+    )
+    prompt = _TURN1_GROUNDING_USER.format(
+        context=context_text,
+        answer_span=answer_span.strip() or "(not provided)",
+        question=question.strip(),
+        agent_response=agent_response.strip(),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_TURN1_GROUNDING_SYSTEM)
+        return _parse_response(raw)
+    except Exception:
+        logger.warning(
+            "Turn-1 answer grounding check failed (LLM error); assuming grounded.",
+            exc_info=True,
+        )
+        return True, "validation skipped due to LLM error"
+
+
+def _parse_seed_response(raw: str) -> list[str]:
+    raw_stripped = raw.strip()
+    candidates = [raw_stripped]
+    match = re.search(r"\{.*\}", raw_stripped, re.DOTALL)
+    if match:
+        candidates.append(match.group())
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        seeds = data.get("seeds", [])
+        if isinstance(seeds, list):
+            return [str(seed).strip() for seed in seeds if str(seed).strip()]
+    return []
+
+
+def extract_article_followup_seeds(
+    article_text: str,
+    question: str,
+    generator: Generator,
+    *,
+    max_seeds: int = 8,
+) -> list[str]:
+    """Extract follow-up question angles answerable from a WebMD article."""
+    excerpt = article_text.strip()[:12000]
+    prompt = _FOLLOWUP_SEED_USER.format(
+        article_excerpt=excerpt,
+        question=question.strip(),
+        max_seeds=max_seeds,
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_FOLLOWUP_SEED_SYSTEM)
+        return _parse_seed_response(raw)[:max_seeds]
+    except Exception:
+        logger.warning(
+            "Follow-up seed extraction failed (LLM error); using no seeds.",
+            exc_info=True,
+        )
+        return []

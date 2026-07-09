@@ -69,6 +69,7 @@ import shutil
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Any
 from datetime import datetime
 from pathlib import Path
 
@@ -78,11 +79,19 @@ if _src_path not in sys.path:
 
 try:
     from spikes.biomedical.dataset import load_bioasq_sample, load_mashqa_sample
-    from spikes.biomedical.generate import build_conversation, build_conversation_mashqa
+    from spikes.biomedical.generate import (
+        build_conversation,
+        build_conversation_mashqa,
+        mashqa_conversation_quality_ok,
+    )
     from spikes.biomedical.persona import generate_persona
 except ModuleNotFoundError:
     from dataset import load_bioasq_sample, load_mashqa_sample
-    from generate import build_conversation, build_conversation_mashqa
+    from generate import (
+        build_conversation,
+        build_conversation_mashqa,
+        mashqa_conversation_quality_ok,
+    )
     from persona import generate_persona
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -102,6 +111,7 @@ DEFAULT_MASHQA_DIR = Path("spikes/biomedical/MASH-QA")
 DEFAULT_BACKUP_DIR = Path("spikes/biomedical/backups")
 _CONVERSATION_ID_PREFIX = "bioasq-"
 _MASHQA_CONVERSATION_ID_PREFIX = "mash-qa-"
+_MASHQA_CONVERSATION_MAX_ATTEMPTS = 3
 
 # Bumped whenever the checkpoint payload schema changes in a way that makes
 # older checkpoints unsafe to resume from.
@@ -886,6 +896,7 @@ def main() -> None:
             persona, persona_validation = generate_persona(
                 persona_rng,
                 question=question_body,
+                dataset=args.dataset,
                 validator=validator,
             )
 
@@ -915,12 +926,53 @@ def main() -> None:
                         abstract_cache=abstract_cache,
                     )
                 else:
-                    conversation = build_conversation_mashqa(
-                        record,
-                        persona,
-                        generator,
-                        validator=validator,
-                    )
+                    conversation = None
+                    persona_validation_attempts: list[dict[str, Any]] = [
+                        persona_validation,
+                    ]
+                    for mashqa_attempt in range(1, _MASHQA_CONVERSATION_MAX_ATTEMPTS + 1):
+                        if mashqa_attempt > 1:
+                            persona, persona_validation = generate_persona(
+                                persona_rng,
+                                question=question_body,
+                                dataset="mashqa",
+                                validator=validator,
+                            )
+                            persona_validation_attempts.append(persona_validation)
+                            logger.info(
+                                "[%d/%d] mashqa quality retry %d/%d persona=%s",
+                                i,
+                                len(records),
+                                mashqa_attempt,
+                                _MASHQA_CONVERSATION_MAX_ATTEMPTS,
+                                persona.slug,
+                            )
+                        conversation = build_conversation_mashqa(
+                            record,
+                            persona,
+                            generator,
+                            validator=validator,
+                        )
+                        if mashqa_conversation_quality_ok(conversation):
+                            break
+                        fallback_ratio = (
+                            conversation.get("metadata", {})
+                            .get("followup_fallback_flag", {})
+                            .get("ratio")
+                        )
+                        logger.warning(
+                            "MASH-QA conversation %d (%s) exceeded fallback ratio "
+                            "threshold on attempt %d (ratio=%s).",
+                            i,
+                            source_id,
+                            mashqa_attempt,
+                            fallback_ratio,
+                        )
+                    if conversation is not None:
+                        conversation["metadata"]["mashqa_build_attempts"] = mashqa_attempt
+                        conversation["metadata"]["persona_validation_attempts"] = (
+                            persona_validation_attempts
+                        )
             except Exception:
                 logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
                 # Record i is permanently consumed: the RNG has advanced past its
