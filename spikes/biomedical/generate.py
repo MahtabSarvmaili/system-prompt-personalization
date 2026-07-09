@@ -28,7 +28,7 @@ import re
 from typing import Any, Protocol
 
 try:
-    from spikes.biomedical.dataset import BioASQRecord
+    from spikes.biomedical.dataset import BioASQRecord, MashQARecord
     from spikes.biomedical.persona import MedicalPersona
     from spikes.biomedical.pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from spikes.biomedical.validate import (
@@ -39,7 +39,7 @@ try:
         validate_intent_drift,
     )
 except ModuleNotFoundError:
-    from dataset import BioASQRecord
+    from dataset import BioASQRecord, MashQARecord
     from persona import MedicalPersona
     from pubmed_efetch import extract_pmids, fetch_abstract_contexts
     from validate import (
@@ -143,6 +143,24 @@ def _target_followup_count(contexts: list[dict[str, Any]]) -> int:
     return max(FOLLOWUP_MIN_TURNS, min(FOLLOWUP_MAX_TURNS, raw))
 
 
+def _target_followup_count_for_article(article_len: int) -> int:
+    """Return the desired number of follow-up turns based on article length in chars.
+
+    Thresholds (chosen so that the median WebMD article ~3 700 chars yields
+    4–5 turns, and very long articles up to ~18 000 chars reach the 9-turn cap):
+
+        < 2 000 chars  → 3 follow-ups  (FOLLOWUP_MIN_TURNS)
+        2 000–3 999    → 4 follow-ups
+        4 000–5 999    → 5 follow-ups
+        6 000–7 999    → 6 follow-ups
+        8 000–9 999    → 7 follow-ups
+        10 000–11 999  → 8 follow-ups
+        ≥ 12 000 chars → 9 follow-ups  (FOLLOWUP_MAX_TURNS)
+    """
+    raw = article_len // 2000 + 3
+    return max(FOLLOWUP_MIN_TURNS, min(FOLLOWUP_MAX_TURNS, raw))
+
+
 def compute_answer_length_vs_context_ratio(
     answer: str,
     contexts: list[dict[str, Any]],
@@ -202,10 +220,7 @@ _REWRITE_USER = """\
 
 ## Context scope (the passages available to answer this question)
 {context_summary}
-
-## Expert reference answer (for scope — do not quote directly)
-{ideal_answer}
-
+{ideal_answer_section}
 Rewrite this as the user's opening message. \
 Open with brief background that makes the persona evident and gives context an \
 assistant would need (for example: a patient describing their diagnosis, a caregiver \
@@ -243,6 +258,13 @@ def rewrite_question(
     """
     context_summary = _format_contexts(contexts, max_chars=_CONTEXT_SUMMARY_CHARS)
     goals = "\n".join(f"  - {goal}" for goal in persona.goals) or "  - (none specified)"
+    ideal_answer_stripped = ideal_answer.strip()[:500]
+    ideal_answer_section = (
+        f"\n## Expert reference answer (for scope — do not quote directly)\n"
+        f"{ideal_answer_stripped}\n"
+        if ideal_answer_stripped
+        else ""
+    )
     prompt = _REWRITE_USER.format(
         role=persona.role,
         medical_literacy=persona.medical_literacy,
@@ -252,7 +274,7 @@ def rewrite_question(
         goals=goals,
         original_question=original.strip(),
         context_summary=context_summary,
-        ideal_answer=ideal_answer.strip()[:500],
+        ideal_answer_section=ideal_answer_section,
     )
     result = generator.generate(prompt, system_prompt=_REWRITE_SYSTEM)
     return result.strip() or original
@@ -268,13 +290,9 @@ _ANSWER_USER_TEMPLATE = """\
 
 ## Question
 {question}
-
-## Expert reference answer (factual anchor — do not quote verbatim)
-{ideal_answer}
-
+{ideal_answer_section}
 Answer the question using the context passages above. \
-Use the expert reference only to ensure factual accuracy. \
-Do not reproduce the reference verbatim.\
+{reference_note}Do not reproduce the reference verbatim.\
 """
 
 
@@ -298,10 +316,23 @@ def generate_answer(
         The generated assistant answer.
     """
     system_prompt = persona.system_prompt()
+    ideal_answer_stripped = ideal_answer.strip()[:500]
+    ideal_answer_section = (
+        f"\n## Expert reference answer (factual anchor — do not quote verbatim)\n"
+        f"{ideal_answer_stripped}\n"
+        if ideal_answer_stripped
+        else ""
+    )
+    reference_note = (
+        "Use the expert reference only to ensure factual accuracy. "
+        if ideal_answer_stripped
+        else ""
+    )
     prompt = _ANSWER_USER_TEMPLATE.format(
         context=_format_contexts(contexts),
         question=question.strip(),
-        ideal_answer=ideal_answer.strip()[:500],
+        ideal_answer_section=ideal_answer_section,
+        reference_note=reference_note,
     )
     return generator.generate(prompt, system_prompt=system_prompt).strip()
 
@@ -1278,6 +1309,266 @@ def build_conversation(
             "followup_unanswered_flag": {
                 "flagged": any(flag["flagged"] for flag in followup_answer_flags),
                 "flagged_count": sum(1 for flag in followup_answer_flags if flag["flagged"]),
+                "turns": followup_answer_flags,
+            },
+            "followup_fallback_flag": {
+                "count": len(fallback_turn_ids),
+                "turn_ids": fallback_turn_ids,
+            },
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# MASH-QA orchestrator
+# ---------------------------------------------------------------------------
+
+
+def build_conversation_mashqa(
+    record: MashQARecord,
+    persona: MedicalPersona,
+    generator: Generator,
+    *,
+    validator: Generator | None = None,
+) -> dict[str, Any]:
+    """Generate a complete multi-turn conversation from a MASH-QA record and persona.
+
+    Mirrors :func:`build_conversation` for BioASQ but adapted for the MASH-QA
+    source format:
+
+    * The full WebMD article is used as the single context document for both
+      turn-1 and follow-up generation — no PubMed abstract fetching is performed.
+    * No ideal-answer hint is passed; the LLM is grounded solely in the article.
+    * The number of follow-up turns is determined by article length rather than
+      document count (see :func:`_target_followup_count_for_article`).
+    * ``validate_exact_answer_coverage`` is skipped — MASH-QA has no structured
+      exact-answer field on the source record.
+
+    The returned dict has the same shape as :func:`build_conversation` and is
+    immediately consumable by the step-1 evaluation pipeline.
+    """
+    validator = validator or generator
+    contexts = record.to_contexts()
+    conversation_id = f"mash-qa-{record.mashqa_id}"
+
+    # Turn 1: rewrite and validate (no ideal-answer hint — context-only)
+    rewritten = rewrite_question(
+        record.question, persona, contexts, "", generator
+    )
+    drift_passed, drift_reason = validate_intent_drift(
+        record.question, rewritten, contexts, validator
+    )
+    intent_drift_retried = False
+    if not drift_passed:
+        logger.info(
+            "Intent drift flagged for mashqa_id=%s; retrying question rewrite once.",
+            record.mashqa_id,
+        )
+        rewritten_retry = rewrite_question(
+            record.question, persona, contexts, "", generator
+        )
+        retry_passed, retry_reason = validate_intent_drift(
+            record.question, rewritten_retry, contexts, validator
+        )
+        intent_drift_retried = True
+        if retry_passed:
+            rewritten = rewritten_retry
+            drift_passed, drift_reason = retry_passed, retry_reason
+        else:
+            drift_reason = f"initial: {drift_reason}; retry: {retry_reason}"
+
+    answer_1 = generate_answer(rewritten, persona, contexts, "", generator)
+
+    # Follow-up turns: count is driven by article length
+    target_n = _target_followup_count_for_article(len(record.context))
+    effective_n = _effective_followup_count(contexts, target_n)
+    followup_questions, fallback_followup_indices, followup_grounding_confidences = (
+        generate_followup_questions(
+            rewritten,
+            answer_1,
+            persona,
+            contexts,
+            generator,
+            validator=validator,
+            n=effective_n,
+        )
+    )
+    fallback_turn_ids = [idx + 2 for idx in fallback_followup_indices]
+
+    prior_turns = [{"user": rewritten, "assistant": answer_1}]
+    followup_answers: list[str] = []
+    followup_exact_answers: list[Any] = []
+    followup_answer_flags: list[dict[str, Any]] = []
+    for turn_id, fq in enumerate(followup_questions, start=2):
+        fa = generate_followup_answer(fq, contexts, prior_turns, persona, generator)
+        answered, answer_reason = validate_followup_answer(
+            fq,
+            fa,
+            validator,
+            conversation_history=_format_turn_history(prior_turns),
+            contexts=contexts,
+        )
+        answer_retried = False
+        if not answered:
+            logger.info(
+                "Follow-up answer failed validation for turn %d; retrying once. Reason: %s",
+                turn_id,
+                answer_reason,
+            )
+            fa_retry = generate_followup_answer(fq, contexts, prior_turns, persona, generator)
+            answered_retry, answer_reason_retry = validate_followup_answer(
+                fq,
+                fa_retry,
+                validator,
+                conversation_history=_format_turn_history(prior_turns),
+                contexts=contexts,
+            )
+            answer_retried = True
+            if answered_retry:
+                fa = fa_retry
+                answered, answer_reason = answered_retry, answer_reason_retry
+            else:
+                answer_reason = f"initial: {answer_reason}; retry: {answer_reason_retry}"
+
+        extracted_ea = extract_followup_exact_answer(fq, fa, generator)
+        ea_validated = extracted_ea is None
+        ea_validation_reason = "no exact answer to validate" if extracted_ea is None else ""
+        ea_extraction_retried = False
+
+        if extracted_ea is not None:
+            ea_passed, ea_reason, _, _ = validate_exact_answer_coverage(
+                fa, extracted_ea, question=fq, generator=validator
+            )
+            if not ea_passed:
+                logger.info(
+                    "Exact answer extraction failed validation for turn %d; retrying once."
+                    " Reason: %s",
+                    turn_id,
+                    ea_reason,
+                )
+                ea_extraction_retried = True
+                extracted_ea_retry = extract_followup_exact_answer(fq, fa, generator)
+                if extracted_ea_retry is None:
+                    extracted_ea = None
+                    ea_validated = True
+                    ea_validation_reason = "extraction returned null on retry"
+                else:
+                    ea_passed_retry, ea_reason_retry, _, _ = validate_exact_answer_coverage(
+                        fa, extracted_ea_retry, question=fq, generator=validator
+                    )
+                    if ea_passed_retry:
+                        extracted_ea = extracted_ea_retry
+                        ea_validated = True
+                        ea_validation_reason = ea_reason_retry
+                    else:
+                        extracted_ea = extracted_ea_retry
+                        ea_validated = False
+                        ea_validation_reason = (
+                            f"initial: {ea_reason}; retry: {ea_reason_retry}"
+                        )
+            else:
+                ea_validated = True
+                ea_validation_reason = ea_reason
+
+        followup_answers.append(fa)
+        followup_exact_answers.append(extracted_ea)
+        followup_answer_flags.append({
+            "turn_id": turn_id,
+            "query": fq,
+            "grounding_confidence": followup_grounding_confidences[turn_id - 2],
+            "response": fa,
+            "flagged": not answered,
+            "reason": answer_reason,
+            "retried": answer_retried,
+            "exact_answer": extracted_ea,
+            "exact_answer_validated": ea_validated,
+            "exact_answer_validation_reason": ea_validation_reason,
+            "exact_answer_extraction_retried": ea_extraction_retried,
+        })
+        prior_turns.append({"user": fq, "assistant": fa})
+
+    turns: list[dict[str, Any]] = [
+        {"speaker": "user", "text": rewritten},
+        {"speaker": "agent", "text": answer_1, "exact_answer": None},
+    ]
+    for fq, fa, ea in zip(followup_questions, followup_answers, followup_exact_answers):
+        turns.append({"speaker": "user", "text": fq})
+        turns.append({"speaker": "agent", "text": fa, "exact_answer": ea})
+
+    answer_length_ratio_turns: list[dict[str, Any]] = []
+    turn_1_ratio = compute_answer_length_vs_context_ratio(answer_1, contexts)
+    answer_length_ratio_turns.append({"turn_id": 1, **turn_1_ratio})
+    for turn_id, fa in enumerate(followup_answers, start=2):
+        answer_length_ratio_turns.append({
+            "turn_id": turn_id,
+            **compute_answer_length_vs_context_ratio(fa, contexts),
+        })
+    answer_length_ratios = [turn["ratio"] for turn in answer_length_ratio_turns]
+
+    followup_grounding_confidence_turns = [
+        {"turn_id": turn_id, "confidence": confidence}
+        for turn_id, confidence in enumerate(followup_grounding_confidences, start=2)
+    ]
+
+    user_queries = [(1, rewritten)] + [
+        (turn_id, fq) for turn_id, fq in enumerate(followup_questions, start=2)
+    ]
+    duplicate_passed, duplicate_reason, duplicate_pairs = validate_duplicate_user_queries(
+        user_queries, validator
+    )
+
+    return {
+        "conversation_id": conversation_id,
+        "turns": turns,
+        "contexts": contexts,
+        "metadata": {
+            "context_source": "webmd_article",
+            "source": {
+                "mashqa_id": record.mashqa_id,
+                "original_question": record.question,
+                "answer_text": record.answer_text,
+                "article_url": record.article_url,
+            },
+            "persona": persona.to_dict(),
+            "intent_drift_flag": {
+                "flagged": not drift_passed,
+                "reason": drift_reason,
+                "retried": intent_drift_retried,
+            },
+            "exact_answer_coverage_flag": {
+                "flagged": False,
+                "reason": "skipped — no structured exact answer in MASH-QA source",
+                "missing": [],
+            },
+            "duplicate_user_query_flag": {
+                "flagged": duplicate_passed,
+                "reason": duplicate_reason,
+                "pairs": duplicate_pairs,
+            },
+            "followup_context_source": "webmd_article",
+            "followup_context_count": len(contexts),
+            "followup_target_n": target_n,
+            "followup_effective_n": effective_n,
+            "followup_grounding_confidence": {
+                "turns": followup_grounding_confidence_turns,
+                "mean_confidence": _mean_numeric(followup_grounding_confidences),
+                "min_confidence": (
+                    min(
+                        c for c in followup_grounding_confidences if c is not None
+                    )
+                    if any(c is not None for c in followup_grounding_confidences)
+                    else None
+                ),
+            },
+            "answer_length_vs_context_ratio": {
+                "turns": answer_length_ratio_turns,
+                "mean_ratio": _mean_numeric(answer_length_ratios),
+            },
+            "followup_unanswered_flag": {
+                "flagged": any(flag["flagged"] for flag in followup_answer_flags),
+                "flagged_count": sum(
+                    1 for flag in followup_answer_flags if flag["flagged"]
+                ),
                 "turns": followup_answer_flags,
             },
             "followup_fallback_flag": {

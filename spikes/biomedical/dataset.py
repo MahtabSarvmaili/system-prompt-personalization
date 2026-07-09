@@ -1,21 +1,51 @@
-"""BioASQ dataset loading, deduplication, and context conversion.
+"""Dataset loading, deduplication, and context conversion for biomedical PoC datasets.
 
-Loads questions from local BioASQ golden JSON files (Task B format) stored in
-``spikes/biomedical/BioASQ/``. Each file has the shape::
+Supports two source datasets:
 
-    {"questions": [
-        {
-            "id": "...",
-            "body": "...",
-            "type": "factoid" | "list" | "yesno" | ...,
-            "snippets": [{"text": "...", "document": "http://.../pubmed/..."}, ...],
-            "ideal_answer": ["..."],
+BioASQ (Task B format)
+    Files are stored in ``spikes/biomedical/BioASQ/`` with the shape::
+
+        {"questions": [
+            {
+                "id": "...",
+                "body": "...",
+                "type": "factoid" | "list" | "yesno" | ...,
+                "snippets": [{"text": "...", "document": "http://.../pubmed/..."}, ...],
+                "ideal_answer": ["..."],
+                ...
+            },
             ...
-        },
-        ...
-    ]}
+        ]}
 
-Multiple JSON files in the directory are merged before sampling.
+    Multiple JSON files in the directory are merged before sampling.
+
+MASH-QA (WebMD SQuAD v2 format)
+    Files are stored in ``spikes/biomedical/MASH-QA/`` with the shape::
+
+        {"version": "2.0", "data": [
+            {
+                "title": "https://www.webmd.com/...",
+                "paragraphs": [
+                    {
+                        "context": "<full article text>",
+                        "qas": [
+                            {
+                                "id": "...",
+                                "question": "...",
+                                "is_impossible": false,
+                                "answers": [{"text": "...", ...}],
+                            },
+                            ...
+                        ]
+                    }
+                ]
+            },
+            ...
+        ]}
+
+    Each article has exactly one paragraph and may contain multiple QA items.
+    Sampling picks one QA item per article (the first valid one) to maximise
+    context diversity.
 """
 
 from __future__ import annotations
@@ -29,6 +59,7 @@ from typing import Any
 
 
 DEFAULT_BIOASQ_DIR = Path(__file__).resolve().parent / "BioASQ"
+DEFAULT_MASHQA_DIR = Path(__file__).resolve().parent / "MASH-QA"
 _DEFAULT_ALLOWED_TYPES = frozenset({"factoid", "list"})
 _PMID_RE = re.compile(r"/pubmed/(\d+)")
 
@@ -234,3 +265,165 @@ def load_bioasq_sample(
         ))
 
     return records
+
+
+# ---------------------------------------------------------------------------
+# MASH-QA
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MashQARecord:
+    """A single MASH-QA question with its full WebMD article as context.
+
+    ``answer_text`` is the verbatim answer span extracted from the article.
+    It is stored in metadata for reference but is NOT used as an ideal-answer
+    hint during conversation generation — the LLM is grounded solely in the
+    full article context.
+    """
+
+    mashqa_id: str
+    question: str
+    context: str
+    answer_text: str
+    article_url: str = ""
+
+    def to_contexts(self) -> list[dict[str, Any]]:
+        """Return the WebMD article as a single pipeline context dict."""
+        document_id = self.article_url or f"mashqa-{self.mashqa_id}"
+        return [
+            {
+                "document_id": document_id,
+                "text": self.context,
+                "title": self.article_url,
+            }
+        ]
+
+
+def load_mashqa_questions(data_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    """Load one QA record per article from MASH-QA JSON files in ``data_dir``.
+
+    Each article contributes at most one QA item — the first item whose
+    ``is_impossible`` field is False. Articles with no valid QA items are
+    skipped.
+
+    Args:
+        data_dir: Directory containing MASH-QA JSON files.
+                  Defaults to ``spikes/biomedical/MASH-QA``.
+
+    Returns:
+        A flat list of raw record dicts (one per article) with keys:
+        ``id``, ``question``, ``context``, ``answer_text``, ``article_url``.
+
+    Raises:
+        FileNotFoundError: If the directory does not exist or contains no
+            JSON files.
+    """
+    directory = Path(data_dir) if data_dir is not None else DEFAULT_MASHQA_DIR
+    if not directory.is_dir():
+        raise FileNotFoundError(f"MASH-QA data directory not found: {directory}")
+
+    json_paths = sorted(directory.glob("*.json"))
+    if not json_paths:
+        raise FileNotFoundError(
+            f"No JSON files found in MASH-QA data directory: {directory}"
+        )
+
+    records: list[dict[str, Any]] = []
+    for path in json_paths:
+        with path.open(encoding="utf-8") as handle:
+            payload = json.load(handle)
+        for article in payload.get("data", []):
+            article_url = str(article.get("title", "")).strip()
+            for paragraph in article.get("paragraphs", []):
+                context = str(paragraph.get("context", "")).strip()
+                for qa in paragraph.get("qas", []):
+                    if not isinstance(qa, dict):
+                        continue
+                    if qa.get("is_impossible", False):
+                        continue
+                    answers = qa.get("answers") or []
+                    answer_text = (
+                        str(answers[0].get("text", "")).strip()
+                        if answers and isinstance(answers[0], dict)
+                        else ""
+                    )
+                    records.append(
+                        {
+                            "id": str(qa.get("id", "")).strip(),
+                            "question": str(qa.get("question", "")).strip(),
+                            "context": context,
+                            "answer_text": answer_text,
+                            "article_url": article_url,
+                        }
+                    )
+                    # One QA item per article paragraph — take the first valid one.
+                    break
+
+    return records
+
+
+def load_mashqa_sample(
+    n: int,
+    *,
+    seed: int = 42,
+    data_dir: Path | str | None = None,
+    exclude_ids: frozenset[str] | None = None,
+) -> list[MashQARecord]:
+    """Load a reproducible sample of ``n`` MASH-QA records, one per article.
+
+    Applies the following transformations in order:
+    1. Deduplicate on the question body (case-insensitive).
+    2. Optionally remove records whose ``id`` is in ``exclude_ids``.
+    3. Shuffle with ``seed`` and take the first ``n`` records.
+
+    Args:
+        n: Number of records to return.
+        seed: Random seed for reproducible sampling.
+        data_dir: Directory containing MASH-QA JSON files.
+        exclude_ids: MASH-QA QA item IDs to omit from the sampling pool.
+            When every record is excluded, returns an empty list instead of
+            raising.
+
+    Returns:
+        A list of at most ``n`` ``MashQARecord`` instances.
+
+    Raises:
+        FileNotFoundError: If ``data_dir`` is missing or contains no JSON files.
+        ValueError: If no records remain after filtering (excluding the
+            all-excluded case handled by returning an empty list).
+    """
+    raw = load_mashqa_questions(data_dir)
+
+    seen_bodies: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for row in raw:
+        body_key = row["question"].lower().strip()
+        if body_key and body_key not in seen_bodies:
+            seen_bodies.add(body_key)
+            deduped.append(row)
+
+    if not deduped:
+        raise ValueError(
+            f"No unique MASH-QA questions found in {data_dir or DEFAULT_MASHQA_DIR}."
+        )
+
+    if exclude_ids:
+        deduped = [row for row in deduped if row["id"] not in exclude_ids]
+        if not deduped:
+            return []
+
+    rng = random.Random(seed)
+    rng.shuffle(deduped)
+    selected = deduped[:n]
+
+    return [
+        MashQARecord(
+            mashqa_id=row["id"],
+            question=row["question"],
+            context=row["context"],
+            answer_text=row["answer_text"],
+            article_url=row["article_url"],
+        )
+        for row in selected
+    ]

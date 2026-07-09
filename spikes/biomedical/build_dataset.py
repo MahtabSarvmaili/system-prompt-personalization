@@ -1,9 +1,17 @@
-"""CLI entrypoint for building the BioASQ medical PoC dataset.
+"""CLI entrypoint for building the biomedical medical PoC dataset.
 
-Samples N records from local BioASQ golden JSON files, pairs each with a
-randomly generated medical persona, generates a 4-turn conversation, and
+Samples N records from a local dataset (BioASQ or MASH-QA), pairs each with a
+randomly generated medical persona, generates a multi-turn conversation, and
 writes the results to a JSONL file immediately consumable by the step1
 evaluation pipeline.
+
+Dataset selection
+-----------------
+Use ``--dataset bioasq`` (default) to sample from BioASQ golden JSON files or
+``--dataset mashqa`` to sample from the MASH-QA WebMD dataset. The source
+directory for each dataset can be overridden with ``--bioasq-dir`` or
+``--mashqa-dir``. Flags specific to one dataset (``--all-question-types`` for
+BioASQ) are silently ignored when the other dataset is selected.
 
 Checkpoint / resume
 -------------------
@@ -13,14 +21,14 @@ from where it left off: already-written conversations are kept (the output file
 is appended to, not rebuilt) and the persona RNG state is restored so the
 remaining records are generated exactly as they would have been in one pass.
 Resuming only happens when the saved configuration fingerprint (seed, record
-count, source dir, type filter, models, base URLs, and think flags) matches the
-current run; otherwise a fresh run starts and existing outputs are backed up.
-Pass ``--no-resume`` to force regeneration from the beginning. The checkpoint is
-deleted once a run finishes cleanly.
+count, dataset, source dir, type filter, models, base URLs, and think flags)
+matches the current run; otherwise a fresh run starts and existing outputs are
+backed up.  Pass ``--no-resume`` to force regeneration from the beginning. The
+checkpoint is deleted once a run finishes cleanly.
 
 Pass ``--append`` to add new conversations to an existing output file instead of
 replacing it. Existing records are preserved, included in summary metrics, and
-not backed up. BioASQ IDs already present in the output are excluded from the
+not backed up. Source IDs already present in the output are excluded from the
 sampling pool so each ``conversation_id`` appears at most once. Interrupted
 append runs resume the same way as normal runs when the configuration matches.
 A warning is emitted when fewer new conversations are written than requested.
@@ -37,6 +45,11 @@ Examples:
         --base-url http://0.0.0.0:8000 \\
         --validation-model Qwen/Qwen3.5-4B \\
         --validation-base-url http://0.0.0.0:8001
+
+    # Use MASH-QA as the source dataset:
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --dataset mashqa \\
+        --num-conversations 15
 
     # Append a new batch to an existing dataset instead of replacing it:
     PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
@@ -64,12 +77,12 @@ if _src_path not in sys.path:
     sys.path.insert(0, _src_path)
 
 try:
-    from spikes.biomedical.dataset import load_bioasq_sample
-    from spikes.biomedical.generate import build_conversation
+    from spikes.biomedical.dataset import load_bioasq_sample, load_mashqa_sample
+    from spikes.biomedical.generate import build_conversation, build_conversation_mashqa
     from spikes.biomedical.persona import generate_persona
 except ModuleNotFoundError:
-    from dataset import load_bioasq_sample
-    from generate import build_conversation
+    from dataset import load_bioasq_sample, load_mashqa_sample
+    from generate import build_conversation, build_conversation_mashqa
     from persona import generate_persona
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -85,8 +98,10 @@ DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
 DEFAULT_VALIDATION_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_VALIDATION_BASE_URL = "http://0.0.0.0:8000"
 DEFAULT_BIOASQ_DIR = Path("spikes/biomedical/BioASQ")
+DEFAULT_MASHQA_DIR = Path("spikes/biomedical/MASH-QA")
 DEFAULT_BACKUP_DIR = Path("spikes/biomedical/backups")
 _CONVERSATION_ID_PREFIX = "bioasq-"
+_MASHQA_CONVERSATION_ID_PREFIX = "mash-qa-"
 
 # Bumped whenever the checkpoint payload schema changes in a way that makes
 # older checkpoints unsafe to resume from.
@@ -146,16 +161,15 @@ def _run_fingerprint(
 ) -> dict:
     """Return the config identity that two runs must share to resume each other.
 
-    Any field that changes which records are selected (seed, count, source dir,
-    type filter) or how conversations are generated (models, base URLs, think
-    flags) is included. If any of these differ, resuming would splice together
-    inconsistent data, so a mismatch forces a fresh run.
+    Any field that changes which records are selected (seed, count, dataset,
+    source dir, type filter) or how conversations are generated (models, base
+    URLs, think flags) is included. If any of these differ, resuming would
+    splice together inconsistent data, so a mismatch forces a fresh run.
     """
-    return {
+    fp: dict = {
         "seed": args.seed,
         "num_conversations": args.num_conversations,
-        "bioasq_dir": str(args.bioasq_dir),
-        "all_question_types": bool(args.all_question_types),
+        "dataset": args.dataset,
         "model": args.model,
         "base_url": args.base_url,
         "validation_model": validation_model,
@@ -164,6 +178,12 @@ def _run_fingerprint(
         "validation_think": bool(validation_think),
         "append": bool(args.append),
     }
+    if args.dataset == "bioasq":
+        fp["bioasq_dir"] = str(args.bioasq_dir)
+        fp["all_question_types"] = bool(args.all_question_types)
+    else:
+        fp["mashqa_dir"] = str(args.mashqa_dir)
+    return fp
 
 
 def _encode_rng_state(state: tuple) -> list:
@@ -273,26 +293,32 @@ def _load_resume_state(
     }
 
 
-def _extract_bioasq_ids(conversations: list[dict]) -> set[str]:
-    """Collect BioASQ IDs from conversations already stored in the output file.
+def _extract_source_ids(conversations: list[dict], *, dataset: str) -> set[str]:
+    """Collect source IDs from conversations already stored in the output file.
 
-    Uses ``conversation_id`` (``bioasq-<id>``) when present, falling back to
-    ``metadata.source.bioasq_id``. Duplicate IDs in the file are collapsed.
+    Uses ``conversation_id`` (``bioasq-<id>`` or ``mash-qa-<id>``) when
+    present, falling back to ``metadata.source.bioasq_id`` /
+    ``metadata.source.mashqa_id``. Duplicate IDs in the file are collapsed.
     """
+    prefix = (
+        _CONVERSATION_ID_PREFIX if dataset == "bioasq" else _MASHQA_CONVERSATION_ID_PREFIX
+    )
+    source_id_field = "bioasq_id" if dataset == "bioasq" else "mashqa_id"
+
     ids: set[str] = set()
     for conversation in conversations:
-        bioasq_id = ""
+        source_id = ""
         conv_id = conversation.get("conversation_id")
-        if isinstance(conv_id, str) and conv_id.startswith(_CONVERSATION_ID_PREFIX):
-            bioasq_id = conv_id[len(_CONVERSATION_ID_PREFIX) :].strip()
-        if not bioasq_id:
+        if isinstance(conv_id, str) and conv_id.startswith(prefix):
+            source_id = conv_id[len(prefix):].strip()
+        if not source_id:
             metadata = conversation.get("metadata", {})
             if isinstance(metadata, dict):
                 source = metadata.get("source", {})
                 if isinstance(source, dict):
-                    bioasq_id = str(source.get("bioasq_id", "")).strip()
-        if bioasq_id:
-            ids.add(bioasq_id)
+                    source_id = str(source.get(source_id_field, "")).strip()
+        if source_id:
+            ids.add(source_id)
     return ids
 
 
@@ -350,7 +376,9 @@ def build_generator(model: str, base_url: str, *, think: bool = False):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate a synthetic BioASQ medical multi-turn PoC dataset.",
+        description=(
+            "Generate a synthetic biomedical multi-turn PoC dataset from BioASQ or MASH-QA."
+        ),
     )
     parser.add_argument(
         "--num-conversations",
@@ -416,16 +444,37 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--dataset",
+        choices=["bioasq", "mashqa"],
+        default="bioasq",
+        help="Source dataset to use for conversation generation (default: bioasq).",
+    )
+    parser.add_argument(
         "--bioasq-dir",
         type=Path,
         default=DEFAULT_BIOASQ_DIR,
-        help=f"Directory of BioASQ golden JSON files (default: {DEFAULT_BIOASQ_DIR}).",
+        help=(
+            f"Directory of BioASQ golden JSON files (default: {DEFAULT_BIOASQ_DIR}). "
+            "Only used when --dataset bioasq."
+        ),
+    )
+    parser.add_argument(
+        "--mashqa-dir",
+        type=Path,
+        default=DEFAULT_MASHQA_DIR,
+        help=(
+            f"Directory of MASH-QA JSON files (default: {DEFAULT_MASHQA_DIR}). "
+            "Only used when --dataset mashqa."
+        ),
     )
     parser.add_argument(
         "--all-question-types",
         action="store_true",
         default=False,
-        help="Include all BioASQ question types (default: factoid and list only).",
+        help=(
+            "Include all BioASQ question types (default: factoid and list only). "
+            "Only used when --dataset bioasq."
+        ),
     )
     parser.add_argument(
         "--no-resume",
@@ -480,6 +529,7 @@ class RunMetrics:
     followup_fallback_count: int = 0
     abstract_context_count: int = 0
     snippet_context_count: int = 0
+    webmd_article_context_count: int = 0
     total_followup_slots: int = 0
     total_unanswered_followup_turns: int = 0
     grounding_confidence_values: list[float] = field(default_factory=list)
@@ -501,7 +551,8 @@ class RunMetrics:
         pass False to avoid re-emitting warnings for work done in a prior run.
         """
         metadata = conversation.get("metadata", {})
-        bioasq_id = metadata.get("source", {}).get("bioasq_id", "unknown")
+        # Derive a display ID from the conversation_id (works for both datasets).
+        conv_id = conversation.get("conversation_id", "unknown")
 
         persona_meta = metadata.get("persona", {})
         persona_key = (
@@ -519,6 +570,8 @@ class RunMetrics:
             self.abstract_context_count += 1
         elif context_source == "snippets":
             self.snippet_context_count += 1
+        elif context_source == "webmd_article":
+            self.webmd_article_context_count += 1
 
         persona_validation = metadata.get("persona_validation", {})
         if log_warnings and (
@@ -529,7 +582,7 @@ class RunMetrics:
                 "Persona validation residual issues for conversation %d (%s): "
                 "final_issues=%s question_fit=%s",
                 index,
-                bioasq_id,
+                conv_id,
                 persona_validation.get("final_issues"),
                 persona_validation.get("question_fit_reason"),
             )
@@ -540,7 +593,7 @@ class RunMetrics:
                 logger.warning(
                     "Intent drift flagged for conversation %d (%s): %s",
                     index,
-                    bioasq_id,
+                    conv_id,
                     metadata["intent_drift_flag"].get("reason"),
                 )
 
@@ -550,7 +603,7 @@ class RunMetrics:
                 logger.warning(
                     "Exact answer coverage flagged for conversation %d (%s): %s",
                     index,
-                    bioasq_id,
+                    conv_id,
                     metadata["exact_answer_coverage_flag"].get("reason"),
                 )
 
@@ -560,7 +613,7 @@ class RunMetrics:
                 logger.warning(
                     "Duplicate user queries flagged for conversation %d (%s): %s",
                     index,
-                    bioasq_id,
+                    conv_id,
                     metadata["duplicate_user_query_flag"].get("pairs")
                     or metadata["duplicate_user_query_flag"].get("reason"),
                 )
@@ -576,7 +629,7 @@ class RunMetrics:
                 logger.warning(
                     "Unanswered follow-up(s) flagged for conversation %d (%s): turns %s",
                     index,
-                    bioasq_id,
+                    conv_id,
                     flagged_turns,
                 )
 
@@ -588,7 +641,7 @@ class RunMetrics:
                     "Fallback follow-up question(s) used for conversation %d (%s): "
                     "count=%s turns %s",
                     index,
-                    bioasq_id,
+                    conv_id,
                     fallback_meta.get("count"),
                     fallback_meta.get("turn_ids"),
                 )
@@ -652,6 +705,7 @@ def _build_dataset_summary(
             "followup_turn_slots": metrics.total_followup_slots,
             "pubmed_abstract_contexts": metrics.abstract_context_count,
             "snippet_fallback_contexts": metrics.snippet_context_count,
+            "webmd_article_contexts": metrics.webmd_article_context_count,
         },
         "aggregate_metrics": {
             "mean_followup_grounding_confidence": dataset_mean_grounding,
@@ -705,12 +759,15 @@ def main() -> None:
         None if args.no_resume else _load_resume_state(checkpoint_path, args.output, fingerprint)
     )
 
+    if args.dataset == "mashqa" and args.all_question_types:
+        logger.warning("--all-question-types is only applicable to BioASQ; ignoring.")
+
     metrics = RunMetrics()
     start_index = 0
     written_count = 0
     file_offset = 0
     file_mode = "w"
-    exclude_bioasq_ids: frozenset[str] = frozenset()
+    exclude_source_ids: frozenset[str] = frozenset()
     existing_conversations: list[dict] = []
 
     if resume_state is not None:
@@ -724,8 +781,10 @@ def main() -> None:
         existing_conversations = _truncate_output_to(args.output, keep_count)
         written_count = len(existing_conversations) - file_offset
         if file_offset:
-            exclude_bioasq_ids = frozenset(
-                _extract_bioasq_ids(existing_conversations[:file_offset])
+            exclude_source_ids = frozenset(
+                _extract_source_ids(
+                    existing_conversations[:file_offset], dataset=args.dataset
+                )
             )
         persona_rng.setstate(resume_state["rng_state"])
         file_mode = "a"
@@ -733,13 +792,15 @@ def main() -> None:
         if args.output.is_file():
             existing_conversations = _load_jsonl_conversations(args.output)
             file_offset = len(existing_conversations)
-            exclude_bioasq_ids = frozenset(_extract_bioasq_ids(existing_conversations))
+            exclude_source_ids = frozenset(
+                _extract_source_ids(existing_conversations, dataset=args.dataset)
+            )
             logger.info(
                 "Appending to existing output at %s (%d conversation(s) retained, "
-                "%d unique BioASQ ID(s) excluded from sampling).",
+                "%d unique source ID(s) excluded from sampling).",
                 args.output,
                 file_offset,
-                len(exclude_bioasq_ids),
+                len(exclude_source_ids),
             )
         else:
             logger.info(
@@ -759,26 +820,39 @@ def main() -> None:
         # A fresh run must not inherit a stale checkpoint from a previous config.
         checkpoint_path.unlink(missing_ok=True)
 
-    logger.info(
-        "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
-        args.num_conversations,
-        args.seed,
-        args.bioasq_dir,
-        args.all_question_types,
-    )
-    sample_kwargs: dict = {"seed": args.seed, "data_dir": args.bioasq_dir}
-    if args.all_question_types:
-        sample_kwargs["allowed_types"] = None
-    if exclude_bioasq_ids:
-        sample_kwargs["exclude_ids"] = exclude_bioasq_ids
-    records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
+    if args.dataset == "bioasq":
+        logger.info(
+            "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
+            args.num_conversations,
+            args.seed,
+            args.bioasq_dir,
+            args.all_question_types,
+        )
+        sample_kwargs: dict = {"seed": args.seed, "data_dir": args.bioasq_dir}
+        if args.all_question_types:
+            sample_kwargs["allowed_types"] = None
+        if exclude_source_ids:
+            sample_kwargs["exclude_ids"] = exclude_source_ids
+        records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
+    else:
+        logger.info(
+            "Loading %d MASH-QA records (seed=%d, dir=%s)...",
+            args.num_conversations,
+            args.seed,
+            args.mashqa_dir,
+        )
+        mashqa_kwargs: dict = {"seed": args.seed, "data_dir": args.mashqa_dir}
+        if exclude_source_ids:
+            mashqa_kwargs["exclude_ids"] = exclude_source_ids
+        records = load_mashqa_sample(args.num_conversations, **mashqa_kwargs)
+
     logger.info("Loaded %d records.", len(records))
     if args.append and len(records) < args.num_conversations:
         logger.warning(
-            "Append mode: only %d new BioASQ record(s) available after excluding "
-            "%d existing ID(s); requested %d.",
+            "Append mode: only %d new record(s) available after excluding "
+            "%d existing source ID(s); requested %d.",
             len(records),
-            len(exclude_bioasq_ids),
+            len(exclude_source_ids),
             args.num_conversations,
         )
 
@@ -806,28 +880,47 @@ def main() -> None:
             if i <= start_index:
                 continue
 
+            question_body = (
+                record.body if args.dataset == "bioasq" else record.question
+            )
             persona, persona_validation = generate_persona(
                 persona_rng,
-                question=record.body,
+                question=question_body,
                 validator=validator,
             )
+
+            if args.dataset == "bioasq":
+                source_id = record.bioasq_id
+                record_type = record.question_type
+            else:
+                source_id = record.mashqa_id
+                record_type = "webmd_qa"
             logger.info(
-                "[%d/%d] bioasq_id=%s type=%s persona=%s attempts=%s",
+                "[%d/%d] source_id=%s type=%s persona=%s attempts=%s",
                 i,
                 len(records),
-                record.bioasq_id,
-                record.question_type,
+                source_id,
+                record_type,
                 persona.slug,
                 persona_validation["attempts"],
             )
+
             try:
-                conversation = build_conversation(
-                    record,
-                    persona,
-                    generator,
-                    validator=validator,
-                    abstract_cache=abstract_cache,
-                )
+                if args.dataset == "bioasq":
+                    conversation = build_conversation(
+                        record,
+                        persona,
+                        generator,
+                        validator=validator,
+                        abstract_cache=abstract_cache,
+                    )
+                else:
+                    conversation = build_conversation_mashqa(
+                        record,
+                        persona,
+                        generator,
+                        validator=validator,
+                    )
             except Exception:
                 logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
                 # Record i is permanently consumed: the RNG has advanced past its
@@ -899,6 +992,7 @@ def main() -> None:
         "  context sources:\n"
         "    PubMed abstracts:      %d\n"
         "    snippet fallback:      %d\n"
+        "    WebMD articles:        %d\n"
         "  quality flags:\n"
         "    intent drift:          %d\n"
         "    exact answers not covered: %d\n"
@@ -920,6 +1014,7 @@ def main() -> None:
         summary_path,
         metrics.abstract_context_count,
         metrics.snippet_context_count,
+        metrics.webmd_article_context_count,
         metrics.intent_drift_flagged_count,
         metrics.coverage_flagged_count,
         metrics.duplicate_user_query_flagged_count,
