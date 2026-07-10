@@ -267,6 +267,45 @@ def load_bioasq_sample(
     return records
 
 
+def load_bioasq_record_by_id(
+    bioasq_id: str,
+    data_dir: Path | str | None = None,
+) -> "BioASQRecord | None":
+    """Return the BioASQ record whose ``id`` matches *bioasq_id*, or ``None``.
+
+    Scans all JSON files in *data_dir* and returns the first record whose
+    ``id`` field equals *bioasq_id* (exact string match). Returns ``None``
+    without raising if the ID is not found.
+
+    Args:
+        bioasq_id: The BioASQ question ID to look up.
+        data_dir: Directory containing BioASQ golden JSON files.
+
+    Raises:
+        FileNotFoundError: If *data_dir* is missing or contains no JSON files.
+        ValueError: If a JSON file is missing a top-level ``questions`` list.
+    """
+    for row in load_bioasq_questions(data_dir):
+        if str(row.get("id", "")).strip() == bioasq_id:
+            snippets = row.get("snippets", [])
+            if not isinstance(snippets, list):
+                snippets = []
+            return BioASQRecord(
+                bioasq_id=str(row.get("id", "")).strip(),
+                body=str(row.get("body", "")).strip(),
+                question_type=str(row.get("type", "")).lower(),
+                snippets=[s for s in snippets if isinstance(s, dict)],
+                documents=[
+                    str(document).strip()
+                    for document in row.get("documents", [])
+                    if str(document).strip()
+                ],
+                ideal_answers=_extract_ideal_answers(row.get("ideal_answer")),
+                exact_answer=_extract_exact_answer(row.get("exact_answer")),
+            )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # MASH-QA
 # ---------------------------------------------------------------------------
@@ -427,3 +466,32 @@ def load_mashqa_sample(
         )
         for row in selected
     ]
+
+
+def load_mashqa_record_by_id(
+    mashqa_id: str,
+    data_dir: Path | str | None = None,
+) -> "MashQARecord | None":
+    """Return the MASH-QA record whose ``id`` matches *mashqa_id*, or ``None``.
+
+    Scans all JSON files in *data_dir* and returns the first QA item whose
+    ``id`` field equals *mashqa_id* (exact string match). Returns ``None``
+    without raising if the ID is not found.
+
+    Args:
+        mashqa_id: The MASH-QA QA item ID to look up.
+        data_dir: Directory containing MASH-QA JSON files.
+
+    Raises:
+        FileNotFoundError: If *data_dir* is missing or contains no JSON files.
+    """
+    for row in load_mashqa_questions(data_dir):
+        if row["id"] == mashqa_id:
+            return MashQARecord(
+                mashqa_id=row["id"],
+                question=row["question"],
+                context=row["context"],
+                answer_text=row["answer_text"],
+                article_url=row["article_url"],
+            )
+    return None

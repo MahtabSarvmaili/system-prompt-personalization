@@ -56,6 +56,43 @@ Examples:
         --append \\
         --num-conversations 10 \\
         --seed 99
+
+    # Regenerate conversations that have any quality flag set to true:
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --regenerate-flagged
+
+    # Regenerate flagged conversations AND those with fallback follow-ups:
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --regenerate-flagged \\
+        --regenerate-fallback
+
+    # Regenerate only conversations with fallback follow-ups (no other flags required):
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --regenerate-fallback
+
+Regeneration mode
+-----------------
+Pass ``--regenerate-flagged`` to regenerate conversations that have any quality
+flag set to ``true`` (``intent_drift_flag``, ``exact_answer_coverage_flag``,
+``duplicate_user_query_flag``, or ``followup_unanswered_flag``).  Pass
+``--regenerate-fallback`` to also (or exclusively) regenerate conversations
+where ``followup_fallback_flag.count > 0``.  Both flags may be used together
+(their targets are unioned).
+
+In regeneration mode the dataset type is inferred automatically from each
+``conversation_id`` prefix (``bioasq-`` or ``mash-qa-``), so the file may
+contain a mix of BioASQ and MASH-QA conversations and both are handled in a
+single run.  ``--dataset``, ``--num-conversations``, and
+``--all-question-types`` are silently ignored.  ``--bioasq-dir`` and
+``--mashqa-dir`` are still used to locate source records.
+
+Progress is checkpointed to ``<output>.regen_checkpoint.json`` after every
+successful regeneration so that an interrupted run resumes from where it left
+off.  Pass ``--no-resume`` to force a fresh regeneration pass.  The output
+file is backed up before the first write, and each individual write is atomic
+(temp file + ``os.replace``).  If a source record cannot be found the original
+conversation is kept and a warning is emitted.  Regeneration mode is mutually
+exclusive with ``--append``.
 """
 
 from __future__ import annotations
@@ -78,7 +115,12 @@ if _src_path not in sys.path:
     sys.path.insert(0, _src_path)
 
 try:
-    from spikes.biomedical.dataset import load_bioasq_sample, load_mashqa_sample
+    from spikes.biomedical.dataset import (
+        load_bioasq_record_by_id,
+        load_bioasq_sample,
+        load_mashqa_record_by_id,
+        load_mashqa_sample,
+    )
     from spikes.biomedical.generate import (
         build_conversation,
         build_conversation_mashqa,
@@ -86,13 +128,18 @@ try:
     )
     from spikes.biomedical.persona import generate_persona
 except ModuleNotFoundError:
-    from dataset import load_bioasq_sample, load_mashqa_sample
-    from generate import (
+    from dataset import (  # type: ignore[no-redef]
+        load_bioasq_record_by_id,
+        load_bioasq_sample,
+        load_mashqa_record_by_id,
+        load_mashqa_sample,
+    )
+    from generate import (  # type: ignore[no-redef]
         build_conversation,
         build_conversation_mashqa,
         mashqa_conversation_quality_ok,
     )
-    from persona import generate_persona
+    from persona import generate_persona  # type: ignore[no-redef]
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 DEFAULT_LOG_DIR = Path("spikes/biomedical/logs")
@@ -508,6 +555,30 @@ def build_parser() -> argparse.ArgumentParser:
             "output file."
         ),
     )
+    parser.add_argument(
+        "--regenerate-flagged",
+        action="store_true",
+        default=False,
+        help=(
+            "Regenerate conversations in the output file that have any quality "
+            "flag set to true (intent_drift_flag, exact_answer_coverage_flag, "
+            "duplicate_user_query_flag, or followup_unanswered_flag). Each "
+            "matched conversation is regenerated in-place with a fresh persona. "
+            "The dataset type (BioASQ or MASH-QA) is inferred automatically from "
+            "each conversation_id. Mutually exclusive with --append."
+        ),
+    )
+    parser.add_argument(
+        "--regenerate-fallback",
+        action="store_true",
+        default=False,
+        help=(
+            "Regenerate conversations in the output file that have "
+            "followup_fallback_flag.count > 0. Can be used standalone or "
+            "combined with --regenerate-flagged (union of both sets). "
+            "Mutually exclusive with --append."
+        ),
+    )
     return parser
 
 
@@ -724,8 +795,401 @@ def _build_dataset_summary(
     }
 
 
+def _regen_checkpoint_path(output: Path) -> Path:
+    return output.parent / f"{output.stem}.regen_checkpoint.json"
+
+
+def _regen_fingerprint(
+    args: argparse.Namespace,
+    validation_model: str,
+    validation_base_url: str,
+    validation_think: bool,
+) -> dict:
+    """Return the config identity for a regeneration run.
+
+    Includes generation/validation model args, think flags, the output path,
+    and which regeneration flags are active. Seed is included because it
+    seeds the persona RNG for newly generated personas.
+    """
+    return {
+        "seed": args.seed,
+        "output": str(args.output),
+        "model": args.model,
+        "base_url": args.base_url,
+        "validation_model": validation_model,
+        "validation_base_url": validation_base_url,
+        "think": bool(args.think),
+        "validation_think": bool(validation_think),
+        "regenerate_flagged": bool(args.regenerate_flagged),
+        "regenerate_fallback": bool(args.regenerate_fallback),
+    }
+
+
+def _save_regen_checkpoint(
+    path: Path,
+    fingerprint: dict,
+    *,
+    completed_ids: set[str],
+    rng_state: tuple,
+) -> None:
+    """Atomically persist regeneration resume state."""
+    payload = {
+        "version": CHECKPOINT_VERSION,
+        "fingerprint": fingerprint,
+        "completed_ids": sorted(completed_ids),
+        "rng_state": _encode_rng_state(rng_state),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_regen_resume_state(
+    checkpoint_path: Path,
+    fingerprint: dict,
+) -> dict | None:
+    """Return validated regen resume state, or None to start fresh."""
+    if not checkpoint_path.is_file():
+        return None
+
+    try:
+        data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        logger.warning(
+            "Regen checkpoint at %s is unreadable; starting a fresh regen run.",
+            checkpoint_path,
+        )
+        return None
+
+    if data.get("version") != CHECKPOINT_VERSION:
+        logger.warning(
+            "Regen checkpoint version mismatch at %s (found %s, expected %s); "
+            "starting fresh.",
+            checkpoint_path,
+            data.get("version"),
+            CHECKPOINT_VERSION,
+        )
+        return None
+
+    if data.get("fingerprint") != fingerprint:
+        logger.warning(
+            "Regen checkpoint configuration at %s does not match the current run; "
+            "starting a fresh regen run.",
+            checkpoint_path,
+        )
+        return None
+
+    rng_state = _decode_rng_state(data.get("rng_state"))
+    if rng_state is None:
+        logger.warning(
+            "Regen checkpoint at %s has an invalid RNG state; starting fresh.",
+            checkpoint_path,
+        )
+        return None
+
+    return {
+        "completed_ids": set(data.get("completed_ids", [])),
+        "rng_state": rng_state,
+    }
+
+
+def _is_conversation_flagged(conversation: dict) -> bool:
+    """Return True if any quality flag in the conversation metadata is set."""
+    metadata = conversation.get("metadata", {})
+    return any(
+        isinstance(v, dict) and v.get("flagged") is True
+        for v in metadata.values()
+    )
+
+
+def _has_fallback_followups(conversation: dict) -> bool:
+    """Return True if the conversation has followup_fallback_flag.count > 0."""
+    metadata = conversation.get("metadata", {})
+    return metadata.get("followup_fallback_flag", {}).get("count", 0) > 0
+
+
+def _write_conversations_atomic(conversations: list[dict], output: Path) -> None:
+    """Rewrite *output* with all *conversations* atomically (temp + os.replace)."""
+    tmp_path = output.with_suffix(output.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        for conv in conversations:
+            fh.write(json.dumps(_serialise(conv), ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, output)
+
+
+def _run_regeneration(
+    args: argparse.Namespace,
+    generator,
+    validator,
+    persona_rng: random.Random,
+    validation_model: str,
+    validation_base_url: str,
+    validation_think: bool,
+) -> None:
+    """Regenerate flagged and/or fallback conversations in the output file in-place.
+
+    Each targeted conversation is replaced with a freshly generated one using
+    the same source record but a new persona. The output file is rewritten
+    atomically after each successful regeneration so that an interrupted run
+    can resume cleanly. A backup of the original file is always created before
+    any writes.
+    """
+    if not args.output.is_file():
+        logger.error(
+            "Regeneration mode requires an existing output file at %s; not found.",
+            args.output,
+        )
+        return
+
+    fingerprint = _regen_fingerprint(args, validation_model, validation_base_url, validation_think)
+    checkpoint_path = _regen_checkpoint_path(args.output)
+
+    resume_state = (
+        None
+        if args.no_resume
+        else _load_regen_resume_state(checkpoint_path, fingerprint)
+    )
+    completed_ids: set[str] = resume_state["completed_ids"] if resume_state else set()
+    if resume_state:
+        persona_rng.setstate(resume_state["rng_state"])
+        logger.info(
+            "Resuming regen run from checkpoint: %d conversation(s) already done.",
+            len(completed_ids),
+        )
+    else:
+        checkpoint_path.unlink(missing_ok=True)
+
+    conversations = _load_jsonl_conversations(args.output)
+    if not conversations:
+        logger.warning("Output file %s is empty; nothing to regenerate.", args.output)
+        return
+
+    # Identify target conversations (preserve original order, no duplicates).
+    seen: set[str] = set()
+    targets: list[int] = []
+    for idx, conv in enumerate(conversations):
+        cid = conv.get("conversation_id", "")
+        if not cid or cid in seen:
+            continue
+        if (
+            (args.regenerate_flagged and _is_conversation_flagged(conv))
+            or (args.regenerate_fallback and _has_fallback_followups(conv))
+        ):
+            seen.add(cid)
+            targets.append(idx)
+
+    if not targets:
+        logger.info("No conversations matched the regeneration criteria; nothing to do.")
+        return
+
+    flagged_count = sum(
+        1 for i in targets if _is_conversation_flagged(conversations[i])
+    )
+    fallback_only_count = sum(
+        1
+        for i in targets
+        if not _is_conversation_flagged(conversations[i])
+        and _has_fallback_followups(conversations[i])
+    )
+    logger.info(
+        "Found %d conversation(s) to regenerate (%d flagged, %d fallback-only).",
+        len(targets),
+        flagged_count,
+        fallback_only_count,
+    )
+
+    # Back up the current output before making any changes (only on a fresh run,
+    # not when resuming — the backup already exists from the first attempt).
+    if not resume_state:
+        backed_up = _backup_existing_outputs(args.output, DEFAULT_BACKUP_DIR)
+        if not backed_up:
+            logger.info(
+                "No existing output files to back up at %s.", args.output
+            )
+
+    abstract_cache: dict[str, dict[str, str]] = {}
+    skipped_count = 0
+    regenerated_count = 0
+
+    for list_idx in targets:
+        conv = conversations[list_idx]
+        cid = conv.get("conversation_id", "")
+
+        if cid in completed_ids:
+            logger.info("Skipping %s (already regenerated in a prior run).", cid)
+            regenerated_count += 1
+            continue
+
+        # Infer dataset and source ID from conversation_id.
+        if cid.startswith(_CONVERSATION_ID_PREFIX):
+            dataset = "bioasq"
+            source_id = cid[len(_CONVERSATION_ID_PREFIX):]
+        elif cid.startswith(_MASHQA_CONVERSATION_ID_PREFIX):
+            dataset = "mashqa"
+            source_id = cid[len(_MASHQA_CONVERSATION_ID_PREFIX):]
+        else:
+            logger.warning(
+                "Cannot infer dataset for conversation_id=%s; skipping.", cid
+            )
+            skipped_count += 1
+            continue
+
+        # Load the source record by ID.
+        if dataset == "bioasq":
+            record = load_bioasq_record_by_id(source_id, args.bioasq_dir)
+        else:
+            record = load_mashqa_record_by_id(source_id, args.mashqa_dir)
+
+        if record is None:
+            logger.warning(
+                "Source record %s not found in %s files; keeping original conversation.",
+                source_id,
+                dataset,
+            )
+            skipped_count += 1
+            continue
+
+        # Generate a fresh persona.
+        question_body = record.body if dataset == "bioasq" else record.question
+        persona, persona_validation = generate_persona(
+            persona_rng,
+            question=question_body,
+            dataset=dataset,
+            validator=validator,
+        )
+        logger.info(
+            "Regenerating %s (source_id=%s dataset=%s persona=%s)",
+            cid,
+            source_id,
+            dataset,
+            persona.slug,
+        )
+
+        try:
+            if dataset == "bioasq":
+                new_conversation = build_conversation(
+                    record,
+                    persona,
+                    generator,
+                    validator=validator,
+                    abstract_cache=abstract_cache,
+                )
+            else:
+                new_conversation = None
+                persona_validation_attempts: list[dict] = [persona_validation]
+                for mashqa_attempt in range(1, _MASHQA_CONVERSATION_MAX_ATTEMPTS + 1):
+                    if mashqa_attempt > 1:
+                        persona, persona_validation = generate_persona(
+                            persona_rng,
+                            question=question_body,
+                            dataset="mashqa",
+                            validator=validator,
+                        )
+                        persona_validation_attempts.append(persona_validation)
+                        logger.info(
+                            "Regen MASH-QA quality retry %d/%d for %s persona=%s",
+                            mashqa_attempt,
+                            _MASHQA_CONVERSATION_MAX_ATTEMPTS,
+                            cid,
+                            persona.slug,
+                        )
+                    new_conversation = build_conversation_mashqa(
+                        record,
+                        persona,
+                        generator,
+                        validator=validator,
+                    )
+                    if mashqa_conversation_quality_ok(new_conversation):
+                        break
+                    fallback_ratio = (
+                        new_conversation.get("metadata", {})
+                        .get("followup_fallback_flag", {})
+                        .get("ratio")
+                    )
+                    logger.warning(
+                        "MASH-QA regen for %s exceeded fallback ratio on attempt %d "
+                        "(ratio=%s).",
+                        cid,
+                        mashqa_attempt,
+                        fallback_ratio,
+                    )
+                if new_conversation is not None:
+                    new_conversation["metadata"]["mashqa_build_attempts"] = mashqa_attempt
+                    new_conversation["metadata"]["persona_validation_attempts"] = (
+                        persona_validation_attempts
+                    )
+        except Exception:
+            logger.error(
+                "Failed to regenerate %s; keeping original.", cid, exc_info=True
+            )
+            skipped_count += 1
+            _save_regen_checkpoint(
+                checkpoint_path,
+                fingerprint,
+                completed_ids=completed_ids,
+                rng_state=persona_rng.getstate(),
+            )
+            continue
+
+        new_conversation["metadata"]["persona_validation"] = persona_validation
+
+        conversations[list_idx] = new_conversation
+        _write_conversations_atomic(conversations, args.output)
+
+        completed_ids.add(cid)
+        regenerated_count += 1
+        _save_regen_checkpoint(
+            checkpoint_path,
+            fingerprint,
+            completed_ids=completed_ids,
+            rng_state=persona_rng.getstate(),
+        )
+
+    checkpoint_path.unlink(missing_ok=True)
+
+    # Rebuild summary over the full (now-updated) dataset.
+    metrics = RunMetrics()
+    for idx, conv in enumerate(conversations, start=1):
+        metrics.accumulate(conv, index=idx, total=len(conversations), log_warnings=False)
+
+    summary = _build_dataset_summary(
+        metrics,
+        conversations_written=len(conversations),
+        generation_model=args.model,
+        validation_model=validation_model,
+        seed=args.seed,
+        output=args.output,
+    )
+    summary_path = _summary_path(args.output)
+    summary_path.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    logger.info(
+        "Regeneration complete. %d regenerated, %d skipped (source not found or error). "
+        "Summary written to %s.",
+        regenerated_count,
+        skipped_count,
+        summary_path,
+    )
+
+
 def main() -> None:
     args = build_parser().parse_args()
+
+    in_regen_mode = args.regenerate_flagged or args.regenerate_fallback
+
+    if in_regen_mode and args.append:
+        build_parser().error(
+            "--regenerate-flagged/--regenerate-fallback cannot be combined with --append."
+        )
 
     validation_model = args.validation_model or DEFAULT_VALIDATION_MODEL
     validation_base_url = args.validation_base_url or DEFAULT_VALIDATION_BASE_URL
@@ -757,9 +1221,32 @@ def main() -> None:
     )
 
     persona_rng = random.Random(args.seed + 1)
-    abstract_cache: dict[str, dict[str, str]] = {}
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+
+    if in_regen_mode:
+        if args.dataset != "bioasq":
+            logger.info(
+                "--dataset=%s is ignored in regeneration mode; dataset is inferred "
+                "per-conversation from conversation_id.",
+                args.dataset,
+            )
+        if args.all_question_types:
+            logger.info(
+                "--all-question-types is ignored in regeneration mode."
+            )
+        _run_regeneration(
+            args,
+            generator,
+            validator,
+            persona_rng,
+            validation_model,
+            validation_base_url,
+            validation_think,
+        )
+        return
+
+    abstract_cache: dict[str, dict[str, str]] = {}
 
     fingerprint = _run_fingerprint(
         args, validation_model, validation_base_url, validation_think

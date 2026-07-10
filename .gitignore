@@ -208,4 +208,5 @@ spikes/history/
 spikes/biomedical/biomedical-reference.jsonl
 spikes/biomedical/biomedical-reference.summary.json
 spikes/biomedical/biomedical-reference.checkpoint.json
+spikes/biomedical/biomedical-reference.regen_checkpoint.json
 spikes/biomedical/backups/
