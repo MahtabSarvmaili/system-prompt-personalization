@@ -70,6 +70,10 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
         --regenerate-fallback
 
+    # Delete flagged conversations (keeps followup_fallback_flag-only rows):
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --cleanup-flagged
+
 Regeneration mode
 -----------------
 Pass ``--regenerate-flagged`` to regenerate conversations that have any quality
@@ -93,6 +97,15 @@ file is backed up before the first write, and each individual write is atomic
 (temp file + ``os.replace``).  If a source record cannot be found the original
 conversation is kept and a warning is emitted.  Regeneration mode is mutually
 exclusive with ``--append``.
+
+Cleanup mode
+------------
+Pass ``--cleanup-flagged`` to delete conversations that have any quality flag
+set to ``true`` (same criteria as ``--regenerate-flagged``). Conversations that
+only have ``followup_fallback_flag.count > 0`` are kept. The output and summary
+files are backed up before deletion, the remaining conversations are rewritten
+atomically, and the summary is rebuilt. Cleanup mode is mutually exclusive with
+``--append``, ``--regenerate-flagged``, and ``--regenerate-fallback``.
 """
 
 from __future__ import annotations
@@ -579,6 +592,20 @@ def build_parser() -> argparse.ArgumentParser:
             "Mutually exclusive with --append."
         ),
     )
+    parser.add_argument(
+        "--cleanup-flagged",
+        action="store_true",
+        default=False,
+        help=(
+            "Delete conversations in the output file that have any quality "
+            "flag set to true (intent_drift_flag, exact_answer_coverage_flag, "
+            "duplicate_user_query_flag, or followup_unanswered_flag). "
+            "Conversations that only have followup_fallback_flag.count > 0 "
+            "are kept. Creates a timestamped backup before rewriting the "
+            "output. Mutually exclusive with --append, --regenerate-flagged, "
+            "and --regenerate-fallback."
+        ),
+    )
     return parser
 
 
@@ -898,7 +925,13 @@ def _load_regen_resume_state(
 
 
 def _is_conversation_flagged(conversation: dict) -> bool:
-    """Return True if any quality flag in the conversation metadata is set."""
+    """Return True if any quality flag in the conversation metadata is set.
+
+    Quality flags use a ``flagged: true`` field (``intent_drift_flag``,
+    ``exact_answer_coverage_flag``, ``duplicate_user_query_flag``,
+    ``followup_unanswered_flag``, etc.). ``followup_fallback_flag`` tracks a
+    ``count`` instead and is therefore never treated as flagged here.
+    """
     metadata = conversation.get("metadata", {})
     return any(
         isinstance(v, dict) and v.get("flagged") is True
@@ -921,6 +954,77 @@ def _write_conversations_atomic(conversations: list[dict], output: Path) -> None
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp_path, output)
+
+
+def _run_cleanup_flagged(args: argparse.Namespace, validation_model: str) -> None:
+    """Delete flagged conversations from the output file, keeping fallback-only rows.
+
+    Creates a timestamped backup of the output and summary, removes every
+    conversation where :func:`_is_conversation_flagged` is true, rewrites the
+    remaining conversations atomically, and rebuilds the summary.
+    """
+    if not args.output.is_file():
+        logger.error(
+            "Cleanup mode requires an existing output file at %s; not found.",
+            args.output,
+        )
+        return
+
+    conversations = _load_jsonl_conversations(args.output)
+    if not conversations:
+        logger.warning("Output file %s is empty; nothing to clean up.", args.output)
+        return
+
+    kept: list[dict] = []
+    removed: list[str] = []
+    for conv in conversations:
+        if _is_conversation_flagged(conv):
+            removed.append(conv.get("conversation_id", "<missing-id>"))
+        else:
+            kept.append(conv)
+
+    if not removed:
+        logger.info("No flagged conversations found; nothing to delete.")
+        return
+
+    logger.info(
+        "Found %d flagged conversation(s) to delete (%d will remain): %s",
+        len(removed),
+        len(kept),
+        ", ".join(removed),
+    )
+
+    backed_up = _backup_existing_outputs(args.output, DEFAULT_BACKUP_DIR)
+    if not backed_up:
+        logger.info("No existing output files to back up at %s.", args.output)
+
+    _write_conversations_atomic(kept, args.output)
+
+    metrics = RunMetrics()
+    for idx, conv in enumerate(kept, start=1):
+        metrics.accumulate(conv, index=idx, total=len(kept), log_warnings=False)
+
+    summary = _build_dataset_summary(
+        metrics,
+        conversations_written=len(kept),
+        generation_model=args.model,
+        validation_model=validation_model,
+        seed=args.seed,
+        output=args.output,
+    )
+    summary_path = _summary_path(args.output)
+    summary_path.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    logger.info(
+        "Cleanup complete. Deleted %d flagged conversation(s); %d remaining. "
+        "Summary written to %s.",
+        len(removed),
+        len(kept),
+        summary_path,
+    )
 
 
 def _run_regeneration(
@@ -1185,6 +1289,13 @@ def main() -> None:
     args = build_parser().parse_args()
 
     in_regen_mode = args.regenerate_flagged or args.regenerate_fallback
+    in_cleanup_mode = bool(args.cleanup_flagged)
+
+    if in_cleanup_mode and (in_regen_mode or args.append):
+        build_parser().error(
+            "--cleanup-flagged cannot be combined with --append, "
+            "--regenerate-flagged, or --regenerate-fallback."
+        )
 
     if in_regen_mode and args.append:
         build_parser().error(
@@ -1199,6 +1310,11 @@ def main() -> None:
 
     log_path = _configure_logging(DEFAULT_LOG_DIR)
     logger.info("Logging to %s", log_path)
+
+    if in_cleanup_mode:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        _run_cleanup_flagged(args, validation_model)
+        return
 
     logger.info(
         "Building generation model: model=%s base_url=%s think=%s",
