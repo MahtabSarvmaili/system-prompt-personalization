@@ -1452,15 +1452,22 @@ def main() -> None:
                 )
                 continue
 
-            result = run_conversation(
-                conversation,
-                conversation_index,
-                generator,
-                judge,
-                run_config,
-                dump_dir=dump_dir,
-                load_dir=load_dir,
-            )
+            try:
+                result = run_conversation(
+                    conversation,
+                    conversation_index,
+                    generator,
+                    judge,
+                    run_config,
+                    dump_dir=dump_dir,
+                    load_dir=load_dir,
+                )
+            except Exception:
+                logger.exception(
+                    "Conversation index=%d failed; skipping to next.",
+                    conversation_index,
+                )
+                continue
 
             if result is None:
                 # generate_only mode: no result file to write.
