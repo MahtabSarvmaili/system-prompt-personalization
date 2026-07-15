@@ -1,0 +1,1309 @@
+"""Generate a comprehensive analysis report from biomedical_persona_eval.py results.
+
+Aggregates one or more per-conversation result JSON files produced by
+``biomedical_persona_eval.py`` and produces:
+
+  - Bar charts (mean +/- SEM) of composite rubric-judge scores per system
+    prompting method.
+  - Heat maps of mean per-rubric-dimension scores per method.
+  - Score-distribution box plots per method.
+  - Pairwise statistical significance tests (Wilcoxon signed-rank, paired by
+    conversation, Holm-Bonferroni corrected for multiple comparisons).
+  - Per-turn ranking / win-rate tables.
+  - Judge data-quality diagnostics (null-score and parse-error rates).
+  - A pairwise-judge win-rate heat map, when pairwise judge data is present.
+
+All of the above are computed at three levels of aggregation: overall,
+per conversation-length subset, and per source dataset (BioASQ / MASH-QA).
+Every figure is backed by a CSV + JSON file of the exact numbers used to
+draw it, and everything is consolidated into a single self-contained HTML
+report (all images are inlined as base64 PNGs; no external assets).
+
+By default, the script locates the most recent evaluation run in
+``spikes/results/biomedical_eval`` (all result files sharing the newest
+file's run configuration). Pass ``--results-dir`` to instead aggregate
+every conforming result file found anywhere under a given directory.
+
+Examples:
+
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval_analysis.py
+
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval_analysis.py \\
+        --results-dir spikes/results/biomedical_eval
+
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval_analysis.py \\
+        --results-dir spikes/results/biomedical_eval --output-dir /tmp/report
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import itertools
+import json
+import logging
+import math
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from html import escape
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy import stats as scipy_stats
+
+_src_path = str(Path(__file__).resolve().parents[1] / "src")
+if _src_path not in sys.path:
+    sys.path.insert(0, _src_path)
+
+try:
+    from spikes.rubric_judge import DIMENSION_WEIGHTS, _DIMENSIONS
+except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
+    from rubric_judge import DIMENSION_WEIGHTS, _DIMENSIONS  # type: ignore
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_RESULTS_DIR = Path("spikes/results/biomedical_eval")
+DEFAULT_OUTPUT_ROOT = Path("spikes/results/biomedical_eval_analysis")
+DEFAULT_ALPHA = 0.05
+DEFAULT_MIN_CONVERSATIONS_PER_GROUP = 2
+_CONFIG_IGNORE_KEYS = frozenset({"conversation_index"})
+
+CANONICAL_METHOD_ORDER: list[str] = [
+    "static",
+    "misleading_static",
+    "structured_persona_and_history",
+    "structured_persona_and_history_template",
+    "freeform_persona_and_history",
+    "freeform_persona_and_history_template",
+    "emg_persona_and_history",
+    "emg_persona_and_history_template",
+    "mem0g_persona_and_history",
+    "mem0g_persona_and_history_template",
+]
+
+METHOD_LABELS: dict[str, str] = {
+    "static": "Static",
+    "misleading_static": "Misleading Static",
+    "structured_persona_and_history": "Structured (Generated)",
+    "structured_persona_and_history_template": "Structured (Template)",
+    "freeform_persona_and_history": "Freeform (Generated)",
+    "freeform_persona_and_history_template": "Freeform (Template)",
+    "emg_persona_and_history": "EMG (Generated)",
+    "emg_persona_and_history_template": "EMG (Template)",
+    "mem0g_persona_and_history": "Mem0g (Generated)",
+    "mem0g_persona_and_history_template": "Mem0g (Template)",
+}
+
+_METHOD_FAMILY: dict[str, str] = {
+    "static": "baseline",
+    "misleading_static": "baseline",
+    "structured_persona_and_history": "structured",
+    "structured_persona_and_history_template": "structured",
+    "freeform_persona_and_history": "freeform",
+    "freeform_persona_and_history_template": "freeform",
+    "emg_persona_and_history": "emg",
+    "emg_persona_and_history_template": "emg",
+    "mem0g_persona_and_history": "mem0g",
+    "mem0g_persona_and_history_template": "mem0g",
+}
+
+_FAMILY_COLOR: dict[str, str] = {
+    "baseline": "#8c8c8c",
+    "structured": "#4C72B0",
+    "freeform": "#55A868",
+    "emg": "#C44E52",
+    "mem0g": "#8172B2",
+    "other": "#333333",
+}
+
+# Generated-vs-template pairs, used for the "Key Findings" delta summary.
+_GENERATED_TEMPLATE_FAMILIES: list[str] = ["structured", "freeform", "emg", "mem0g"]
+
+DIMENSION_ORDER: list[str] = list(_DIMENSIONS.keys())
+
+
+def method_label(name: str) -> str:
+    """Human-readable label for a system prompting method key."""
+    return METHOD_LABELS.get(name, name)
+
+
+def dimension_label(name: str) -> str:
+    """Human-readable label for a rubric dimension key."""
+    meta = _DIMENSIONS.get(name)
+    return meta["label"] if meta else name
+
+
+def order_methods(present: set[str] | list[str]) -> list[str]:
+    """Order method names by the canonical evaluation order, unknowns last (alpha)."""
+    present_set = set(present)
+    ordered = [m for m in CANONICAL_METHOD_ORDER if m in present_set]
+    extra = sorted(present_set - set(ordered))
+    return ordered + extra
+
+
+def _lighten_hex(hex_color: str, amount: float) -> str:
+    """Blend a hex color toward white by ``amount`` in [0, 1]."""
+    hex_color = hex_color.lstrip("#")
+    r, g, b = (int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+    r = round(r + (255 - r) * amount)
+    g = round(g + (255 - g) * amount)
+    b = round(b + (255 - b) * amount)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def method_color(method: str) -> str:
+    """Return a color for *method*, lightened for the fixed-template variant."""
+    family = _METHOD_FAMILY.get(method, "other")
+    base = _FAMILY_COLOR.get(family, _FAMILY_COLOR["other"])
+    return _lighten_hex(base, 0.45) if method.endswith("_template") else base
+
+
+_DATASET_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("bioasq", "BioASQ"),
+    ("mash", "MASH-QA"),
+)
+
+
+def infer_dataset(conversation_id: str) -> str:
+    """Infer the source dataset from a conversation_id prefix.
+
+    Result files do not carry dataset metadata directly (it is dropped by
+    ``build_conversation_result`` in biomedical_persona_eval.py), so this is
+    inferred from the ``bioasq-`` / ``mash-`` conversation_id prefix used by
+    ``spikes/biomedical/generate.py``.
+    """
+    lowered = conversation_id.lower()
+    for prefix, label in _DATASET_PREFIXES:
+        if lowered.startswith(prefix):
+            return label
+    return "Unknown"
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ConversationRecord:
+    """Parsed per-conversation data extracted from one result JSON file."""
+
+    path: Path
+    config: dict[str, Any]
+    conversation_id: str
+    dataset: str
+    num_turns: int
+    trimmed_turns: int
+    methods: list[str]
+    composite_scores: dict[str, list[float]]
+    ranks: dict[str, list[int]]
+    dimension_scores: dict[str, dict[str, list[float | None]]]
+    dimension_parse_errors: dict[str, dict[str, list[bool]]]
+    pairwise_wins: dict[str, dict[str, float]] | None
+
+
+@dataclass
+class Level:
+    """One level-of-aggregation grouping (overall / by length / by dataset)."""
+
+    key: str
+    title: str
+    description: str
+    cohort: list[ConversationRecord]
+
+
+# ---------------------------------------------------------------------------
+# Discovery & loading
+# ---------------------------------------------------------------------------
+
+
+def _load_json(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        logger.warning("Could not parse %s as JSON; skipping.", path, exc_info=True)
+        return None
+
+
+def _is_conforming_result(data: Any) -> bool:
+    """Return True if *data* looks like a biomedical_persona_eval.py result file."""
+    if not isinstance(data, dict):
+        return False
+    if not all(k in data for k in ("config", "conversation", "evaluation")):
+        return False
+    conversation = data.get("conversation")
+    if not isinstance(conversation, dict) or not conversation.get("turns"):
+        return False
+    evaluation = data.get("evaluation")
+    return isinstance(evaluation, dict) and bool(evaluation.get("method_averages"))
+
+
+def discover_conforming_files(directory: Path, *, recursive: bool) -> list[Path]:
+    """Find result JSON files under *directory*, skipping dump/ trees and junk files."""
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Results directory not found: {directory}")
+    pattern = "**/*.json" if recursive else "*.json"
+    candidates = sorted(directory.glob(pattern))
+    conforming: list[Path] = []
+    for path in candidates:
+        if "dump" in path.relative_to(directory).parts[:-1]:
+            continue
+        data = _load_json(path)
+        if data is not None and _is_conforming_result(data):
+            conforming.append(path)
+    return conforming
+
+
+def _config_signature(config: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """A hashable signature identifying "the same run" (ignores per-conversation keys)."""
+    items = sorted(
+        (k, json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else v)
+        for k, v in config.items()
+        if k not in _CONFIG_IGNORE_KEYS
+    )
+    return tuple(items)
+
+
+def select_most_recent_run_files(directory: Path) -> list[Path]:
+    """Return all result files sharing the run config of the most recently written file."""
+    files = discover_conforming_files(directory, recursive=False)
+    if not files:
+        raise FileNotFoundError(
+            f"No conforming biomedical_persona_eval.py result files found in {directory}."
+        )
+    files_by_mtime = sorted(files, key=lambda p: p.stat().st_mtime)
+    newest = files_by_mtime[-1]
+    newest_data = _load_json(newest)
+    assert newest_data is not None
+    reference_sig = _config_signature(newest_data["config"])
+
+    selected: list[Path] = []
+    for path in files_by_mtime:
+        data = _load_json(path)
+        if data is not None and _config_signature(data["config"]) == reference_sig:
+            selected.append(path)
+    return selected
+
+
+def resolve_input_files(results_dir: Path | None) -> tuple[list[Path], bool]:
+    """Return (file paths to aggregate, whether an explicit directory was given)."""
+    if results_dir is not None:
+        files = discover_conforming_files(results_dir, recursive=True)
+        if not files:
+            raise FileNotFoundError(
+                f"No conforming biomedical_persona_eval.py result files found "
+                f"anywhere under {results_dir}."
+            )
+        return files, True
+    return select_most_recent_run_files(DEFAULT_RESULTS_DIR), False
+
+
+# ---------------------------------------------------------------------------
+# Parsing result files into ConversationRecord
+# ---------------------------------------------------------------------------
+
+
+def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | None:
+    """Extract a ConversationRecord from one loaded result JSON, or None if empty."""
+    conversation = data.get("conversation", {})
+    evaluation = data.get("evaluation", {})
+    turns = evaluation.get("turns", [])
+    if not turns:
+        return None
+
+    methods: list[str] = []
+    composite: dict[str, list[float]] = defaultdict(list)
+    ranks: dict[str, list[int]] = defaultdict(list)
+    dim_scores: dict[str, dict[str, list[float | None]]] = defaultdict(lambda: defaultdict(list))
+    dim_parse_err: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
+
+    for turn in turns:
+        candidates = turn.get("candidates", {})
+        for name, cand in candidates.items():
+            if name not in methods:
+                methods.append(name)
+            score = cand.get("score")
+            if isinstance(score, (int, float)):
+                composite[name].append(float(score))
+            rank = cand.get("rank")
+            if isinstance(rank, int):
+                ranks[name].append(rank)
+            for dim, entry in cand.get("dimension_scores", {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                value = entry.get("score")
+                dim_scores[name][dim].append(
+                    float(value) if isinstance(value, (int, float)) else None
+                )
+                dim_parse_err[name][dim].append(bool(entry.get("parse_error")))
+
+    if not methods:
+        return None
+
+    pairwise = evaluation.get("pairwise")
+    wins_matrix = None
+    if isinstance(pairwise, dict) and isinstance(pairwise.get("wins_matrix"), dict):
+        wins_matrix = pairwise["wins_matrix"]
+
+    conversation_id = str(conversation.get("id", path.stem))
+    return ConversationRecord(
+        path=path,
+        config=data.get("config", {}),
+        conversation_id=conversation_id,
+        dataset=infer_dataset(conversation_id),
+        num_turns=len(conversation.get("turns", [])),
+        trimmed_turns=int(conversation.get("trimmed_turns", 0) or 0),
+        methods=methods,
+        composite_scores=dict(composite),
+        ranks=dict(ranks),
+        dimension_scores={k: dict(v) for k, v in dim_scores.items()},
+        dimension_parse_errors={k: dict(v) for k, v in dim_parse_err.items()},
+        pairwise_wins=wins_matrix,
+    )
+
+
+def load_records(paths: list[Path]) -> list[ConversationRecord]:
+    """Load and parse all result files, skipping any that yield no usable data."""
+    records: list[ConversationRecord] = []
+    for path in paths:
+        data = _load_json(path)
+        if data is None:
+            continue
+        record = parse_result_file(path, data)
+        if record is None:
+            logger.warning("%s: no usable evaluation turns found; skipping.", path)
+            continue
+        records.append(record)
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Levels of aggregation
+# ---------------------------------------------------------------------------
+
+
+def build_levels(
+    records: list[ConversationRecord],
+    *,
+    min_conversations: int,
+) -> tuple[list[Level], dict[str, Any]]:
+    """Build the overall / by-length / by-dataset levels, plus a note of skipped groups."""
+    skipped: dict[str, list[str]] = {"by_length": [], "by_dataset": []}
+    levels = [
+        Level(
+            key="overall",
+            title="Overall (All Evaluated Conversations)",
+            description=f"Cumulative results across all {len(records)} evaluated conversations.",
+            cohort=records,
+        )
+    ]
+
+    by_length: dict[int, list[ConversationRecord]] = defaultdict(list)
+    for rec in records:
+        by_length[rec.num_turns].append(rec)
+    for length in sorted(by_length):
+        cohort = by_length[length]
+        if len(cohort) < min_conversations:
+            skipped["by_length"].append(f"{length}-turn (n={len(cohort)})")
+            continue
+        levels.append(
+            Level(
+                key=f"length_{length}",
+                title=f"{length}-Turn Conversations",
+                description=f"Conversations with exactly {length} evaluated turns (n={len(cohort)}).",
+                cohort=cohort,
+            )
+        )
+
+    by_dataset: dict[str, list[ConversationRecord]] = defaultdict(list)
+    for rec in records:
+        by_dataset[rec.dataset].append(rec)
+    for dataset in sorted(by_dataset):
+        cohort = by_dataset[dataset]
+        if len(cohort) < min_conversations:
+            skipped["by_dataset"].append(f"{dataset} (n={len(cohort)})")
+            continue
+        levels.append(
+            Level(
+                key=f"dataset_{dataset.lower().replace('-', '_')}",
+                title=f"Dataset: {dataset}",
+                description=f"Conversations sourced from {dataset} (n={len(cohort)}).",
+                cohort=cohort,
+            )
+        )
+
+    return levels, skipped
+
+
+# ---------------------------------------------------------------------------
+# Statistics: composite score
+# ---------------------------------------------------------------------------
+
+
+def build_composite_matrix(cohort: list[ConversationRecord], methods: list[str]) -> pd.DataFrame:
+    """conversation_id x method matrix of the per-conversation mean composite score."""
+    rows = []
+    for rec in cohort:
+        row: dict[str, Any] = {"conversation_id": rec.conversation_id}
+        for method in methods:
+            scores = rec.composite_scores.get(method, [])
+            row[method] = float(np.mean(scores)) if scores else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def compute_composite_stats(matrix: pd.DataFrame, methods: list[str]) -> pd.DataFrame:
+    """Per-method mean/SEM/std of the conversation-level composite score means."""
+    rows = []
+    for method in methods:
+        values = matrix[method].dropna().to_numpy() if method in matrix else np.array([])
+        n = len(values)
+        mean = float(np.mean(values)) if n else float("nan")
+        sem = float(scipy_stats.sem(values)) if n > 1 else 0.0 if n == 1 else float("nan")
+        std = float(np.std(values, ddof=1)) if n > 1 else 0.0
+        rows.append({
+            "method": method,
+            "label": method_label(method),
+            "n_conversations": n,
+            "mean_score": mean,
+            "sem": sem,
+            "std": std,
+        })
+    return pd.DataFrame(rows).sort_values("mean_score", ascending=False, na_position="last").reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Statistics: per-dimension
+# ---------------------------------------------------------------------------
+
+
+def compute_dimension_stats(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+) -> pd.DataFrame:
+    """Long-format per-method-per-dimension mean/SEM, averaged per conversation first."""
+    rows = []
+    for method in methods:
+        for dim in dimensions:
+            conv_means: list[float] = []
+            for rec in cohort:
+                scores = rec.dimension_scores.get(method, {}).get(dim, [])
+                non_null = [s for s in scores if s is not None]
+                if non_null:
+                    conv_means.append(float(np.mean(non_null)))
+            n = len(conv_means)
+            mean = float(np.mean(conv_means)) if n else float("nan")
+            sem = float(scipy_stats.sem(conv_means)) if n > 1 else 0.0 if n == 1 else float("nan")
+            rows.append({
+                "method": method,
+                "label": method_label(method),
+                "dimension": dim,
+                "dimension_label": dimension_label(dim),
+                "weight": DIMENSION_WEIGHTS.get(dim, float("nan")),
+                "n_conversations": n,
+                "mean_score": mean,
+                "sem": sem,
+            })
+    return pd.DataFrame(rows)
+
+
+def pivot_dimension_matrix(
+    dimension_stats: pd.DataFrame, methods: list[str], dimensions: list[str]
+) -> pd.DataFrame:
+    """dimension x method matrix of mean scores, for the heat map."""
+    pivot = dimension_stats.pivot(index="dimension", columns="method", values="mean_score")
+    return pivot.reindex(index=dimensions, columns=methods)
+
+
+# ---------------------------------------------------------------------------
+# Statistics: win rates / rankings
+# ---------------------------------------------------------------------------
+
+
+def compute_win_rate_table(cohort: list[ConversationRecord], methods: list[str]) -> pd.DataFrame:
+    """Per-method rank-frequency distribution and mean rank, averaged per conversation."""
+    max_rank = len(methods)
+    rows = []
+    for method in methods:
+        distributions: list[np.ndarray] = []
+        mean_ranks: list[float] = []
+        for rec in cohort:
+            rank_list = rec.ranks.get(method, [])
+            if not rank_list:
+                continue
+            dist = np.zeros(max_rank)
+            for r in rank_list:
+                if 1 <= r <= max_rank:
+                    dist[r - 1] += 1
+            distributions.append(dist / len(rank_list))
+            mean_ranks.append(float(np.mean(rank_list)))
+
+        row: dict[str, Any] = {
+            "method": method,
+            "label": method_label(method),
+            "n_conversations": len(distributions),
+        }
+        if distributions:
+            avg_dist = np.mean(distributions, axis=0)
+        else:
+            avg_dist = np.full(max_rank, np.nan)
+        for i in range(max_rank):
+            row[f"rank_{i + 1}_rate"] = avg_dist[i]
+        row["mean_rank"] = float(np.mean(mean_ranks)) if mean_ranks else float("nan")
+        rows.append(row)
+    return pd.DataFrame(rows).sort_values("mean_rank", na_position="last").reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Statistics: judge data quality
+# ---------------------------------------------------------------------------
+
+
+def compute_null_rate_table(
+    cohort: list[ConversationRecord], methods: list[str], dimensions: list[str]
+) -> pd.DataFrame:
+    """Per-method-per-dimension null-score rate and parse-error rate, pooled over turns."""
+    rows = []
+    for method in methods:
+        for dim in dimensions:
+            total = 0
+            null_count = 0
+            parse_err_count = 0
+            for rec in cohort:
+                scores = rec.dimension_scores.get(method, {}).get(dim, [])
+                errs = rec.dimension_parse_errors.get(method, {}).get(dim, [])
+                total += len(scores)
+                null_count += sum(1 for s in scores if s is None)
+                parse_err_count += sum(1 for e in errs if e)
+            rows.append({
+                "method": method,
+                "label": method_label(method),
+                "dimension": dim,
+                "dimension_label": dimension_label(dim),
+                "nullable_by_design": bool(_DIMENSIONS.get(dim, {}).get("nullable", False)),
+                "n_scored_turns": total,
+                "null_rate": (null_count / total) if total else float("nan"),
+                "parse_error_rate": (parse_err_count / total) if total else float("nan"),
+            })
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Statistics: pairwise significance
+# ---------------------------------------------------------------------------
+
+
+def paired_wilcoxon(x: np.ndarray, y: np.ndarray) -> tuple[float, float, int]:
+    """Paired Wilcoxon signed-rank test; returns (statistic, p_value, n) tolerating edge cases."""
+    n = len(x)
+    if n < 1:
+        return float("nan"), float("nan"), n
+    diffs = x - y
+    if np.allclose(diffs, 0.0):
+        return 0.0, 1.0, n
+    try:
+        stat, p = scipy_stats.wilcoxon(x, y)
+        return float(stat), float(p), n
+    except ValueError as exc:
+        logger.debug("Wilcoxon test could not be computed (n=%d): %s", n, exc)
+        return float("nan"), float("nan"), n
+
+
+def holm_bonferroni(p_values: list[float]) -> list[float]:
+    """Holm step-down adjusted p-values, preserving input order. NaNs pass through as NaN."""
+    testable = [(i, p) for i, p in enumerate(p_values) if not math.isnan(p)]
+    testable.sort(key=lambda t: t[1])
+    m = len(testable)
+    adjusted = [float("nan")] * len(p_values)
+    running_max = 0.0
+    for rank, (i, p) in enumerate(testable):
+        adj = min(1.0, p * (m - rank))
+        running_max = max(running_max, adj)
+        adjusted[i] = running_max
+    return adjusted
+
+
+def compute_significance_table(
+    matrix: pd.DataFrame, methods: list[str], alpha: float
+) -> pd.DataFrame:
+    """Paired Wilcoxon signed-rank test between every method pair, Holm-corrected."""
+    rows = []
+    for a, b in itertools.combinations(methods, 2):
+        sub = matrix[[a, b]].dropna()
+        x, y = sub[a].to_numpy(), sub[b].to_numpy()
+        stat, p, n = paired_wilcoxon(x, y)
+        rows.append({
+            "method_a": a,
+            "label_a": method_label(a),
+            "method_b": b,
+            "label_b": method_label(b),
+            "n_paired": n,
+            "mean_a": float(np.mean(x)) if n else float("nan"),
+            "mean_b": float(np.mean(y)) if n else float("nan"),
+            "mean_diff": float(np.mean(x - y)) if n else float("nan"),
+            "statistic": stat,
+            "p_value": p,
+            "low_power": n < 6,
+        })
+    p_adj = holm_bonferroni([r["p_value"] for r in rows])
+    for row, adj in zip(rows, p_adj):
+        row["p_adj"] = adj
+        row["significant"] = (not math.isnan(adj)) and adj < alpha
+    df = pd.DataFrame(rows)
+    return df.sort_values("p_adj", na_position="last").reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Statistics: pairwise judge win rates (optional)
+# ---------------------------------------------------------------------------
+
+
+def aggregate_pairwise_win_rates(
+    cohort: list[ConversationRecord], methods: list[str]
+) -> pd.DataFrame | None:
+    """Aggregate the per-conversation fractional wins_matrix into a win-rate matrix."""
+    matrices = [rec.pairwise_wins for rec in cohort if rec.pairwise_wins]
+    if not matrices:
+        return None
+
+    totals: dict[str, dict[str, float]] = {a: {b: 0.0 for b in methods} for a in methods}
+    for wm in matrices:
+        for a in methods:
+            for b in methods:
+                if a == b:
+                    continue
+                totals[a][b] += float(wm.get(a, {}).get(b, 0.0))
+
+    rate = pd.DataFrame(index=methods, columns=methods, dtype=float)
+    for a in methods:
+        for b in methods:
+            if a == b:
+                rate.loc[a, b] = np.nan
+                continue
+            total = totals[a][b] + totals[b][a]
+            rate.loc[a, b] = (totals[a][b] / total) if total > 0 else np.nan
+    return rate
+
+
+# ---------------------------------------------------------------------------
+# Figures
+# ---------------------------------------------------------------------------
+
+
+def _fig_to_data_uri(fig: plt.Figure) -> str:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def fig_bar_composite(stats_df: pd.DataFrame, title: str) -> str:
+    df = stats_df.dropna(subset=["mean_score"])
+    fig, ax = plt.subplots(figsize=(9, max(2.5, 0.45 * len(df) + 1)))
+    y_pos = np.arange(len(df))
+    colors = [method_color(m) for m in df["method"]]
+    ax.barh(y_pos, df["mean_score"], xerr=df["sem"], color=colors, capsize=3, edgecolor="black", linewidth=0.4)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(df["label"])
+    ax.invert_yaxis()
+    ax.set_xlabel("Mean composite rubric score (0-1)")
+    ax.set_xlim(0, 1.05)
+    ax.set_title(title)
+    for y, (score, n) in enumerate(zip(df["mean_score"], df["n_conversations"])):
+        ax.text(min(score + 0.02, 1.0), y, f"{score:.3f} (n={n})", va="center", fontsize=8)
+    fig.tight_layout()
+    return _fig_to_data_uri(fig)
+
+
+def fig_heatmap_dimensions(pivot: pd.DataFrame, title: str) -> str:
+    n_rows, n_cols = pivot.shape
+    fig, ax = plt.subplots(figsize=(1.1 * n_cols + 2, 0.55 * n_rows + 2))
+    matrix = pivot.to_numpy(dtype=float)
+    im = ax.imshow(matrix, cmap="RdYlGn", vmin=0, vmax=1, aspect="auto")
+    ax.set_xticks(np.arange(n_cols))
+    ax.set_xticklabels([method_label(m) for m in pivot.columns], rotation=45, ha="right")
+    ax.set_yticks(np.arange(n_rows))
+    ax.set_yticklabels([dimension_label(d) for d in pivot.index])
+    for i in range(n_rows):
+        for j in range(n_cols):
+            value = matrix[i, j]
+            text = f"{value:.2f}" if not math.isnan(value) else "N/A"
+            ax.text(j, i, text, ha="center", va="center", fontsize=7.5, color="black")
+    fig.colorbar(im, ax=ax, shrink=0.8, label="Mean score")
+    ax.set_title(title)
+    fig.tight_layout()
+    return _fig_to_data_uri(fig)
+
+
+def fig_box_composite(matrix: pd.DataFrame, methods: list[str], title: str) -> str:
+    data = [matrix[m].dropna().to_numpy() for m in methods]
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * len(methods) + 2), 5))
+    positions = np.arange(len(methods))
+    parts = ax.boxplot(
+        data, positions=positions, widths=0.6, patch_artist=True, showmeans=True,
+    )
+    for patch, method in zip(parts["boxes"], methods):
+        patch.set_facecolor(method_color(method))
+        patch.set_alpha(0.8)
+    ax.set_xticks(positions)
+    ax.set_xticklabels([method_label(m) for m in methods], rotation=45, ha="right")
+    ax.set_ylabel("Per-conversation mean composite score")
+    ax.set_ylim(-0.02, 1.05)
+    ax.set_title(title)
+    fig.tight_layout()
+    return _fig_to_data_uri(fig)
+
+
+def fig_pairwise_heatmap(rate: pd.DataFrame, methods: list[str], title: str) -> str:
+    n = len(methods)
+    fig, ax = plt.subplots(figsize=(1.1 * n + 2, 1.1 * n + 2))
+    matrix = rate.reindex(index=methods, columns=methods).to_numpy(dtype=float)
+    im = ax.imshow(matrix, cmap="coolwarm", vmin=0, vmax=1, aspect="auto")
+    ax.set_xticks(np.arange(n))
+    ax.set_xticklabels([method_label(m) for m in methods], rotation=45, ha="right")
+    ax.set_yticks(np.arange(n))
+    ax.set_yticklabels([method_label(m) for m in methods])
+    for i in range(n):
+        for j in range(n):
+            value = matrix[i, j]
+            text = f"{value:.2f}" if not math.isnan(value) else "-"
+            ax.text(j, i, text, ha="center", va="center", fontsize=7.5)
+    fig.colorbar(im, ax=ax, shrink=0.8, label="Row's win rate vs. column")
+    ax.set_title(title)
+    fig.tight_layout()
+    return _fig_to_data_uri(fig)
+
+
+# ---------------------------------------------------------------------------
+# Per-level processing
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LevelResult:
+    level: Level
+    methods: list[str]
+    composite_matrix: pd.DataFrame
+    composite_stats: pd.DataFrame
+    dimension_stats: pd.DataFrame
+    dimension_pivot: pd.DataFrame
+    win_rate_table: pd.DataFrame
+    null_rate_table: pd.DataFrame
+    significance_table: pd.DataFrame
+    pairwise_win_rates: pd.DataFrame | None
+    figures: dict[str, str] = field(default_factory=dict)
+
+
+def process_level(level: Level, *, alpha: float) -> LevelResult:
+    methods = order_methods({m for rec in level.cohort for m in rec.methods})
+    composite_matrix = build_composite_matrix(level.cohort, methods)
+    composite_stats = compute_composite_stats(composite_matrix, methods)
+    dimension_stats = compute_dimension_stats(level.cohort, methods, DIMENSION_ORDER)
+    dimension_pivot = pivot_dimension_matrix(dimension_stats, methods, DIMENSION_ORDER)
+    win_rate_table = compute_win_rate_table(level.cohort, methods)
+    null_rate_table = compute_null_rate_table(level.cohort, methods, DIMENSION_ORDER)
+    significance_table = compute_significance_table(composite_matrix, methods, alpha)
+    pairwise_win_rates = aggregate_pairwise_win_rates(level.cohort, methods)
+
+    figures = {
+        "bar": fig_bar_composite(composite_stats, f"Composite Score by Method — {level.title}"),
+        "heatmap": fig_heatmap_dimensions(
+            dimension_pivot, f"Rubric Dimension Scores by Method — {level.title}"
+        ),
+        "box": fig_box_composite(composite_matrix, methods, f"Score Distribution by Method — {level.title}"),
+    }
+    if pairwise_win_rates is not None:
+        figures["pairwise"] = fig_pairwise_heatmap(
+            pairwise_win_rates, methods, f"Pairwise Judge Win Rate — {level.title}"
+        )
+
+    return LevelResult(
+        level=level,
+        methods=methods,
+        composite_matrix=composite_matrix,
+        composite_stats=composite_stats,
+        dimension_stats=dimension_stats,
+        dimension_pivot=dimension_pivot,
+        win_rate_table=win_rate_table,
+        null_rate_table=null_rate_table,
+        significance_table=significance_table,
+        pairwise_win_rates=pairwise_win_rates,
+        figures=figures,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Saving underlying data (CSV + JSON per figure/table)
+# ---------------------------------------------------------------------------
+
+
+def _save_table(df: pd.DataFrame, out_dir: Path, name: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_dir / f"{name}.csv", index=False)
+    df.to_json(out_dir / f"{name}.json", orient="records", indent=2)
+
+
+def save_level_tables(level_result: LevelResult, tables_root: Path) -> None:
+    out_dir = tables_root / level_result.level.key
+    _save_table(level_result.composite_matrix, out_dir, "composite_matrix_per_conversation")
+    _save_table(level_result.composite_stats, out_dir, "composite_stats")
+    _save_table(level_result.dimension_stats, out_dir, "dimension_stats")
+    _save_table(
+        level_result.dimension_pivot.reset_index().rename(columns={"dimension": "dimension"}),
+        out_dir,
+        "dimension_pivot",
+    )
+    _save_table(level_result.win_rate_table, out_dir, "win_rate_table")
+    _save_table(level_result.null_rate_table, out_dir, "judge_data_quality")
+    _save_table(level_result.significance_table, out_dir, "significance_tests")
+    if level_result.pairwise_win_rates is not None:
+        _save_table(
+            level_result.pairwise_win_rates.reset_index().rename(columns={"index": "method"}),
+            out_dir,
+            "pairwise_win_rates",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Key findings (auto-generated highlights)
+# ---------------------------------------------------------------------------
+
+
+def build_key_findings(overall: LevelResult) -> list[str]:
+    findings: list[str] = []
+    stats = overall.composite_stats.dropna(subset=["mean_score"])
+    if stats.empty:
+        return ["No composite scores were available to summarize."]
+
+    best = stats.iloc[0]
+    worst = stats.iloc[-1]
+    findings.append(
+        f"Best-performing method overall: <strong>{escape(best['label'])}</strong> "
+        f"(mean composite score {best['mean_score']:.3f} ± {best['sem']:.3f} SEM, "
+        f"n={int(best['n_conversations'])} conversations)."
+    )
+    if worst["method"] != best["method"]:
+        findings.append(
+            f"Lowest-performing method overall: <strong>{escape(worst['label'])}</strong> "
+            f"(mean composite score {worst['mean_score']:.3f} ± {worst['sem']:.3f} SEM)."
+        )
+
+    by_method = stats.set_index("method")["mean_score"]
+    deltas = []
+    for family in _GENERATED_TEMPLATE_FAMILIES:
+        generated = f"{family}_persona_and_history"
+        template = f"{family}_persona_and_history_template"
+        if generated in by_method.index and template in by_method.index:
+            deltas.append((family, by_method[generated] - by_method[template]))
+    if deltas:
+        avg_delta = float(np.mean([d for _, d in deltas]))
+        direction = "outperform" if avg_delta > 0 else "underperform"
+        findings.append(
+            f"On average across the {len(deltas)} generated/template pairs, LLM-generated "
+            f"persona summaries {direction} their fixed-template counterparts by "
+            f"{abs(avg_delta):.3f} composite-score points "
+            f"({', '.join(f'{f}: {d:+.3f}' for f, d in deltas)})."
+        )
+
+    sig = overall.significance_table
+    n_sig = int(sig["significant"].sum()) if "significant" in sig else 0
+    n_total = len(sig)
+    findings.append(
+        f"{n_sig} of {n_total} pairwise method comparisons are statistically significant "
+        f"after Holm-Bonferroni correction (paired Wilcoxon signed-rank, α=0.05)."
+    )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# HTML report
+# ---------------------------------------------------------------------------
+
+
+_CSS = """
+body { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; margin: 0; color: #1a1a1a; background: #fafafa; }
+.container { max-width: 1200px; margin: 0 auto; padding: 24px 32px 80px; }
+header.report-header { background: #1f2d3d; color: white; padding: 32px; }
+header.report-header h1 { margin: 0 0 8px; font-size: 1.8em; }
+header.report-header p { margin: 2px 0; color: #cbd5e1; font-size: 0.92em; }
+nav.toc { background: white; border: 1px solid #e2e2e2; border-radius: 8px; padding: 16px 20px; margin: 24px 0; }
+nav.toc ul { margin: 6px 0; padding-left: 20px; }
+nav.toc a { color: #1f5fa8; text-decoration: none; }
+nav.toc a:hover { text-decoration: underline; }
+section.level { background: white; border: 1px solid #e2e2e2; border-radius: 8px; padding: 24px 28px; margin: 28px 0; }
+section.level h2 { border-bottom: 2px solid #1f5fa8; padding-bottom: 8px; }
+h3.subhead { margin-top: 32px; color: #1f2d3d; }
+.figure-block { text-align: center; margin: 16px 0; }
+.figure-block img { max-width: 100%; border: 1px solid #e2e2e2; border-radius: 4px; }
+.interp { background: #f0f4f8; border-left: 4px solid #1f5fa8; padding: 10px 16px; margin: 10px 0; font-size: 0.92em; color: #333; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.85em; }
+table th, table td { border: 1px solid #ddd; padding: 5px 8px; text-align: right; }
+table th { background: #1f2d3d; color: white; position: sticky; top: 0; }
+table td:first-child, table th:first-child { text-align: left; }
+.table-scroll { overflow-x: auto; max-height: 480px; overflow-y: auto; }
+.metadata-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 16px 0; }
+.metadata-card { background: #f7f9fb; border: 1px solid #e2e2e2; border-radius: 6px; padding: 10px 14px; }
+.metadata-card .label { font-size: 0.75em; color: #666; text-transform: uppercase; letter-spacing: 0.03em; }
+.metadata-card .value { font-size: 1.05em; font-weight: 600; margin-top: 2px; }
+.key-findings { background: #eef7ee; border: 1px solid #bfe3bf; border-radius: 8px; padding: 16px 20px; margin: 24px 0; }
+.key-findings li { margin: 6px 0; }
+.badge-warn { display: inline-block; background: #fff3cd; border: 1px solid #ffe69c; color: #664d03; padding: 8px 12px; border-radius: 6px; font-size: 0.85em; margin: 6px 0; }
+.footer-note { color: #888; font-size: 0.8em; margin-top: 40px; border-top: 1px solid #e2e2e2; padding-top: 16px; }
+"""
+
+_INTERPRETATION = {
+    "bar": (
+        "Bar length is the mean composite rubric score for that method, averaged first "
+        "within each conversation and then across conversations (so long conversations "
+        "don't dominate). Error bars show ±1 standard error of the mean (SEM) across "
+        "conversations — a narrower bar with fewer error indicates a more precisely "
+        "estimated method mean, not necessarily a better one. Compare against the "
+        "statistical significance table below before concluding one method is truly better."
+    ),
+    "heatmap": (
+        "Each cell is the mean score (0-1) for one rubric dimension, for one method, "
+        "averaged per-conversation then across conversations; darker green is better, "
+        "red is worse. 'N/A' means no conversation produced a non-null score for that "
+        "dimension/method pair (e.g. preference_alignment is null when the user profile "
+        "states no explicit preferences — this is expected, not a judge failure)."
+    ),
+    "box": (
+        "Each box shows the distribution (median, IQR, whiskers, and outliers) of "
+        "per-conversation mean composite scores for that method; the triangle marks the "
+        "mean. Wide boxes indicate the method's performance is inconsistent across "
+        "conversations even if its average (bar chart) looks competitive."
+    ),
+    "significance": (
+        "Paired Wilcoxon signed-rank tests compare two methods using only conversations "
+        "where both were evaluated (paired by conversation). Because many pairs are "
+        "tested at once, raw p-values are Holm-Bonferroni corrected (p_adj) to control the "
+        "false-positive rate; use p_adj, not p_value, to judge significance. Comparisons "
+        "flagged low_power (n < 6 paired conversations) should be treated as suggestive only."
+    ),
+    "win_rate": (
+        "For each conversation, every method's answers are ranked 1 (best) through k "
+        "(worst) at each turn by the rubric judge's composite score; rank_N_rate is the "
+        "average fraction of turns a method finished in rank N, averaged per-conversation "
+        "then across conversations. mean_rank summarizes overall standing (lower is better) "
+        "and is more robust to score-scale differences than the raw composite score."
+    ),
+    "null_rate": (
+        "null_rate is the fraction of judge calls for that method/dimension that returned "
+        "no numeric score. This is expected behavior (not a defect) for the nullable "
+        "preference_alignment dimension when a user profile states no preferences. "
+        "parse_error_rate is the fraction where the judge's raw output could not be parsed "
+        "as valid JSON — a high parse_error_rate indicates judge-model reliability issues "
+        "rather than anything about the system prompting method itself."
+    ),
+    "pairwise": (
+        "Cell (row, column) is the fraction of head-to-head pairwise judge comparisons "
+        "the row method won against the column method (0.5 = even; ties count as half a "
+        "win each). This is an independent corroboration of the rubric-based ranking above "
+        "— large disagreements between the two judging approaches are worth investigating."
+    ),
+}
+
+
+def _df_to_html(df: pd.DataFrame, *, float_cols: list[str] | None = None) -> str:
+    styled = df.copy()
+    if float_cols:
+        for col in float_cols:
+            if col in styled:
+                styled[col] = styled[col].map(lambda v: "-" if pd.isna(v) else f"{v:.4f}")
+    return styled.to_html(index=False, classes="data-table", border=0, na_rep="-")
+
+
+def render_level_section(level_result: LevelResult) -> str:
+    lvl = level_result.level
+    parts: list[str] = [f'<section class="level" id="{escape(lvl.key)}">']
+    parts.append(f"<h2>{escape(lvl.title)}</h2>")
+    parts.append(f"<p>{escape(lvl.description)}</p>")
+
+    parts.append('<h3 class="subhead">Average Performance by Method</h3>')
+    parts.append(f'<div class="figure-block"><img src="{level_result.figures["bar"]}" alt="Bar chart"></div>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["bar"]}</div>')
+    parts.append('<div class="table-scroll">')
+    parts.append(_df_to_html(level_result.composite_stats, float_cols=["mean_score", "sem", "std"]))
+    parts.append("</div>")
+
+    parts.append('<h3 class="subhead">Rubric Dimension Heat Map</h3>')
+    parts.append(f'<div class="figure-block"><img src="{level_result.figures["heatmap"]}" alt="Heatmap"></div>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["heatmap"]}</div>')
+
+    parts.append('<h3 class="subhead">Score Distributions</h3>')
+    parts.append(f'<div class="figure-block"><img src="{level_result.figures["box"]}" alt="Box plot"></div>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["box"]}</div>')
+
+    parts.append('<h3 class="subhead">Statistical Significance (Pairwise, Holm-Corrected)</h3>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["significance"]}</div>')
+    parts.append('<div class="table-scroll">')
+    sig_display = level_result.significance_table.copy()
+    sig_display = sig_display[[
+        "label_a", "label_b", "n_paired", "mean_a", "mean_b", "mean_diff",
+        "p_value", "p_adj", "significant", "low_power",
+    ]]
+    parts.append(_df_to_html(sig_display, float_cols=["mean_a", "mean_b", "mean_diff", "p_value", "p_adj"]))
+    parts.append("</div>")
+
+    parts.append('<h3 class="subhead">Ranking / Win-Rate Table</h3>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["win_rate"]}</div>')
+    parts.append('<div class="table-scroll">')
+    win_display = level_result.win_rate_table.drop(columns=["method"])
+    rank_cols = [c for c in win_display.columns if c.startswith("rank_") or c == "mean_rank"]
+    parts.append(_df_to_html(win_display, float_cols=rank_cols))
+    parts.append("</div>")
+
+    parts.append('<h3 class="subhead">Judge Data-Quality Diagnostics</h3>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["null_rate"]}</div>')
+    parts.append('<div class="table-scroll">')
+    null_display = level_result.null_rate_table.drop(columns=["method", "dimension"])
+    parts.append(_df_to_html(null_display, float_cols=["null_rate", "parse_error_rate"]))
+    parts.append("</div>")
+
+    if level_result.pairwise_win_rates is not None:
+        parts.append('<h3 class="subhead">Pairwise Judge Win Rates</h3>')
+        parts.append(f'<div class="figure-block"><img src="{level_result.figures["pairwise"]}" alt="Pairwise heatmap"></div>')
+        parts.append(f'<div class="interp">{_INTERPRETATION["pairwise"]}</div>')
+
+    parts.append("</section>")
+    return "\n".join(parts)
+
+
+def render_metadata_section(metadata: dict[str, Any]) -> str:
+    cards = []
+    simple_fields = [
+        ("Generated", metadata["generated_at"]),
+        ("Input files aggregated", metadata["n_files"]),
+        ("Conversations analyzed", metadata["n_conversations"]),
+        ("Datasets included", ", ".join(metadata["datasets"]) or "unknown"),
+        ("Conversation lengths (turns)", ", ".join(str(x) for x in metadata["conversation_lengths"])),
+        ("Methods evaluated", metadata["n_methods"]),
+        ("Judge model(s)", ", ".join(metadata["judge_models"]) or "unknown"),
+        ("Generation model(s)", ", ".join(metadata["generation_models"]) or "unknown"),
+        ("Judge mode(s)", ", ".join(metadata["judge_modes"]) or "unknown"),
+        ("Selection mode", metadata["selection_mode"]),
+    ]
+    for label, value in simple_fields:
+        cards.append(
+            f'<div class="metadata-card"><div class="label">{escape(str(label))}</div>'
+            f'<div class="value">{escape(str(value))}</div></div>'
+        )
+    html = ['<div class="metadata-grid">'] + cards + ["</div>"]
+
+    if metadata["mixed_config_warning"]:
+        html.append(f'<div class="badge-warn">⚠ {escape(metadata["mixed_config_warning"])}</div>')
+    for group, entries in metadata["skipped_groups"].items():
+        if entries:
+            html.append(
+                f'<div class="badge-warn">⚠ Skipped {escape(group)} group(s) with too few '
+                f'conversations (below --min-conversations-per-group): {escape(", ".join(entries))}</div>'
+            )
+    return "\n".join(html)
+
+
+def build_html_report(
+    level_results: list[LevelResult],
+    metadata: dict[str, Any],
+    key_findings: list[str],
+) -> str:
+    toc_items = "\n".join(
+        f'<li><a href="#{escape(lr.level.key)}">{escape(lr.level.title)}</a></li>'
+        for lr in level_results
+    )
+    findings_html = "\n".join(f"<li>{f}</li>" for f in key_findings)
+    sections_html = "\n".join(render_level_section(lr) for lr in level_results)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Biomedical Persona Eval — Analysis Report</title>
+<style>{_CSS}</style>
+</head>
+<body>
+<header class="report-header">
+  <h1>Biomedical Persona-History System Prompt Evaluation — Analysis Report</h1>
+  <p>Generated {escape(metadata["generated_at"])}</p>
+  <p>{metadata["n_conversations"]} conversations · {metadata["n_methods"]} methods · {escape(metadata["selection_mode"])}</p>
+</header>
+<div class="container">
+
+  <h2>Run Metadata</h2>
+  {render_metadata_section(metadata)}
+
+  <div class="key-findings">
+    <h3>Key Findings</h3>
+    <ul>{findings_html}</ul>
+  </div>
+
+  <nav class="toc">
+    <strong>Contents</strong>
+    <ul>{toc_items}</ul>
+  </nav>
+
+  {sections_html}
+
+  <div class="footer-note">
+    Generated by <code>spikes/biomedical_persona_eval_analysis.py</code>.
+    Aggregation unit: per-conversation means, weighted equally regardless of turn count.
+    Error bars: standard error of the mean (SEM) across conversations.
+  </div>
+</div>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------------------
+# Metadata assembly
+# ---------------------------------------------------------------------------
+
+
+def build_metadata(
+    records: list[ConversationRecord],
+    files: list[Path],
+    *,
+    explicit_dir: bool,
+    skipped_groups: dict[str, list[str]],
+) -> dict[str, Any]:
+    configs = [rec.config for rec in records]
+    signatures = {_config_signature(c) for c in configs}
+    mixed_warning = None
+    if explicit_dir and len(signatures) > 1:
+        mixed_warning = (
+            f"Aggregated files span {len(signatures)} distinct run configurations "
+            "(different model/judge/judge_mode settings). Results below are pooled "
+            "across all of them; treat comparisons with care."
+        )
+
+    datasets = sorted({rec.dataset for rec in records})
+    lengths = sorted({rec.num_turns for rec in records})
+    methods = sorted({m for rec in records for m in rec.methods})
+    judge_models = sorted({c.get("judge_model", "?") for c in configs})
+    generation_models = sorted({c.get("model", "?") for c in configs})
+    judge_modes = sorted({c.get("judge_mode", "?") for c in configs})
+
+    return {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "n_files": len(files),
+        "n_conversations": len(records),
+        "datasets": datasets,
+        "conversation_lengths": lengths,
+        "n_methods": len(methods),
+        "methods": order_methods(methods),
+        "judge_models": judge_models,
+        "generation_models": generation_models,
+        "judge_modes": judge_modes,
+        "selection_mode": (
+            "explicit --results-dir aggregation" if explicit_dir else "most recent evaluation run"
+        ),
+        "mixed_config_warning": mixed_warning,
+        "skipped_groups": skipped_groups,
+        "source_files": [str(p) for p in files],
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI / main
+# ---------------------------------------------------------------------------
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate a comprehensive HTML + CSV/JSON analysis report from "
+            "biomedical_persona_eval.py result files."
+        ),
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory to aggregate all conforming result files from (recursively, "
+            "skipping dump/ trees). When omitted, the most recent evaluation run in "
+            f"{DEFAULT_RESULTS_DIR} is used automatically."
+        ),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory to write the report, figures, and tables to. Defaults to a "
+            f"timestamped subdirectory under {DEFAULT_OUTPUT_ROOT}."
+        ),
+    )
+    parser.add_argument(
+        "--min-conversations-per-group",
+        type=int,
+        default=DEFAULT_MIN_CONVERSATIONS_PER_GROUP,
+        metavar="N",
+        help=(
+            "Minimum number of conversations required to report a conversation-length "
+            f"or dataset subgroup (default: {DEFAULT_MIN_CONVERSATIONS_PER_GROUP})."
+        ),
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=DEFAULT_ALPHA,
+        metavar="ALPHA",
+        help=f"Significance threshold for Holm-corrected pairwise tests (default: {DEFAULT_ALPHA}).",
+    )
+    return parser
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    files, explicit_dir = resolve_input_files(args.results_dir)
+    logger.info("Aggregating %d result file(s)%s.", len(files), " from --results-dir" if explicit_dir else " (most recent run)")
+
+    records = load_records(files)
+    if not records:
+        raise SystemExit("No usable evaluation data found in the selected result files.")
+
+    levels, skipped_groups = build_levels(records, min_conversations=args.min_conversations_per_group)
+    level_results = [process_level(level, alpha=args.alpha) for level in levels]
+
+    metadata = build_metadata(records, files, explicit_dir=explicit_dir, skipped_groups=skipped_groups)
+    key_findings = build_key_findings(level_results[0])
+
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    output_dir = args.output_dir or (DEFAULT_OUTPUT_ROOT / timestamp)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tables_root = output_dir / "tables"
+
+    for level_result in level_results:
+        save_level_tables(level_result, tables_root)
+
+    with (output_dir / "run_metadata.json").open("w", encoding="utf-8") as fh:
+        json.dump(metadata, fh, indent=2, ensure_ascii=False)
+
+    html = build_html_report(level_results, metadata, key_findings)
+    report_path = output_dir / "report.html"
+    with report_path.open("w", encoding="utf-8") as fh:
+        fh.write(html)
+
+    print(f"Analyzed {len(records)} conversation(s) across {len(level_results)} aggregation level(s).")
+    print(f"Report written to {report_path}")
+    print(f"Underlying tables written under {tables_root}/")
+
+
+if __name__ == "__main__":
+    main()
