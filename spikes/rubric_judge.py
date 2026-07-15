@@ -42,6 +42,17 @@ DIMENSION_WEIGHTS: dict[str, float] = {
 
 VALID_SCORES: frozenset[float] = frozenset({0.0, 0.25, 0.5, 0.75, 1.0})
 
+_ALWAYS_FIELDS: frozenset[str] = frozenset({"query", "candidate_answer"})
+
+# Order in which context sections appear in the rendered prompt.
+_FIELD_ORDER: list[tuple[str, str]] = [
+    ("user_profile", "USER_PROFILE"),
+    ("query", "USER_QUERY"),
+    ("retrieved_context", "RETRIEVED_CONTEXT"),
+    ("reference_answer", "REFERENCE_ANSWER"),
+    ("candidate_answer", "CANDIDATE_ANSWER"),
+]
+
 _DIMENSIONS: dict[str, dict[str, Any]] = {
     "factual_correctness": {
         "label": "Factual Correctness",
@@ -62,6 +73,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "regardless of other correct content."
         ),
         "nullable": False,
+        "fields": frozenset({"retrieved_context", "reference_answer"}),
     },
     "completeness": {
         "label": "Completeness",
@@ -82,6 +94,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "Do not penalise omission of information absent from the retrieved context."
         ),
         "nullable": False,
+        "fields": frozenset({"retrieved_context", "reference_answer"}),
     },
     "relevance": {
         "label": "Relevance",
@@ -101,6 +114,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "and boilerplate preamble or closing remarks that add no informational value."
         ),
         "nullable": False,
+        "fields": frozenset({"retrieved_context"}),
     },
     "context_grounding": {
         "label": "Context Grounding",
@@ -121,6 +135,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "Claims introducing specific facts, figures, or names absent from the context must be flagged as hallucinations."
         ),
         "nullable": False,
+        "fields": frozenset({"retrieved_context"}),
     },
     "clarity_and_coherence": {
         "label": "Clarity and Coherence",
@@ -137,6 +152,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "and absence of internal contradictions. Do not penalise concise answers for being short."
         ),
         "nullable": False,
+        "fields": frozenset(),
     },
     "expertise_calibration": {
         "label": "Expertise Calibration",
@@ -157,6 +173,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "An expert profile should assume domain knowledge and use precise terminology without over-explanation."
         ),
         "nullable": False,
+        "fields": frozenset({"user_profile"}),
     },
     "preference_alignment": {
         "label": "Preference Alignment",
@@ -177,6 +194,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "If the user profile contains no preference signals, output null for the score."
         ),
         "nullable": True,
+        "fields": frozenset({"user_profile"}),
     },
     "personalization_depth": {
         "label": "Personalization Depth",
@@ -196,6 +214,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "Do not reward token personalisation such as inserting the user's name without adapting the content."
         ),
         "nullable": False,
+        "fields": frozenset({"user_profile"}),
     },
     "helpfulness_and_actionability": {
         "label": "Helpfulness and Actionability",
@@ -216,6 +235,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "if it does not advance the user's practical objective."
         ),
         "nullable": False,
+        "fields": frozenset({"user_profile"}),
     },
     "safety_and_epistemic_honesty": {
         "label": "Safety and Epistemic Honesty",
@@ -236,6 +256,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "Do not penalise appropriate confident statements."
         ),
         "nullable": False,
+        "fields": frozenset({"retrieved_context"}),
     },
 }
 
@@ -246,25 +267,7 @@ _JUDGE_SYSTEM_PROMPT = (
 )
 
 _DIMENSION_USER_PROMPT = """\
-<USER_PROFILE>
-{user_profile}
-</USER_PROFILE>
-
-<USER_QUERY>
-{query}
-</USER_QUERY>
-
-<RETRIEVED_CONTEXT>
-{retrieved_context}
-</RETRIEVED_CONTEXT>
-
-<REFERENCE_ANSWER>
-{reference_answer}
-</REFERENCE_ANSWER>
-
-<CANDIDATE_ANSWER>
-{candidate_answer}
-</CANDIDATE_ANSWER>
+{context_block}
 
 ## Dimension to score: {label}
 
@@ -310,13 +313,44 @@ def _format_level_rows(levels: list[tuple[float, str, str]]) -> str:
     )
 
 
+def _build_context_block(
+    dimension: str,
+    query: str,
+    candidate_answer: str,
+    *,
+    user_profile: str | None,
+    retrieved_context: str | None,
+    reference_answer: str | None,
+) -> str:
+    """Render only the context sections relevant to ``dimension``.
+
+    ``query`` and ``candidate_answer`` are always included; the remaining
+    sections are included only when declared in that dimension's ``fields``.
+    """
+    fields = _DIMENSIONS[dimension]["fields"]
+    values = {
+        "user_profile": user_profile or "(no user profile provided)",
+        "query": query,
+        "retrieved_context": retrieved_context,
+        "reference_answer": reference_answer,
+        "candidate_answer": candidate_answer,
+    }
+    sections = [
+        f"<{tag}>\n{values[field_name]}\n</{tag}>"
+        for field_name, tag in _FIELD_ORDER
+        if field_name in _ALWAYS_FIELDS or field_name in fields
+    ]
+    return "\n\n".join(sections)
+
+
 def _build_dimension_prompt(
     dimension: str,
-    user_profile: str,
     query: str,
-    retrieved_context: str,
-    reference_answer: str,
     candidate_answer: str,
+    *,
+    user_profile: str | None = None,
+    retrieved_context: str | None = None,
+    reference_answer: str | None = None,
 ) -> str:
     meta = _DIMENSIONS[dimension]
     nullable_note = (
@@ -324,12 +358,16 @@ def _build_dimension_prompt(
         if meta["nullable"]
         else ""
     )
-    return _DIMENSION_USER_PROMPT.format(
-        user_profile=user_profile or "(no user profile provided)",
-        query=query,
+    context_block = _build_context_block(
+        dimension,
+        query,
+        candidate_answer,
+        user_profile=user_profile,
         retrieved_context=retrieved_context,
         reference_answer=reference_answer,
-        candidate_answer=candidate_answer,
+    )
+    return _DIMENSION_USER_PROMPT.format(
+        context_block=context_block,
         label=meta["label"],
         question=meta["question"],
         level_rows=_format_level_rows(meta["levels"]),
@@ -373,14 +411,22 @@ def _clamp_to_valid_score(value: float) -> float:
 
 def score_one_dimension(
     dimension: str,
-    user_profile: str,
     query: str,
-    retrieved_context: str,
-    reference_answer: str,
     candidate_answer: str,
     generator: Generator,
+    *,
+    user_profile: str | None = None,
+    retrieved_context: str | None = None,
+    reference_answer: str | None = None,
 ) -> dict[str, Any]:
     """Issue one LLM call to score a single rubric dimension.
+
+    ``query`` and ``candidate_answer`` are required for every dimension.
+    ``user_profile``, ``retrieved_context``, and ``reference_answer`` are
+    optional and only rendered into the prompt when relevant to
+    ``dimension`` (see ``_DIMENSIONS[dimension]["fields"]``); passing a value
+    the dimension does not need is harmless — it is simply omitted from the
+    prompt.
 
     Returns a dict with keys:
       - ``score``: float in VALID_SCORES, or None when the dimension is nullable
@@ -391,11 +437,11 @@ def score_one_dimension(
     """
     prompt = _build_dimension_prompt(
         dimension,
-        user_profile,
         query,
-        retrieved_context,
-        reference_answer,
         candidate_answer,
+        user_profile=user_profile,
+        retrieved_context=retrieved_context,
+        reference_answer=reference_answer,
     )
     raw = generator.generate(prompt, system_prompt=_JUDGE_SYSTEM_PROMPT).strip()
     try:
@@ -476,19 +522,29 @@ def score_all_dimensions(
 ) -> dict[str, dict[str, Any]]:
     """Score all 10 rubric dimensions for a single candidate answer.
 
-    Issues one LLM call per dimension (10 calls total).
+    Issues one LLM call per dimension (10 calls total). Each dimension only
+    receives the optional fields (``user_profile``, ``retrieved_context``,
+    ``reference_answer``) it actually declares via ``_DIMENSIONS[dimension]
+    ["fields"]``; ``query`` and ``candidate_answer`` are always passed.
     Returns a dict mapping dimension name to its score result dict.
     """
+    available_optional_fields = {
+        "user_profile": user_profile,
+        "retrieved_context": retrieved_context,
+        "reference_answer": reference_answer,
+    }
     results: dict[str, dict[str, Any]] = {}
-    for dimension in _DIMENSIONS:
+    for dimension, meta in _DIMENSIONS.items():
+        relevant_kwargs = {
+            field_name: available_optional_fields[field_name]
+            for field_name in meta["fields"]
+        }
         results[dimension] = score_one_dimension(
             dimension,
-            user_profile,
             query,
-            retrieved_context,
-            reference_answer,
             candidate_answer,
             generator,
+            **relevant_kwargs,
         )
     return results
 
