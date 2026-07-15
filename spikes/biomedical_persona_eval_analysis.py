@@ -24,6 +24,17 @@ By default, the script locates the most recent evaluation run in
 file's run configuration). Pass ``--results-dir`` to instead aggregate
 every conforming result file found anywhere under a given directory.
 
+When ``--results-dir`` is used and the directory contains ``static_only``
+runs (see ``biomedical_persona_eval.py --static-only``, typically used to
+benchmark a larger model's generic "static" system prompt against a smaller
+model's personalized-prompt methods), those results are automatically
+included as extra, model-qualified methods (e.g. "Static Only
+(Qwen/Qwen3.6-27B)") rather than being merged into the small model's own
+"static" baseline. Where a static_only conversation was trimmed less
+aggressively than its personalized-run counterpart (matched by
+conversation_id), its extra trailing turns are dropped so both are compared
+over the same evaluated turns.
+
 Examples:
 
     PYTHONPATH=src:. python spikes/biomedical_persona_eval_analysis.py
@@ -122,6 +133,7 @@ _FAMILY_COLOR: dict[str, str] = {
     "freeform": "#55A868",
     "emg": "#C44E52",
     "mem0g": "#8172B2",
+    "static_only": "#DAA520",
     "other": "#333333",
 }
 
@@ -130,9 +142,31 @@ _GENERATED_TEMPLATE_FAMILIES: list[str] = ["structured", "freeform", "emg", "mem
 
 DIMENSION_ORDER: list[str] = list(_DIMENSIONS.keys())
 
+# Synthetic method key prefix used to relabel ``static_only`` run results (see
+# ``relabel_static_only_records``) so a large "static-only" model's baseline
+# never collides with the small model's ordinary "static" method key.
+STATIC_ONLY_KEY_PREFIX = "static_only::"
+
+
+def is_static_only_method(name: str) -> bool:
+    """Return True if *name* is a synthetic static-only-run method key."""
+    return name.startswith(STATIC_ONLY_KEY_PREFIX)
+
+
+def static_only_method_key(model: str) -> str:
+    """Build the synthetic method key for a static-only run of *model*."""
+    return f"{STATIC_ONLY_KEY_PREFIX}{model}"
+
+
+def static_only_model_of(name: str) -> str:
+    """Extract the model name from a synthetic static-only method key."""
+    return name[len(STATIC_ONLY_KEY_PREFIX):]
+
 
 def method_label(name: str) -> str:
     """Human-readable label for a system prompting method key."""
+    if is_static_only_method(name):
+        return f"Static Only ({static_only_model_of(name)})"
     return METHOD_LABELS.get(name, name)
 
 
@@ -162,6 +196,8 @@ def _lighten_hex(hex_color: str, amount: float) -> str:
 
 def method_color(method: str) -> str:
     """Return a color for *method*, lightened for the fixed-template variant."""
+    if is_static_only_method(method):
+        return _FAMILY_COLOR["static_only"]
     family = _METHOD_FAMILY.get(method, "other")
     base = _FAMILY_COLOR.get(family, _FAMILY_COLOR["other"])
     return _lighten_hex(base, 0.45) if method.endswith("_template") else base
@@ -388,6 +424,154 @@ def load_records(paths: list[Path]) -> list[ConversationRecord]:
 
 
 # ---------------------------------------------------------------------------
+# Static-only run inclusion
+#
+# A ``static_only`` run (see biomedical_persona_eval.py --static-only) evaluates
+# a single generic "static" system prompt, typically with a different (often
+# larger) generation model than the personalized-method runs it's meant to be
+# compared against. Its per-conversation data needs a few adjustments before it
+# can be safely pooled with personalized-method records for the same
+# conversation_id:
+#
+#   1. Its "static" method key must be renamed to something that can't collide
+#      with the small model's own "static" baseline method key.
+#   2. If the personalized run for that conversation was trimmed (turns removed
+#      from the end due to context-length errors) more aggressively than the
+#      static-only run, the static-only run's extra trailing turns must be
+#      dropped so both are being averaged over the same turns.
+#   3. If the static-only run was judged in ``both`` (rubric + pairwise) mode
+#      but the personalized run it's being compared against only has one of
+#      those (e.g. ``rubric-only``), the static-only run's extra judge data
+#      type must be dropped -- it has no counterpart to be compared against.
+# ---------------------------------------------------------------------------
+
+
+def _is_static_only_config(config: dict[str, Any]) -> bool:
+    return bool(config.get("static_only"))
+
+
+def _judge_result_types(judge_mode: str | None) -> set[str]:
+    """The judge result types ("rubric", "pairwise") produced by *judge_mode*."""
+    if judge_mode == "rubric-only":
+        return {"rubric"}
+    if judge_mode == "pairwise-only":
+        return {"pairwise"}
+    if judge_mode == "both":
+        return {"rubric", "pairwise"}
+    return {"rubric", "pairwise"}  # Unknown/missing: don't restrict.
+
+
+def relabel_static_only_records(records: list[ConversationRecord]) -> list[ConversationRecord]:
+    """Rename/truncate ``static_only`` records so they can be safely pooled.
+
+    For each static_only record, look up the personalized (non-static_only)
+    records sharing the same conversation_id and:
+      - truncate this record's per-turn data down to the minimum number of
+        turns evaluated among them (turns are always trimmed from the end, so
+        this is a simple prefix truncation);
+      - restrict this record's judge result types (rubric / pairwise) to the
+        intersection of what those personalized runs actually have, dropping
+        whichever type isn't shared by all of them.
+    Records with no personalized counterpart are left untouched. The "static"
+    method is then renamed to a synthetic, model-qualified key so it never
+    collides with the ordinary small-model "static" baseline.
+    """
+    personalized_by_conv_id: dict[str, list[ConversationRecord]] = defaultdict(list)
+    for rec in records:
+        if not _is_static_only_config(rec.config):
+            personalized_by_conv_id[rec.conversation_id].append(rec)
+
+    for rec in records:
+        if not _is_static_only_config(rec.config):
+            continue
+        if "static" not in rec.methods:
+            continue
+
+        matching = personalized_by_conv_id.get(rec.conversation_id)
+
+        target_n = min((r.num_turns for r in matching), default=rec.num_turns)
+        n_dropped = max(0, rec.num_turns - target_n)
+        if n_dropped:
+            logger.info(
+                "%s: truncating static_only conversation_id=%s from %d to %d turn(s) "
+                "to match the paired personalized run(s).",
+                rec.path,
+                rec.conversation_id,
+                rec.num_turns,
+                target_n,
+            )
+            for scores in rec.composite_scores.values():
+                del scores[target_n:]
+            for rk in rec.ranks.values():
+                del rk[target_n:]
+            for dims in rec.dimension_scores.values():
+                for dim_scores in dims.values():
+                    del dim_scores[target_n:]
+            for dims in rec.dimension_parse_errors.values():
+                for dim_errs in dims.values():
+                    del dim_errs[target_n:]
+            rec.trimmed_turns += n_dropped
+            rec.num_turns = target_n
+
+        model = rec.config.get("model", "unknown")
+        new_key = static_only_method_key(model)
+        rec.methods = [new_key if m == "static" else m for m in rec.methods]
+        rec.composite_scores[new_key] = rec.composite_scores.pop("static")
+        rec.ranks[new_key] = rec.ranks.pop("static")
+        rec.dimension_scores[new_key] = rec.dimension_scores.pop("static")
+        rec.dimension_parse_errors[new_key] = rec.dimension_parse_errors.pop("static")
+        if rec.pairwise_wins is not None:
+            rec.pairwise_wins = {
+                (new_key if outer == "static" else outer): {
+                    (new_key if inner == "static" else inner): v for inner, v in row.items()
+                }
+                for outer, row in rec.pairwise_wins.items()
+            }
+
+        if matching:
+            allowed_types = set.intersection(
+                *(_judge_result_types(r.config.get("judge_mode")) for r in matching)
+            )
+            own_types = _judge_result_types(rec.config.get("judge_mode"))
+            dropped_types = own_types - allowed_types
+            if dropped_types:
+                logger.info(
+                    "%s: dropping %s judge result(s) for static_only conversation_id=%s "
+                    "(not present in the paired personalized run(s)).",
+                    rec.path,
+                    " and ".join(sorted(dropped_types)),
+                    rec.conversation_id,
+                )
+            if "pairwise" in dropped_types:
+                rec.pairwise_wins = None
+            if "rubric" in dropped_types:
+                rec.methods = [m for m in rec.methods if m != new_key]
+                rec.composite_scores.pop(new_key, None)
+                rec.ranks.pop(new_key, None)
+                rec.dimension_scores.pop(new_key, None)
+                rec.dimension_parse_errors.pop(new_key, None)
+
+    return records
+
+
+def validate_judge_mode_compatibility(records: list[ConversationRecord]) -> None:
+    """Raise if the aggregated records mix incompatible judge modes.
+
+    ``rubric-only`` and ``pairwise-only`` runs carry disjoint scoring data
+    (composite/dimension scores vs. head-to-head wins only) and should never
+    be pooled together. ``both`` is compatible with either.
+    """
+    modes = {rec.config.get("judge_mode") for rec in records} - {None}
+    if "rubric-only" in modes and "pairwise-only" in modes:
+        raise SystemExit(
+            "Refusing to aggregate: found both 'rubric-only' and 'pairwise-only' "
+            "judge_mode result files in the selected input, which carry disjoint, "
+            "incompatible scoring data. Use --results-dir to select a set of files "
+            "that share a compatible judge_mode ('both' is compatible with either)."
+        )
+
+
+# ---------------------------------------------------------------------------
 # Levels of aggregation
 # ---------------------------------------------------------------------------
 
@@ -451,12 +635,27 @@ def build_levels(
 
 
 def build_composite_matrix(cohort: list[ConversationRecord], methods: list[str]) -> pd.DataFrame:
-    """conversation_id x method matrix of the per-conversation mean composite score."""
-    rows = []
+    """conversation_id x method matrix of the per-conversation mean composite score.
+
+    Records are merged by conversation_id (not one row per record) so that a
+    conversation whose methods are split across multiple result files -- e.g. a
+    static_only run evaluated separately from its paired personalized-method
+    run -- still lands in a single row and can be paired for significance
+    testing.
+    """
+    scores_by_conv: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    conv_id_order: list[str] = []
     for rec in cohort:
-        row: dict[str, Any] = {"conversation_id": rec.conversation_id}
+        if rec.conversation_id not in scores_by_conv:
+            conv_id_order.append(rec.conversation_id)
         for method in methods:
-            scores = rec.composite_scores.get(method, [])
+            scores_by_conv[rec.conversation_id][method].extend(rec.composite_scores.get(method, []))
+
+    rows = []
+    for conv_id in conv_id_order:
+        row: dict[str, Any] = {"conversation_id": conv_id}
+        for method in methods:
+            scores = scores_by_conv[conv_id].get(method, [])
             row[method] = float(np.mean(scores)) if scores else np.nan
         rows.append(row)
     return pd.DataFrame(rows)
@@ -656,6 +855,11 @@ def compute_significance_table(
             "p_value": p,
             "low_power": n < 6,
         })
+    if not rows:
+        return pd.DataFrame(columns=[
+            "method_a", "label_a", "method_b", "label_b", "n_paired", "mean_a", "mean_b",
+            "mean_diff", "statistic", "p_value", "low_power", "p_adj", "significant",
+        ])
     p_adj = holm_bonferroni([r["p_value"] for r in rows])
     for row, adj in zip(rows, p_adj):
         row["p_adj"] = adj
@@ -684,6 +888,17 @@ def aggregate_pairwise_win_rates(
                 if a == b:
                     continue
                 totals[a][b] += float(wm.get(a, {}).get(b, 0.0))
+
+    # Drop methods that never actually participated in a head-to-head pairwise
+    # comparison (e.g. a static_only baseline evaluated in its own single-candidate
+    # run) rather than showing a permanently empty row/column for them.
+    participating = [
+        m for m in methods
+        if any(totals[m][other] > 0 or totals[other][m] > 0 for other in methods if other != m)
+    ]
+    if len(participating) < 2:
+        return None
+    methods = participating
 
     rate = pd.DataFrame(index=methods, columns=methods, dtype=float)
     for a in methods:
@@ -830,8 +1045,13 @@ def process_level(level: Level, *, alpha: float) -> LevelResult:
         "box": fig_box_composite(composite_matrix, methods, f"Score Distribution by Method — {level.title}"),
     }
     if pairwise_win_rates is not None:
+        # Use the columns actually present in pairwise_win_rates (methods with no
+        # real pairwise participation are already excluded there), not the full
+        # per-level `methods` list, or reindexing would reintroduce an empty
+        # row/column for them.
+        pairwise_methods = [m for m in methods if m in pairwise_win_rates.columns]
         figures["pairwise"] = fig_pairwise_heatmap(
-            pairwise_win_rates, methods, f"Pairwise Judge Win Rate — {level.title}"
+            pairwise_win_rates, pairwise_methods, f"Pairwise Judge Win Rate — {level.title}"
         )
 
     return LevelResult(
@@ -1107,6 +1327,14 @@ def render_metadata_section(metadata: dict[str, Any]) -> str:
         )
     html = ['<div class="metadata-grid">'] + cards + ["</div>"]
 
+    if metadata["static_only_methods"]:
+        labels = ", ".join(method_label(m) for m in metadata["static_only_methods"])
+        html.append(
+            f'<div class="badge-warn">ℹ Includes static_only baseline(s) not present in the '
+            f"personalized-method runs: {escape(labels)}. Their per-conversation scores were "
+            "truncated to match the paired personalized run's evaluated turn count where "
+            "applicable.</div>"
+        )
     if metadata["mixed_config_warning"]:
         html.append(f'<div class="badge-warn">⚠ {escape(metadata["mixed_config_warning"])}</div>')
     for group, entries in metadata["skipped_groups"].items():
@@ -1198,6 +1426,7 @@ def build_metadata(
     judge_models = sorted({c.get("judge_model", "?") for c in configs})
     generation_models = sorted({c.get("model", "?") for c in configs})
     judge_modes = sorted({c.get("judge_mode", "?") for c in configs})
+    static_only_methods = sorted(m for m in methods if is_static_only_method(m))
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1215,6 +1444,7 @@ def build_metadata(
         ),
         "mixed_config_warning": mixed_warning,
         "skipped_groups": skipped_groups,
+        "static_only_methods": static_only_methods,
         "source_files": [str(p) for p in files],
     }
 
@@ -1239,7 +1469,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Directory to aggregate all conforming result files from (recursively, "
             "skipping dump/ trees). When omitted, the most recent evaluation run in "
-            f"{DEFAULT_RESULTS_DIR} is used automatically."
+            f"{DEFAULT_RESULTS_DIR} is used automatically. Any static_only run result "
+            "files found are automatically included as extra, model-qualified methods."
         ),
     )
     parser.add_argument(
@@ -1282,6 +1513,10 @@ def main() -> None:
     records = load_records(files)
     if not records:
         raise SystemExit("No usable evaluation data found in the selected result files.")
+
+    validate_judge_mode_compatibility(records)
+    if explicit_dir:
+        records = relabel_static_only_records(records)
 
     levels, skipped_groups = build_levels(records, min_conversations=args.min_conversations_per_group)
     level_results = [process_level(level, alpha=args.alpha) for level in levels]

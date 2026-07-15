@@ -46,6 +46,10 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
         --evaluate-only --judge-mode rubric-only \\
         --load-judge-responses
+
+    # Static baseline only (skip misleading + all personalized methods):
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --static-only
 """
 
 from __future__ import annotations
@@ -347,8 +351,17 @@ def build_system_prompts(
     mem0g_persona: dict[str, Any],
     history: list[dict[str, Any]],
     generator: Generator,
+    *,
+    static_only: bool = False,
 ) -> dict[str, str]:
-    """Build all 10 system prompts for the evaluation run."""
+    """Build system prompts for the evaluation run.
+
+    When *static_only* is True, only the generic helpful-assistant baseline is
+    returned (persona extraction and personalized prompt methods are skipped).
+    """
+    if static_only:
+        return {"static": static_system_prompt()}
+
     structured_values = {
         name: field["value"]
         for name, field in structured_persona.items()
@@ -613,11 +626,16 @@ def _conversation_cache_path(conversation_index: int, run_config: dict[str, Any]
 
     The path encodes the conversation index and generation-model config so that
     changing the judge model (or any other non-generation parameter) reuses the
-    same cached file.
+    same cached file. ``static_only`` is included so static-only caches do not
+    collide with full multi-method runs.
     """
     model_slug = run_config["model"].replace("/", "_").replace(":", "_")
     think_suffix = "_think" if run_config.get("think") else ""
-    return CONVERSATIONS_DIR / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
+    static_suffix = "_static" if run_config.get("static_only") else ""
+    return (
+        CONVERSATIONS_DIR
+        / f"conv_{conversation_index}_{model_slug}{think_suffix}{static_suffix}.json"
+    )
 
 
 def _load_conversation_cache(path: Path) -> dict[str, Any] | None:
@@ -720,7 +738,8 @@ def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
     """Build the per-conversation directory name used in dump/load path trees."""
     model_slug = run_config["model"].replace("/", "_").replace(":", "_")
     think_suffix = "_think" if run_config.get("think") else ""
-    return f"conv_{conversation_index}_{model_slug}{think_suffix}"
+    static_suffix = "_static" if run_config.get("static_only") else ""
+    return f"conv_{conversation_index}_{model_slug}{think_suffix}{static_suffix}"
 
 
 def _build_rubric_entries(
@@ -965,6 +984,7 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "mode": mode,
         "judge_mode": args.judge_mode,
         "pairwise_swap": not args.no_pairwise_swap,
+        "static_only": args.static_only,
     }
 
 
@@ -982,8 +1002,8 @@ def run_conversation(
 
     Generation steps (cached per conversation + model):
       1. Extract turn history (preserving exact_answer per agent turn).
-      2. Generate all four persona representations.
-      3. Build all 10 system prompts (generated + template variants).
+      2. Generate all four persona representations (skipped with static_only).
+      3. Build system prompts (static only when static_only; else all 10).
       4. Generate answers for every system prompt across all turns.
       5. Build reference answers from exact_answer + agent response text.
 
@@ -1045,6 +1065,7 @@ def run_conversation(
                 "produced no extractable turns."
             )
 
+        static_only = bool(run_config.get("static_only"))
         trimmed_turns = 0
         while True:
             if trimmed_turns >= len(full_history):
@@ -1056,17 +1077,34 @@ def run_conversation(
             history = full_history[: len(full_history) - trimmed_turns]
 
             try:
-                logger.info(
-                    "  Generating personas (%d turns, trimmed_turns=%d)...",
-                    len(history),
-                    trimmed_turns,
-                )
-                structured_persona = build_profile_from_history(history, generator).to_dict()
-                freeform_persona = build_persona_from_history(history, generator).markdown
-                emg_persona = build_emg_from_history(history, generator).to_dict()
-                mem0g_persona = build_mem0g_from_history(history, generator).to_dict()
+                if static_only:
+                    structured_persona = {}
+                    freeform_persona = ""
+                    emg_persona = {}
+                    mem0g_persona = {}
+                    logger.info(
+                        "  Building static-only system prompt "
+                        "(%d turns, trimmed_turns=%d)...",
+                        len(history),
+                        trimmed_turns,
+                    )
+                else:
+                    logger.info(
+                        "  Generating personas (%d turns, trimmed_turns=%d)...",
+                        len(history),
+                        trimmed_turns,
+                    )
+                    structured_persona = build_profile_from_history(
+                        history, generator
+                    ).to_dict()
+                    freeform_persona = build_persona_from_history(
+                        history, generator
+                    ).markdown
+                    emg_persona = build_emg_from_history(history, generator).to_dict()
+                    mem0g_persona = build_mem0g_from_history(history, generator).to_dict()
 
-                logger.info("  Building system prompts...")
+                    logger.info("  Building system prompts...")
+
                 system_prompts = build_system_prompts(
                     structured_persona,
                     freeform_persona,
@@ -1074,6 +1112,7 @@ def run_conversation(
                     mem0g_persona,
                     history,
                     generator,
+                    static_only=static_only,
                 )
 
                 logger.info(
@@ -1336,6 +1375,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "are recorded as ties, fully controlling for positional bias. This flag "
             "halves the pairwise call count (45 vs 90 per turn for k=10) at the cost "
             "of leaving positional bias uncontrolled."
+        ),
+    )
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Run only the static (generic helpful-assistant) system prompt. "
+            "Skips the misleading baseline, persona extraction, and all "
+            "personalized system prompt methods. Uses a separate conversation "
+            "cache so results do not collide with full multi-method runs."
         ),
     )
     mode_group = parser.add_mutually_exclusive_group()
