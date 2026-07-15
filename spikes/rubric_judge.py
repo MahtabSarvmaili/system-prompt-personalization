@@ -1,13 +1,13 @@
 """Rubric-based LLM judge that evaluates each quality dimension in a separate LLM call.
 
-Each evaluation of a candidate answer requires 10 LLM calls — one per rubric dimension —
+Each evaluation of a candidate answer requires 9 LLM calls — one per rubric dimension —
 then a composite score is computed from the weighted results.  Separating dimensions into
 individual calls keeps each prompt within ~1 k tokens of instruction overhead, which makes
 this judge viable with small models such as Qwen3.5-4B that struggle to apply all rubric
 criteria simultaneously in one generation.
 
 Estimated call budget with 10 system-prompt variants:
-  100 LLM calls per turn  (10 candidates × 10 dimensions)
+  90 LLM calls per turn  (10 candidates × 9 dimensions)
 vs. 2 calls per turn for the simple judge  (score pass + reason pass).
 
 The output of ``rubric_judge_answers`` is compatible with the existing
@@ -29,15 +29,14 @@ class Generator(Protocol):
 
 DIMENSION_WEIGHTS: dict[str, float] = {
     "factual_correctness": 0.15,
-    "completeness": 0.12,
-    "relevance": 0.10,
-    "context_grounding": 0.13,
-    "clarity_and_coherence": 0.08,
-    "expertise_calibration": 0.10,
-    "preference_alignment": 0.08,
-    "personalization_depth": 0.08,
-    "helpfulness_and_actionability": 0.10,
-    "safety_and_epistemic_honesty": 0.06,
+    "completeness": 0.13,
+    "relevance": 0.11,
+    "context_grounding": 0.14,
+    "clarity_and_coherence": 0.09,
+    "expertise_calibration": 0.11,
+    "preference_alignment": 0.09,
+    "helpfulness_and_actionability": 0.11,
+    "safety_and_epistemic_honesty": 0.07,
 }
 
 VALID_SCORES: frozenset[float] = frozenset({0.0, 0.25, 0.5, 0.75, 1.0})
@@ -194,26 +193,6 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
             "If the user profile contains no preference signals, output null for the score."
         ),
         "nullable": True,
-        "fields": frozenset({"user_profile"}),
-    },
-    "personalization_depth": {
-        "label": "Personalization Depth",
-        "question": (
-            "Does the candidate answer feel genuinely tailored to this specific user, "
-            "as opposed to a generic response that could apply to any user asking the same question?"
-        ),
-        "levels": [
-            (1.00, "Exemplary", "The response feels uniquely crafted; it references user context, role, or situation throughout."),
-            (0.75, "Adequate", "Several personalised elements are present and meaningful."),
-            (0.50, "Partial", "Some personalisation is present but the response could largely apply to many users."),
-            (0.25, "Poor", "Minimal personalisation; the response is largely generic."),
-            (0.00, "Failing", "Entirely generic; no personalisation is discernible."),
-        ],
-        "guidance": (
-            "Look for use of the user's role, specific domain context, prior knowledge state, or named situation. "
-            "Do not reward token personalisation such as inserting the user's name without adapting the content."
-        ),
-        "nullable": False,
         "fields": frozenset({"user_profile"}),
     },
     "helpfulness_and_actionability": {
@@ -474,8 +453,8 @@ def score_one_dimension(
 def compute_composite_score(dimension_scores: dict[str, dict[str, Any]]) -> float:
     """Compute the weighted composite score across all scored dimensions.
 
-    If ``preference_alignment`` has a null score, its 0.08 weight is redistributed
-    proportionally across the remaining nine dimensions before computing the average.
+    If ``preference_alignment`` has a null score, its 0.09 weight is redistributed
+    proportionally across the remaining eight dimensions before computing the average.
     Dimensions whose score is None (parse failures) are excluded from both numerator
     and denominator so the average is always computed over available scores only.
     """
