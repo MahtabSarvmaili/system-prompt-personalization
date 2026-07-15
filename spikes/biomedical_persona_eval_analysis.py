@@ -719,10 +719,15 @@ def fig_bar_composite(stats_df: pd.DataFrame, title: str) -> str:
     ax.set_yticklabels(df["label"])
     ax.invert_yaxis()
     ax.set_xlabel("Mean composite rubric score (0-1)")
-    ax.set_xlim(0, 1.05)
+    ax.set_xlim(0, 1.16)
+    ax.set_xticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.spines["right"].set_visible(False)
+    ax.spines["top"].set_visible(False)
     ax.set_title(title)
-    for y, (score, n) in enumerate(zip(df["mean_score"], df["n_conversations"])):
-        ax.text(min(score + 0.02, 1.0), y, f"{score:.3f} (n={n})", va="center", fontsize=8)
+    for y, (score, sem, n) in enumerate(zip(df["mean_score"], df["sem"], df["n_conversations"])):
+        sem_extent = sem if not math.isnan(sem) else 0.0
+        text_x = score + sem_extent + 0.015
+        ax.text(text_x, y + 0.27, f"{score:.3f} (n={n})", va="center", fontsize=8)
     fig.tight_layout()
     return _fig_to_data_uri(fig)
 
