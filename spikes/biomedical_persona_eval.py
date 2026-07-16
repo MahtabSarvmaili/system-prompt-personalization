@@ -767,34 +767,6 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
         '{"contradictions": []}',
         '{"contradictions": [{"claim_a": <1-based index>, "claim_b": <1-based index>, "explanation": "..."}]}',
     ),
-    # Both register-mismatch placeholders must contain an actual (non-"not_applicable")
-    # rewrite so the two comparison slots that follow actually fire — mirroring the
-    # claim_extraction placeholder's non-empty-claims requirement above.
-    "expertise_register_mismatch": (
-        '{"rewrite": "<manually rewritten mismatched-expertise version of the candidate answer>"}',
-        '{"rewrite": "<mismatched-register rewrite>"}',
-    ),
-    "expertise_register_fit_ab": (
-        '{"winner": "tie", "margin": "slight", "reasoning": "Manual evaluation pending."}',
-        '{"winner": "A"|"B"|"tie", "margin": "clear"|"slight", "reasoning": "..."}',
-    ),
-    "expertise_register_fit_ba": (
-        '{"winner": "tie", "margin": "slight", "reasoning": "Manual evaluation pending."}',
-        '{"winner": "A"|"B"|"tie", "margin": "clear"|"slight", "reasoning": "..."}',
-    ),
-    "preference_register_mismatch": (
-        '{"rewrite": "<manually rewritten mismatched-preference version of the candidate answer>"}',
-        '{"rewrite": "<mismatched-register rewrite>"} or {"not_applicable": true} if the '
-        "user profile has no discernible tone/format/length preference",
-    ),
-    "preference_register_fit_ab": (
-        '{"winner": "tie", "margin": "slight", "reasoning": "Manual evaluation pending."}',
-        '{"winner": "A"|"B"|"tie", "margin": "clear"|"slight", "reasoning": "..."}',
-    ),
-    "preference_register_fit_ba": (
-        '{"winner": "tie", "margin": "slight", "reasoning": "Manual evaluation pending."}',
-        '{"winner": "A"|"B"|"tie", "margin": "clear"|"slight", "reasoning": "..."}',
-    ),
 }
 
 
@@ -810,24 +782,18 @@ def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
 # rubric_judge.score_all_dimensions issues them when the "happy path" is taken: a
 # non-empty candidate answer, a non-empty reference answer, at least two extracted
 # claims (so the contradiction check actually calls the model — see
-# score_clarity_and_coherence), a user profile with a discernible preference signal
-# (so preference_register_mismatch returns a rewrite rather than short-circuiting —
-# see score_register_fit), and no BioASQ exact_answer group that needs an LLM
+# score_clarity_and_coherence), and no BioASQ exact_answer group that needs an LLM
 # paraphrase rescue (see score_completeness).
 #
-# NOTE — known limitations, both stemming from the same root cause (a call count that
-# depends on the *content* of a prior response, not just the input data):
-#   1. score_completeness issues one extra "paraphrase rescue" LLM call for each
-#      exact_answer OR-group that fails deterministic substring matching.
-#   2. score_register_fit issues only 1 call (instead of 3) for preference_alignment
-#      whenever generate_register_mismatch determines the user profile has no
-#      discernible preference to violate.
-# Neither variable-count path can be pre-computed before generation the way these
-# fixed slots can, so neither is represented here. Dumping/loading rubric prompts
-# for a conversation that hits either path will misalign past that point
+# NOTE — known limitation: score_completeness issues one extra "paraphrase rescue"
+# LLM call for each exact_answer OR-group that fails deterministic substring
+# matching, and that count depends on the candidate text itself. That variable-count
+# call cannot be pre-computed before generation the way these fixed slots can, so it
+# is NOT represented here. Dumping/loading rubric prompts for a conversation whose
+# candidates rely on the paraphrase rescue will therefore misalign past that point
 # (DumpingGenerator/LoadingGenerator raise IndexError instead of silently
-# mis-mapping calls) — avoid dump/load mode on BioASQ turns with exact_answer, or on
-# profiles with no clear communication preference, until this harness supports
+# mis-mapping calls) — use --skip-llm-judge-completeness-rescue (or otherwise avoid
+# dump/load mode on BioASQ turns with exact_answer) until this harness supports
 # variable-length call sequences.
 _RUBRIC_CALL_SLOTS: list[str] = [
     "claim_extraction",
@@ -836,12 +802,8 @@ _RUBRIC_CALL_SLOTS: list[str] = [
     "safety_harm_check",
     "clarity_and_coherence",
     "contradiction_check",
-    "expertise_register_mismatch",
-    "expertise_register_fit_ab",
-    "expertise_register_fit_ba",
-    "preference_register_mismatch",
-    "preference_register_fit_ab",
-    "preference_register_fit_ba",
+    "expertise_calibration",
+    "preference_alignment",
     "helpfulness_and_actionability",
 ]
 
@@ -1331,7 +1293,7 @@ def run_conversation(
         logger.info(
             "  Running rubric judge (%d candidates × ~%d LLM calls × %d turns)...",
             len(system_prompts),
-            13,
+            9,
             len(history),
         )
         judge_rankings = rubric_judge_answers(

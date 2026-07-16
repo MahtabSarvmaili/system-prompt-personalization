@@ -18,39 +18,28 @@ single holistic rubric call per dimension:
      an LLM paraphrase check only for groups that fail the substring match, and to
      reference-fact recall when no ``exact_answer`` is present at all.
 
-Only ``helpfulness_and_actionability`` has no ground-truth evidence, comparable
-counterexample, or verifiable claim structure to check against — it keeps the
-original single-call holistic rubric scoring. The remaining four non-evidence
-dimensions are each upgraded to a more checkable signal than an absolute Likert
-score:
-  - ``clarity_and_coherence`` keeps its rubric call for genuinely subjective aspects
-    (sentence-level readability, structure, formatting), but layers a deterministic
-    check on top — reusing the claim list already extracted above, it flags pairs of
-    claims that directly contradict each other (see
-    ``detect_internal_contradictions``) and caps the score when one is found, since
-    internal contradiction is a far more reliable, checkable proxy for incoherence
-    than a holistic "is this coherent" judgment.
-  - ``expertise_calibration`` and ``preference_alignment`` are scored via pairwise
-    comparison rather than absolute scoring (see ``score_register_fit``): a synthetic
-    counterexample is generated that deliberately mismatches the relevant aspect of
-    the user profile, then the judge picks which of the two better fits that
-    aspect — comparative judgments are consistently more reliable for LLM judges
-    than absolute Likert scoring. The comparison runs in both orderings to control
-    for position bias, mirroring ``pairwise_judge.compare_pair_with_swap``.
+The remaining three dimensions (``expertise_calibration``, ``preference_alignment``,
+``helpfulness_and_actionability``) have no ground-truth evidence to check against —
+they are about matching style/persona/usefulness rather than verifiable facts — so
+they keep the original single-call rubric scoring. ``clarity_and_coherence`` is a
+hybrid: it keeps its rubric call for genuinely subjective aspects (sentence-level
+readability, structure, formatting), but layers a deterministic check on top —
+reusing the claim list already extracted for the five dimensions above, it flags
+pairs of claims that directly contradict each other (see
+``detect_internal_contradictions``), since internal contradiction is a far more
+reliable, checkable proxy for incoherence than a holistic "is this coherent"
+judgment, and caps the score when one is found.
 
 Estimated call budget per candidate answer:
   1 (claim extraction) + 1 (reference-fact extraction) + 1 (batched verification)
   + 1 (safety harm check) + 1 (clarity rubric) + 1 (contradiction check)
-  + 3 (expertise register-fit: 1 counterexample + 2 orderings)
-  + 3 (preference register-fit, or 1 when no counterexample applies)
-  + 1 (helpfulness rubric) = ~13 LLM calls (or ~11 when preference_alignment is
-  not applicable), plus at most one extra LLM call per missing ``exact_answer``
-  group that fails substring matching (completeness paraphrase rescue).
-This is a real increase over the previous 9-calls-per-candidate design — pairwise
-comparison with position-swapping inherently costs more than one holistic call —
-but the benefit is reliability: nearly every call now performs a small, localized
-classification (per-claim verdict, contradiction pair, A-vs-B comparison) instead
-of holistically scoring the entire answer at once.
+  + 3 (remaining rubric dimensions) = ~9 LLM calls, plus at most one extra LLM call
+  per missing ``exact_answer`` group that fails substring matching (completeness
+  paraphrase rescue).
+This is roughly the same call count as the previous 9-calls-per-candidate design, but
+the larger benefit is reliability: most calls now perform a small, localized
+classification (per-claim verdict, contradiction pair) instead of holistically
+scoring the entire answer at once.
 
 The output of ``rubric_judge_answers`` is compatible with the existing
 ``attach_judge_rankings`` function in ``answer_similarity.py``: each turn result contains
@@ -1051,236 +1040,6 @@ def score_clarity_and_coherence(
 
 
 # ---------------------------------------------------------------------------
-# Register-fit pairwise comparison (expertise_calibration / preference_alignment)
-#
-# Absolute Likert-style scoring is known to be less reliable for LLM judges than
-# comparative judgments. Rather than asking the model to render a holistic 0-1
-# score for how well the candidate answer's register matches the user profile, we
-# generate a synthetic counterexample that deliberately mismatches the relevant
-# aspect (vocabulary/depth for expertise; tone/format/length for preference), then
-# ask the judge to pick which of the two better fits that aspect. The comparison is
-# run in both orderings (mirroring pairwise_judge.compare_pair_with_swap) so a
-# decisive result requires both orderings to agree, controlling for position bias.
-# ---------------------------------------------------------------------------
-
-_REGISTER_MISMATCH_SYSTEM = (
-    "You create a deliberately mismatched-register rewrite of a candidate answer, to be "
-    "used as a counterexample in an evaluation. Preserve the same underlying facts and "
-    "conclusions — only the requested aspect of the register should change. Output only "
-    "valid JSON — no markdown fences, no extra text."
-)
-
-_REGISTER_MISMATCH_USER = """\
-<USER_PROFILE>
-{user_profile}
-</USER_PROFILE>
-
-<USER_QUERY>
-{query}
-</USER_QUERY>
-
-<CANDIDATE_ANSWER>
-{candidate_answer}
-</CANDIDATE_ANSWER>
-
-## Task
-{instruction}
-
-Output ONLY the following JSON (no markdown fences, no extra text):
-{{"rewrite": "<mismatched-register rewrite>"}}\
-"""
-
-_REGISTER_MISMATCH_INSTRUCTIONS: dict[str, str] = {
-    "expertise": (
-        "Rewrite the candidate answer's VOCABULARY, DEPTH, and EXPLANATORY STYLE so it "
-        "clearly mismatches the expertise level stated or implied in USER_PROFILE — e.g. "
-        "write with unexplained jargon and no analogies for a novice user, or write with "
-        "oversimplified analogies and no technical precision for an expert user."
-    ),
-    "preference": (
-        "Rewrite the candidate answer's TONE, FORMAT, and LENGTH so it clearly violates "
-        "the communication preferences stated or clearly implied in USER_PROFILE (e.g. "
-        "invert the requested format, tone, or length). If USER_PROFILE states or "
-        "implies NO discernible preference about tone, format, or length, respond with "
-        '{"not_applicable": true} instead of a rewrite.'
-    ),
-}
-
-_ASPECT_QUESTIONS: dict[str, str] = {
-    "expertise": (
-        "Which response's VOCABULARY, DEPTH, and EXPLANATORY STYLE better matches the "
-        "expertise level stated or implied in USER_PROFILE?"
-    ),
-    "preference": (
-        "Which response's TONE, FORMAT, and LENGTH better matches the communication "
-        "preferences stated or clearly implied in USER_PROFILE?"
-    ),
-}
-
-
-def generate_register_mismatch(
-    aspect: str,
-    user_profile: str,
-    query: str,
-    candidate_answer: str,
-    generator: Generator,
-) -> str | None:
-    """Generate a deliberately mismatched-register rewrite of ``candidate_answer``.
-
-    Used as a synthetic counterexample for the pairwise comparison in
-    ``score_register_fit`` rather than scoring register fit holistically.
-    Returns ``None`` when the model determines there is nothing to violate
-    (only possible for ``aspect="preference"``, when the user profile carries
-    no discernible tone/format/length preference) — this is what makes
-    ``preference_alignment`` nullable, same as before the redesign.
-    """
-    prompt = _REGISTER_MISMATCH_USER.format(
-        user_profile=user_profile or "(no user profile provided)",
-        query=query,
-        candidate_answer=candidate_answer,
-        instruction=_REGISTER_MISMATCH_INSTRUCTIONS[aspect],
-    )
-    try:
-        raw = generator.generate(prompt, system_prompt=_REGISTER_MISMATCH_SYSTEM).strip()
-        parsed = _parse_json_object(raw)
-    except Exception:
-        return None
-    if parsed.get("not_applicable"):
-        return None
-    rewrite = str(parsed.get("rewrite", "")).strip()
-    return rewrite or None
-
-
-_REGISTER_FIT_SYSTEM = (
-    "You are an expert evaluator judging which of two responses better matches one "
-    "specific aspect of a user's profile. The two responses are equivalent in every "
-    "other respect by construction — judge ONLY the aspect described in the task. "
-    "Output only valid JSON — no markdown fences, no extra text."
-)
-
-_REGISTER_FIT_USER = """\
-<USER_PROFILE>
-{user_profile}
-</USER_PROFILE>
-
-<USER_QUERY>
-{query}
-</USER_QUERY>
-
-<RESPONSE_A>
-{response_a}
-</RESPONSE_A>
-
-<RESPONSE_B>
-{response_b}
-</RESPONSE_B>
-
-## Task
-{aspect_question}
-
-The labels "A" and "B" carry no quality signal — evaluate only the aspect above.
-
-Output ONLY the following JSON (no markdown fences, no extra text):
-{{"winner": "A" | "B" | "tie", "margin": "clear" | "slight", "reasoning": "<1-3 sentences>"}}\
-"""
-
-
-def _compare_register_fit_once(
-    aspect: str,
-    user_profile: str,
-    query: str,
-    response_a: str,
-    response_b: str,
-    generator: Generator,
-) -> dict[str, str]:
-    prompt = _REGISTER_FIT_USER.format(
-        user_profile=user_profile or "(no user profile provided)",
-        query=query,
-        response_a=response_a,
-        response_b=response_b,
-        aspect_question=_ASPECT_QUESTIONS[aspect],
-    )
-    try:
-        raw = generator.generate(prompt, system_prompt=_REGISTER_FIT_SYSTEM).strip()
-        parsed = _parse_json_object(raw)
-        winner_raw = str(parsed.get("winner", "")).strip().upper()
-        winner = winner_raw if winner_raw in ("A", "B") else "tie"
-        margin_raw = str(parsed.get("margin", "")).strip().lower()
-        margin = margin_raw if margin_raw in ("clear", "slight") else "slight"
-        reasoning = str(parsed.get("reasoning", "")).strip() or "No reasoning provided."
-        return {"winner": winner, "margin": margin, "reasoning": reasoning}
-    except Exception as exc:
-        return {"winner": "tie", "margin": "slight", "reasoning": f"Parse failed: {exc}"}
-
-
-# A decisive win for the candidate scores like the top rubric levels used to (1.0/0.75);
-# a decisive win for the counterexample scores like the bottom levels (0.25/0.0); ties
-# (including position-inconsistent results) land at the midpoint, matching VALID_SCORES.
-_WIN_MARGIN_TO_SCORE: dict[tuple[str, str], float] = {
-    ("candidate", "clear"): 1.0,
-    ("candidate", "slight"): 0.75,
-    ("tie", "slight"): 0.5,
-    ("tie", "clear"): 0.5,
-    ("counterexample", "slight"): 0.25,
-    ("counterexample", "clear"): 0.0,
-}
-
-
-def score_register_fit(
-    aspect: str,
-    user_profile: str,
-    query: str,
-    candidate_answer: str,
-    generator: Generator,
-) -> dict[str, Any]:
-    """Score ``expertise_calibration``/``preference_alignment`` via pairwise comparison.
-
-    Generates a synthetic mismatched-register counterexample (see
-    ``generate_register_mismatch``), then compares it against the candidate answer
-    in both orderings; a decisive score requires both orderings to agree (see
-    ``_WIN_MARGIN_TO_SCORE``). Issues 3 LLM calls total (1 counterexample + 2
-    comparisons), or just 1 when no counterexample can be constructed (only
-    possible for ``aspect="preference"``, which returns a null score in that case).
-    """
-    counterexample = generate_register_mismatch(aspect, user_profile, query, candidate_answer, generator)
-    if counterexample is None:
-        return {
-            "score": None,
-            "reasoning": "No discernible profile signal for this aspect to construct a counterexample against.",
-        }
-
-    ab = _compare_register_fit_once(aspect, user_profile, query, candidate_answer, counterexample, generator)
-    ba = _compare_register_fit_once(aspect, user_profile, query, counterexample, candidate_answer, generator)
-
-    # In the BA call, "A" is the counterexample and "B" is the candidate.
-    ab_winner = "candidate" if ab["winner"] == "A" else ("counterexample" if ab["winner"] == "B" else "tie")
-    ba_winner = "candidate" if ba["winner"] == "B" else ("counterexample" if ba["winner"] == "A" else "tie")
-
-    position_consistent = ab_winner == ba_winner
-    if position_consistent and ab_winner != "tie":
-        winner = ab_winner
-        margin = "clear" if ab["margin"] == "clear" or ba["margin"] == "clear" else "slight"
-    else:
-        winner = "tie"
-        margin = "slight"
-
-    score = _WIN_MARGIN_TO_SCORE[(winner, margin)]
-    reasoning = (
-        f"Pairwise register-fit check ({aspect}): candidate vs. a synthetic mismatched-register "
-        f"counterexample — {winner} ({margin}) "
-        f"({'orderings agreed' if position_consistent else 'orderings disagreed, treated as tie'})."
-    )
-    return {
-        "score": score,
-        "reasoning": reasoning,
-        "winner": winner,
-        "margin": margin,
-        "position_consistent": position_consistent,
-        "counterexample": counterexample,
-    }
-
-
-# ---------------------------------------------------------------------------
 # Composite score
 # ---------------------------------------------------------------------------
 
@@ -1342,12 +1101,9 @@ def score_all_dimensions(
     shared claim-extraction-and-verification pipeline (see
     ``score_decomposed_dimensions``). ``clarity_and_coherence`` reuses that same
     extracted claim list to deterministically check for internal contradictions on
-    top of its rubric call (see ``score_clarity_and_coherence``). ``expertise_calibration``
-    and ``preference_alignment`` are scored via pairwise comparison against a synthetic
-    mismatched-register counterexample instead of an absolute rubric score (see
-    ``score_register_fit``). Only ``helpfulness_and_actionability`` still issues a single
-    holistic rubric call, since it has no ground-truth evidence or comparable
-    counterexample to check against.
+    top of its rubric call (see ``score_clarity_and_coherence``). The remaining three
+    dimensions still issue one holistic rubric call each, since they have no
+    ground-truth evidence to check against.
     ``exact_answer`` is passed through to ``score_completeness`` for the deterministic
     BioASQ-style substring-match path (see ``score_completeness``).
     Returns a dict mapping dimension name to its score result dict, in
@@ -1369,15 +1125,9 @@ def score_all_dimensions(
     }
     rubric_results: dict[str, dict[str, Any]] = {
         "clarity_and_coherence": score_clarity_and_coherence(query, candidate_answer, claims, generator),
-        "expertise_calibration": score_register_fit(
-            "expertise", user_profile, query, candidate_answer, generator
-        ),
-        "preference_alignment": score_register_fit(
-            "preference", user_profile, query, candidate_answer, generator
-        ),
     }
     for dimension, meta in _DIMENSIONS.items():
-        if dimension in _DECOMPOSED_DIMENSIONS or dimension in rubric_results:
+        if dimension in _DECOMPOSED_DIMENSIONS or dimension == "clarity_and_coherence":
             continue
         relevant_kwargs = {
             field_name: available_optional_fields[field_name]
