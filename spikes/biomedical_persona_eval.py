@@ -763,6 +763,10 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
         '{"harmful": false, "reason": "Manual evaluation pending."}',
         '{"harmful": true|false, "reason": "..."}',
     ),
+    "contradiction_check": (
+        '{"contradictions": []}',
+        '{"contradictions": [{"claim_a": <1-based index>, "claim_b": <1-based index>, "explanation": "..."}]}',
+    ),
 }
 
 
@@ -776,8 +780,10 @@ def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
 
 # Fixed-count judge generate() call slots per (turn, candidate), in the exact order
 # rubric_judge.score_all_dimensions issues them when the "happy path" is taken: a
-# non-empty candidate answer, a non-empty reference answer, and no BioASQ
-# exact_answer group that needs an LLM paraphrase rescue (see score_completeness).
+# non-empty candidate answer, a non-empty reference answer, at least two extracted
+# claims (so the contradiction check actually calls the model — see
+# score_clarity_and_coherence), and no BioASQ exact_answer group that needs an LLM
+# paraphrase rescue (see score_completeness).
 #
 # NOTE — known limitation: score_completeness issues one extra "paraphrase rescue"
 # LLM call for each exact_answer OR-group that fails deterministic substring
@@ -795,6 +801,7 @@ _RUBRIC_CALL_SLOTS: list[str] = [
     "claim_verification",
     "safety_harm_check",
     "clarity_and_coherence",
+    "contradiction_check",
     "expertise_calibration",
     "preference_alignment",
     "helpfulness_and_actionability",
@@ -1286,7 +1293,7 @@ def run_conversation(
         logger.info(
             "  Running rubric judge (%d candidates × ~%d LLM calls × %d turns)...",
             len(system_prompts),
-            8,
+            9,
             len(history),
         )
         judge_rankings = rubric_judge_answers(

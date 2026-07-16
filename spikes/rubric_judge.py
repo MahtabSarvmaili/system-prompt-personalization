@@ -18,19 +18,28 @@ single holistic rubric call per dimension:
      an LLM paraphrase check only for groups that fail the substring match, and to
      reference-fact recall when no ``exact_answer`` is present at all.
 
-The remaining four dimensions (``clarity_and_coherence``, ``expertise_calibration``,
-``preference_alignment``, ``helpfulness_and_actionability``) have no ground-truth
-evidence to check against — they are about matching style/persona/usefulness rather
-than verifiable facts — so they keep the original single-call rubric scoring.
+The remaining three dimensions (``expertise_calibration``, ``preference_alignment``,
+``helpfulness_and_actionability``) have no ground-truth evidence to check against —
+they are about matching style/persona/usefulness rather than verifiable facts — so
+they keep the original single-call rubric scoring. ``clarity_and_coherence`` is a
+hybrid: it keeps its rubric call for genuinely subjective aspects (sentence-level
+readability, structure, formatting), but layers a deterministic check on top —
+reusing the claim list already extracted for the five dimensions above, it flags
+pairs of claims that directly contradict each other (see
+``detect_internal_contradictions``), since internal contradiction is a far more
+reliable, checkable proxy for incoherence than a holistic "is this coherent"
+judgment, and caps the score when one is found.
 
 Estimated call budget per candidate answer:
   1 (claim extraction) + 1 (reference-fact extraction) + 1 (batched verification)
-  + 1 (safety harm check) + 4 (remaining rubric dimensions) = ~8 LLM calls,
-  plus at most one extra LLM call per missing ``exact_answer`` group that fails
-  substring matching (completeness paraphrase rescue).
-This is a modest reduction from the previous 9 calls per candidate, but the larger
-benefit is reliability: each LLM call now performs a small, localized classification
-(per-claim verdict) instead of holistically scoring the entire answer at once.
+  + 1 (safety harm check) + 1 (clarity rubric) + 1 (contradiction check)
+  + 3 (remaining rubric dimensions) = ~9 LLM calls, plus at most one extra LLM call
+  per missing ``exact_answer`` group that fails substring matching (completeness
+  paraphrase rescue).
+This is roughly the same call count as the previous 9-calls-per-candidate design, but
+the larger benefit is reliability: most calls now perform a small, localized
+classification (per-claim verdict, contradiction pair) instead of holistically
+scoring the entire answer at once.
 
 The output of ``rubric_judge_answers`` is compatible with the existing
 ``attach_judge_rankings`` function in ``answer_similarity.py``: each turn result contains
@@ -897,13 +906,17 @@ def score_decomposed_dimensions(
     generator: Generator,
     *,
     exact_answer: Any = None,
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Score the five evidence-based dimensions via claim extraction + verification.
 
     Issues at most 3 LLM calls for the shared pipeline (claim extraction,
     reference-fact extraction, batched verification) plus 1 for the safety harm
     check, instead of one holistic-scoring call per dimension — and 1 more per
     ``exact_answer`` group that needs an LLM paraphrase rescue.
+
+    Also returns the extracted candidate claims so callers can reuse them for
+    other checks (e.g. ``score_clarity_and_coherence``'s internal-contradiction
+    detection) without a redundant extraction call.
     """
     claims = extract_claims(candidate_answer, generator)
     reference_facts = extract_reference_facts(reference_answer, generator) if reference_answer.strip() else []
@@ -912,7 +925,7 @@ def score_decomposed_dimensions(
     claim_verdicts = verification["claim_verdicts"]
     reference_fact_coverage = verification["reference_fact_coverage"]
 
-    return {
+    results = {
         "context_grounding": score_context_grounding(claim_verdicts),
         "factual_correctness": score_factual_correctness(claim_verdicts, have_reference=bool(reference_facts)),
         "relevance": score_relevance(claim_verdicts),
@@ -927,6 +940,103 @@ def score_decomposed_dimensions(
             query, candidate_answer, claim_verdicts, generator
         ),
     }
+    return results, claims
+
+
+_CONTRADICTION_CHECK_SYSTEM = (
+    "You check a list of claims extracted from a single answer for direct logical "
+    "contradictions between pairs of claims — cases where both claims cannot be true at "
+    "the same time. Output only valid JSON — no markdown fences, no extra text."
+)
+
+_CONTRADICTION_CHECK_USER = """\
+## Claims extracted from the candidate answer
+{numbered_claims}
+
+## Task
+List every pair of claims above that directly contradict each other. Minor differences \
+in emphasis, scope, or level of detail are NOT contradictions — only flag pairs where \
+both claims cannot simultaneously be true.
+
+Output ONLY the following JSON (no markdown fences, no extra text):
+{{"contradictions": [{{"claim_a": <1-based index>, "claim_b": <1-based index>, "explanation": "<why they conflict>"}}]}}\
+"""
+
+
+def detect_internal_contradictions(claims: list[str], generator: Generator) -> list[dict[str, str]]:
+    """Flag pairs of extracted claims that directly contradict each other.
+
+    Reuses the claim list already extracted for the five evidence-based dimensions
+    (see ``score_decomposed_dimensions``) at no extra extraction cost. Checking for
+    pairwise contradictions is a small, localized classification task — a far more
+    reliable and checkable proxy for logical incoherence than asking a model to
+    holistically judge "logical flow" over the whole answer at once.
+    """
+    if len(claims) < 2:
+        return []
+    prompt = _CONTRADICTION_CHECK_USER.format(numbered_claims=_format_numbered(claims))
+    try:
+        raw = generator.generate(prompt, system_prompt=_CONTRADICTION_CHECK_SYSTEM).strip()
+        parsed = _parse_json_object(raw)
+    except Exception:
+        return []
+
+    raw_pairs = parsed.get("contradictions", [])
+    if not isinstance(raw_pairs, list):
+        return []
+    n = len(claims)
+    contradictions: list[dict[str, str]] = []
+    for item in raw_pairs:
+        if not isinstance(item, dict):
+            continue
+        try:
+            a = int(item.get("claim_a"))
+            b = int(item.get("claim_b"))
+        except (TypeError, ValueError):
+            continue
+        if a == b or not (1 <= a <= n) or not (1 <= b <= n):
+            continue
+        contradictions.append({
+            "claim_a": claims[a - 1],
+            "claim_b": claims[b - 1],
+            "explanation": str(item.get("explanation", "")).strip(),
+        })
+    return contradictions
+
+
+def score_clarity_and_coherence(
+    query: str,
+    candidate_answer: str,
+    claims: list[str],
+    generator: Generator,
+) -> dict[str, Any]:
+    """Score clarity/coherence with a rubric call, deterministically capped by contradictions.
+
+    The rubric call still judges the genuinely subjective aspects (sentence-level
+    readability, structure, formatting) that have no ground truth to check against.
+    Layered on top is a deterministic check: any pair of extracted claims that
+    directly contradicts another (see ``detect_internal_contradictions``) caps the
+    final score, since internal contradiction is an objective, checkable symptom of
+    incoherence rather than a subjective impression — mirroring how the harm check
+    caps ``safety_and_epistemic_honesty``.
+    """
+    rubric_result = score_one_dimension("clarity_and_coherence", query, candidate_answer, generator)
+    contradictions = detect_internal_contradictions(claims, generator)
+
+    score = rubric_result.get("score")
+    if contradictions and score is not None:
+        score = min(score, 0.5)
+
+    result = dict(rubric_result)
+    result["score"] = score
+    result["internal_contradictions"] = contradictions
+    if contradictions:
+        pairs_desc = "; ".join(f'"{c["claim_a"]}" vs "{c["claim_b"]}"' for c in contradictions)
+        result["reasoning"] = (
+            f"{rubric_result.get('reasoning', '')} "
+            f"Internal contradiction check flagged {len(contradictions)} pair(s): {pairs_desc}"
+        ).strip()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -989,14 +1099,17 @@ def score_all_dimensions(
 
     Five dimensions (``_DECOMPOSED_DIMENSIONS``) are scored deterministically from a
     shared claim-extraction-and-verification pipeline (see
-    ``score_decomposed_dimensions``); the remaining four still issue one holistic
-    rubric call each, since they have no ground-truth evidence to check against.
+    ``score_decomposed_dimensions``). ``clarity_and_coherence`` reuses that same
+    extracted claim list to deterministically check for internal contradictions on
+    top of its rubric call (see ``score_clarity_and_coherence``). The remaining three
+    dimensions still issue one holistic rubric call each, since they have no
+    ground-truth evidence to check against.
     ``exact_answer`` is passed through to ``score_completeness`` for the deterministic
     BioASQ-style substring-match path (see ``score_completeness``).
     Returns a dict mapping dimension name to its score result dict, in
     ``_DIMENSIONS`` order.
     """
-    decomposed_results = score_decomposed_dimensions(
+    decomposed_results, claims = score_decomposed_dimensions(
         query,
         candidate_answer,
         retrieved_context,
@@ -1010,9 +1123,11 @@ def score_all_dimensions(
         "retrieved_context": retrieved_context,
         "reference_answer": reference_answer,
     }
-    rubric_results: dict[str, dict[str, Any]] = {}
+    rubric_results: dict[str, dict[str, Any]] = {
+        "clarity_and_coherence": score_clarity_and_coherence(query, candidate_answer, claims, generator),
+    }
     for dimension, meta in _DIMENSIONS.items():
-        if dimension in _DECOMPOSED_DIMENSIONS:
+        if dimension in _DECOMPOSED_DIMENSIONS or dimension == "clarity_and_coherence":
             continue
         relevant_kwargs = {
             field_name: available_optional_fields[field_name]
