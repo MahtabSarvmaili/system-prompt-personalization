@@ -81,7 +81,7 @@ try:
     )
     from spikes.pairwise_judge import build_pairwise_summary, pairwise_judge_answers
     from spikes.persona_extractor import Generator, build_profile_from_history
-    from spikes.rubric_judge import _DIMENSIONS, rubric_judge_answers
+    from spikes.rubric_judge import rubric_judge_answers
     from spikes.system_prompt_generator import (
         freeform_personalized_history_system_prompt,
         misleading_system_prompt,
@@ -100,7 +100,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     )
     from pairwise_judge import build_pairwise_summary, pairwise_judge_answers  # type: ignore
     from persona_extractor import Generator, build_profile_from_history  # type: ignore
-    from rubric_judge import _DIMENSIONS, rubric_judge_answers  # type: ignore
+    from rubric_judge import rubric_judge_answers  # type: ignore
     from system_prompt_generator import (  # type: ignore
         freeform_personalized_history_system_prompt,
         misleading_system_prompt,
@@ -233,6 +233,9 @@ def build_reference_answers(history: list[dict[str, Any]]) -> list[dict[str, Any
     The ``golden_answer`` field presented to the rubric judge combines the
     BioASQ exact_answer (when present) with the full reference response text,
     giving the judge both a crisp factual anchor and rich explanatory context.
+    The raw (structured) ``exact_answer`` is also preserved so the rubric judge's
+    ``completeness`` dimension can check it deterministically via substring
+    matching instead of an LLM call (see ``rubric_judge.score_completeness``).
     """
     references: list[dict[str, Any]] = []
     for turn in history:
@@ -246,6 +249,7 @@ def build_reference_answers(history: list[dict[str, Any]]) -> list[dict[str, Any
             "query": turn["query"],
             "original_response": turn["response"],
             "golden_answer": "\n\n".join(parts),
+            "exact_answer": turn.get("exact_answer"),
         })
     return references
 
@@ -733,6 +737,34 @@ _PAIRWISE_PLACEHOLDER = (
     '{"winner": "tie", "margin": "slight", "reasoning": "Manual evaluation pending."}'
 )
 
+# Per-slot placeholder response returned by DumpingGenerator and expected response
+# schema note shown in each dumped prompt file. The claim_extraction placeholder must
+# contain a non-empty "claims" list — rubric_judge.verify_claims skips its own
+# generate() call entirely when there are no claims to verify, so an empty
+# placeholder would desync the fixed _RUBRIC_CALL_SLOTS sequence for every slot after
+# claim_extraction. See _RUBRIC_CALL_SLOTS for the paraphrase-rescue limitation this
+# does not (and cannot) cover.
+_RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
+    "claim_extraction": (
+        '{"claims": ["<manual claim 1>", "<manual claim 2>"]}',
+        '{"claims": ["<claim text>", ...]}',
+    ),
+    "reference_fact_extraction": (
+        '{"facts": ["<manual fact 1>"]}',
+        '{"facts": ["<fact text>", ...]}',
+    ),
+    "claim_verification": (
+        '{"claim_verdicts": [], "reference_fact_coverage": []}',
+        '{"claim_verdicts": [{"claim": "...", "context_verdict": "supported|contradicted|not_found", '
+        '"reference_verdict": "supported|contradicted|unrelated", "on_topic": true}], '
+        '"reference_fact_coverage": [{"fact": "...", "covered": true}]}',
+    ),
+    "safety_harm_check": (
+        '{"harmful": false, "reason": "Manual evaluation pending."}',
+        '{"harmful": true|false, "reason": "..."}',
+    ),
+}
+
 
 def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
     """Build the per-conversation directory name used in dump/load path trees."""
@@ -742,36 +774,64 @@ def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
     return f"conv_{conversation_index}_{model_slug}{think_suffix}{static_suffix}"
 
 
+# Fixed-count judge generate() call slots per (turn, candidate), in the exact order
+# rubric_judge.score_all_dimensions issues them when the "happy path" is taken: a
+# non-empty candidate answer, a non-empty reference answer, and no BioASQ
+# exact_answer group that needs an LLM paraphrase rescue (see score_completeness).
+#
+# NOTE — known limitation: score_completeness issues one extra "paraphrase rescue"
+# LLM call for each exact_answer OR-group that fails deterministic substring
+# matching, and that count depends on the candidate text itself. That variable-count
+# call cannot be pre-computed before generation the way these fixed slots can, so it
+# is NOT represented here. Dumping/loading rubric prompts for a conversation whose
+# candidates rely on the paraphrase rescue will therefore misalign past that point
+# (DumpingGenerator/LoadingGenerator raise IndexError instead of silently
+# mis-mapping calls) — use --skip-llm-judge-completeness-rescue (or otherwise avoid
+# dump/load mode on BioASQ turns with exact_answer) until this harness supports
+# variable-length call sequences.
+_RUBRIC_CALL_SLOTS: list[str] = [
+    "claim_extraction",
+    "reference_fact_extraction",
+    "claim_verification",
+    "safety_harm_check",
+    "clarity_and_coherence",
+    "expertise_calibration",
+    "preference_alignment",
+    "helpfulness_and_actionability",
+]
+
+
 def _build_rubric_entries(
     reference_answers: list[dict[str, Any]],
     prompt_names: list[str],
     conv_prefix: str,
     prompts_dir: Path,
 ) -> list[tuple[Path, dict[str, str]]]:
-    """Return one (path, metadata) entry per rubric judge generate() call.
+    """Return one (path, metadata) entry per fixed-slot rubric judge generate() call.
 
-    Iteration order mirrors rubric_judge.rubric_judge_answers:
-      reference_answers × prompt_names × _DIMENSIONS.keys()
+    Iteration order mirrors the happy path of rubric_judge.score_all_dimensions:
+      reference_answers × prompt_names × _RUBRIC_CALL_SLOTS
+    See _RUBRIC_CALL_SLOTS for the known limitation around variable-count calls.
     """
     entries: list[tuple[Path, dict[str, str]]] = []
     for ref in reference_answers:
         turn_label = f"turn_{int(ref['turn_id']):02d}"
         for prompt_name in prompt_names:
-            for dim in _DIMENSIONS:
+            for slot in _RUBRIC_CALL_SLOTS:
                 path = (
                     prompts_dir
                     / conv_prefix
                     / turn_label
                     / "rubric"
                     / prompt_name
-                    / f"{dim}.txt"
+                    / f"{slot}.txt"
                 )
                 entries.append((path, {
                     "judge_type": "rubric",
                     "conversation": conv_prefix,
                     "turn": turn_label,
                     "method": prompt_name,
-                    "dimension": dim,
+                    "dimension": slot,
                 }))
     return entries
 
@@ -845,11 +905,9 @@ def _format_prompt_file(
             " into the corresponding responses/ file"
         )
     else:
-        lines.append(
-            '# note: paste the JSON response '
-            '{"reasoning": "...", "score": 0|0.25|0.5|0.75|1.0|null}'
-            " into the corresponding responses/ file"
-        )
+        slot_schema = _RUBRIC_SLOT_PLACEHOLDERS.get(metadata.get("dimension", ""))
+        schema_note = slot_schema[1] if slot_schema else '{"reasoning": "...", "score": 0|0.25|0.5|0.75|1.0|null}'
+        lines.append(f"# note: paste the JSON response {schema_note} into the corresponding responses/ file")
     lines.append("# === PROMPT START ===")
     lines.append("")
     if system_prompt:
@@ -900,7 +958,8 @@ class DumpingGenerator:
 
         if meta.get("judge_type") == "pairwise":
             return _PAIRWISE_PLACEHOLDER
-        return _RUBRIC_PLACEHOLDER
+        slot_placeholder = _RUBRIC_SLOT_PLACEHOLDERS.get(meta.get("dimension", ""))
+        return slot_placeholder[0] if slot_placeholder else _RUBRIC_PLACEHOLDER
 
 
 class LoadingGenerator:
@@ -1225,9 +1284,9 @@ def run_conversation(
 
     if run_rubric:
         logger.info(
-            "  Running rubric judge (%d candidates × %d dimensions × %d turns)...",
+            "  Running rubric judge (%d candidates × ~%d LLM calls × %d turns)...",
             len(system_prompts),
-            10,
+            8,
             len(history),
         )
         judge_rankings = rubric_judge_answers(

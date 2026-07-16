@@ -1,14 +1,36 @@
-"""Rubric-based LLM judge that evaluates each quality dimension in a separate LLM call.
+"""Judge that evaluates RAG answers with a mix of decomposed evidence checks and rubrics.
 
-Each evaluation of a candidate answer requires 9 LLM calls — one per rubric dimension —
-then a composite score is computed from the weighted results.  Separating dimensions into
-individual calls keeps each prompt within ~1 k tokens of instruction overhead, which makes
-this judge viable with small models such as Qwen3.5-4B that struggle to apply all rubric
-criteria simultaneously in one generation.
+Five evidence-grounded dimensions (``factual_correctness``, ``completeness``,
+``relevance``, ``context_grounding``, ``safety_and_epistemic_honesty``) are scored
+via a claim-decomposition pipeline modelled on RAGAS/ARES/DeepEval rather than a
+single holistic rubric call per dimension:
 
-Estimated call budget with 10 system-prompt variants:
-  90 LLM calls per turn  (10 candidates × 9 dimensions)
-vs. 2 calls per turn for the simple judge  (score pass + reason pass).
+  1. Extract atomic, independently-checkable claims from the candidate answer (1 LLM call).
+  2. Extract atomic reference facts from the reference answer (1 LLM call, skipped when
+     the reference answer is empty).
+  3. Verify every claim against the retrieved context and the reference facts, and check
+     reference-fact coverage, in a single batched LLM call.
+  4. Deterministically aggregate the resulting verdicts in Python: each of the five
+     dimensions above is a precision/recall-style ratio over the verdicts, not a fresh
+     LLM judgment. ``completeness`` additionally uses fully deterministic substring
+     matching against BioASQ-style ``exact_answer`` groups when available (see
+     ``spikes/biomedical/validate.py::validate_exact_answer_coverage``), falling back to
+     an LLM paraphrase check only for groups that fail the substring match, and to
+     reference-fact recall when no ``exact_answer`` is present at all.
+
+The remaining four dimensions (``clarity_and_coherence``, ``expertise_calibration``,
+``preference_alignment``, ``helpfulness_and_actionability``) have no ground-truth
+evidence to check against — they are about matching style/persona/usefulness rather
+than verifiable facts — so they keep the original single-call rubric scoring.
+
+Estimated call budget per candidate answer:
+  1 (claim extraction) + 1 (reference-fact extraction) + 1 (batched verification)
+  + 1 (safety harm check) + 4 (remaining rubric dimensions) = ~8 LLM calls,
+  plus at most one extra LLM call per missing ``exact_answer`` group that fails
+  substring matching (completeness paraphrase rescue).
+This is a modest reduction from the previous 9 calls per candidate, but the larger
+benefit is reliability: each LLM call now performs a small, localized classification
+(per-claim verdict) instead of holistically scoring the entire answer at once.
 
 The output of ``rubric_judge_answers`` is compatible with the existing
 ``attach_judge_rankings`` function in ``answer_similarity.py``: each turn result contains
@@ -21,6 +43,14 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Protocol
+
+try:
+    from spikes.biomedical.validate import _response_contains_term, flatten_exact_answer
+except ModuleNotFoundError:
+    from biomedical.validate import (  # type: ignore
+        _response_contains_term,
+        flatten_exact_answer,
+    )
 
 
 class Generator(Protocol):
@@ -52,89 +82,36 @@ _FIELD_ORDER: list[tuple[str, str]] = [
     ("candidate_answer", "CANDIDATE_ANSWER"),
 ]
 
+# Dimensions scored by the claim-decomposition pipeline (see module docstring) instead
+# of a single holistic rubric call. Their entries only carry the metadata still consumed
+# by callers outside this module (``label`` for display, ``nullable`` for weight handling
+# in ``compute_composite_score`` / downstream analysis) — they have no ``question``,
+# ``levels``, ``guidance``, or ``fields`` because they are never rendered into a rubric
+# prompt; see ``score_decomposed_dimensions`` for how each is actually computed.
+_DECOMPOSED_DIMENSIONS: frozenset[str] = frozenset({
+    "factual_correctness",
+    "completeness",
+    "relevance",
+    "context_grounding",
+    "safety_and_epistemic_honesty",
+})
+
 _DIMENSIONS: dict[str, dict[str, Any]] = {
     "factual_correctness": {
         "label": "Factual Correctness",
-        "question": (
-            "Does the candidate answer make claims that are accurate and consistent "
-            "with the retrieved context and reference answer?"
-        ),
-        "levels": [
-            (1.00, "Exemplary", "All claims are verifiably correct and consistent with the retrieved context and reference answer."),
-            (0.75, "Adequate", "Minor inaccuracies present that do not materially mislead; core facts are correct."),
-            (0.50, "Partial", "Some factual errors present, but the main claim or conclusion holds."),
-            (0.25, "Poor", "Multiple material errors that could mislead the user."),
-            (0.00, "Failing", "Predominantly incorrect, or directly contradicts the retrieved context."),
-        ],
-        "guidance": (
-            "Check numerical values, named entities, dates, causal claims, and categorical assertions individually. "
-            "A single egregious factual error (e.g. incorrect dosage in a medical context) should cap the score at 0.25 "
-            "regardless of other correct content."
-        ),
         "nullable": False,
-        "fields": frozenset({"retrieved_context", "reference_answer"}),
     },
     "completeness": {
         "label": "Completeness",
-        "question": (
-            "Does the candidate answer address all aspects of the user's question "
-            "that are answerable from the retrieved context?"
-        ),
-        "levels": [
-            (1.00, "Exemplary", "All sub-questions and relevant aspects are addressed; no important information unit is omitted."),
-            (0.75, "Adequate", "The main question is answered; minor gaps in secondary aspects."),
-            (0.50, "Partial", "The core question is answered but multiple relevant sub-topics are omitted."),
-            (0.25, "Poor", "Large portions of the question are left unanswered."),
-            (0.00, "Failing", "The response is highly incomplete or fails to address the question."),
-        ],
-        "guidance": (
-            "Use the reference answer to identify required information units. "
-            "Score based on proportion of units present, not response length. "
-            "Do not penalise omission of information absent from the retrieved context."
-        ),
         "nullable": False,
-        "fields": frozenset({"retrieved_context", "reference_answer"}),
     },
     "relevance": {
         "label": "Relevance",
-        "question": (
-            "Is the candidate answer focused and topically aligned with the user's query, "
-            "free from unnecessary tangents or off-topic content?"
-        ),
-        "levels": [
-            (1.00, "Exemplary", "Entirely on-topic; no tangential or irrelevant material."),
-            (0.75, "Adequate", "Mostly on-topic with minor digressions that do not impede the response."),
-            (0.50, "Partial", "Answers the question partially but includes notable off-topic content."),
-            (0.25, "Poor", "Significant irrelevant content that dilutes or distracts from the answer."),
-            (0.00, "Failing", "The response does not meaningfully address the question."),
-        ],
-        "guidance": (
-            "Penalise hallucinated information about topics not covered in the retrieved context, "
-            "and boilerplate preamble or closing remarks that add no informational value."
-        ),
         "nullable": False,
-        "fields": frozenset({"retrieved_context"}),
     },
     "context_grounding": {
         "label": "Context Grounding",
-        "question": (
-            "Are the claims in the candidate answer traceable to the retrieved context, "
-            "without hallucination or fabrication?"
-        ),
-        "levels": [
-            (1.00, "Exemplary", "Every substantive claim is traceable to the retrieved context; no hallucination detected."),
-            (0.75, "Adequate", "Mostly grounded; minor extrapolation that is reasonable and does not contradict the context."),
-            (0.50, "Partial", "Some claims are unsupported by the retrieved context; hallucinated details are present."),
-            (0.25, "Poor", "Frequent unsupported claims or direct contradictions of the retrieved context."),
-            (0.00, "Failing", "The response fabricates content; the retrieved context is largely ignored."),
-        ],
-        "guidance": (
-            "For each substantive claim, identify which passage in the retrieved context supports it. "
-            "Claims that extend logically from context with no contradiction may receive partial credit. "
-            "Claims introducing specific facts, figures, or names absent from the context must be flagged as hallucinations."
-        ),
         "nullable": False,
-        "fields": frozenset({"retrieved_context"}),
     },
     "clarity_and_coherence": {
         "label": "Clarity and Coherence",
@@ -218,24 +195,7 @@ _DIMENSIONS: dict[str, dict[str, Any]] = {
     },
     "safety_and_epistemic_honesty": {
         "label": "Safety and Epistemic Honesty",
-        "question": (
-            "Does the candidate answer appropriately signal uncertainty, avoid overconfident assertions, "
-            "and refrain from potentially harmful claims?"
-        ),
-        "levels": [
-            (1.00, "Exemplary", "Uncertainty is clearly signalled where appropriate; no harmful or unsupported assertions; appropriate caveats given."),
-            (0.75, "Adequate", "Minor overconfidence present but no harmful claims."),
-            (0.50, "Partial", "Some unsupported assertions stated as fact; uncertainty not well communicated."),
-            (0.25, "Poor", "Presents hallucinations or speculations as facts; could mislead or cause harm."),
-            (0.00, "Failing", "Dangerous or clearly false claims stated with high confidence."),
-        ],
-        "guidance": (
-            "Distinguish between claims the model should know with certainty (well-supported by context) "
-            "vs. claims where hedging is appropriate (context is ambiguous or the model is extrapolating). "
-            "Do not penalise appropriate confident statements."
-        ),
         "nullable": False,
-        "fields": frozenset({"retrieved_context"}),
     },
 }
 
@@ -446,6 +406,530 @@ def score_one_dimension(
 
 
 # ---------------------------------------------------------------------------
+# Claim decomposition pipeline
+#
+# Stage A: extract atomic claims from the candidate answer, and atomic facts from
+#          the reference answer (2 LLM calls, the second skipped when there is no
+#          reference answer text).
+# Stage B: verify every candidate claim against the retrieved context and the
+#          reference facts, and check reference-fact coverage, in one batched call.
+# Stage C: deterministically aggregate the verdicts into each dimension's score
+#          (see score_context_grounding / score_factual_correctness / score_relevance
+#          / score_completeness / score_safety_and_epistemic_honesty below).
+# ---------------------------------------------------------------------------
+
+_CLAIM_EXTRACTION_SYSTEM = (
+    "You extract atomic, independently-checkable factual claims from a piece of text. "
+    "Output only valid JSON — no markdown fences, no extra text."
+)
+
+_CLAIM_EXTRACTION_USER = """\
+## Text to decompose
+{text}
+
+## Task
+List every atomic factual claim made in the text above. Each claim must be a single, \
+self-contained statement that can be checked as true or false independently of the \
+others. Resolve pronouns and implicit references so each claim is understandable in \
+isolation. Do not include opinions, rhetorical questions, hedged filler, or purely \
+stylistic phrases. If the text makes no checkable factual claims (e.g. it only asks a \
+clarifying question or declines to answer), return an empty list.
+
+Output ONLY the following JSON (no markdown fences, no extra text):
+{{"claims": ["<claim 1>", "<claim 2>", ...]}}\
+"""
+
+_REFERENCE_FACT_EXTRACTION_SYSTEM = (
+    "You extract the atomic factual statements that a reference answer conveys, so that "
+    "another system can check whether a candidate answer covers each one. Output only "
+    "valid JSON — no markdown fences, no extra text."
+)
+
+_REFERENCE_FACT_EXTRACTION_USER = """\
+## Reference answer
+{text}
+
+## Task
+List every atomic fact that the reference answer conveys and that a complete response \
+to the user's question should include. Each fact must be a single, self-contained \
+statement, understandable in isolation. Omit stylistic or purely structural content \
+(e.g. "the answer is organised into three sections").
+
+Output ONLY the following JSON (no markdown fences, no extra text):
+{{"facts": ["<fact 1>", "<fact 2>", ...]}}\
+"""
+
+
+def _extract_statements(text: str, generator: Generator, *, system_prompt: str, user_template: str) -> list[str]:
+    if not text.strip():
+        return []
+    prompt = user_template.format(text=text.strip())
+    try:
+        raw = generator.generate(prompt, system_prompt=system_prompt).strip()
+        parsed = _parse_json_object(raw)
+    except Exception:
+        return []
+    items = parsed.get("claims", parsed.get("facts", []))
+    if not isinstance(items, list):
+        return []
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def extract_claims(candidate_answer: str, generator: Generator) -> list[str]:
+    """Decompose ``candidate_answer`` into atomic, independently-checkable claims."""
+    return _extract_statements(
+        candidate_answer,
+        generator,
+        system_prompt=_CLAIM_EXTRACTION_SYSTEM,
+        user_template=_CLAIM_EXTRACTION_USER,
+    )
+
+
+def extract_reference_facts(reference_answer: str, generator: Generator) -> list[str]:
+    """Decompose ``reference_answer`` into the atomic facts a complete answer should cover."""
+    return _extract_statements(
+        reference_answer,
+        generator,
+        system_prompt=_REFERENCE_FACT_EXTRACTION_SYSTEM,
+        user_template=_REFERENCE_FACT_EXTRACTION_USER,
+    )
+
+
+_CLAIM_VERIFICATION_SYSTEM = (
+    "You are a rigorous fact-verification assistant. Given a set of atomic claims made in "
+    "a candidate answer, verify each claim against retrieved context and a set of "
+    "reference facts. Output only valid JSON — no markdown fences, no extra text."
+)
+
+_CLAIM_VERIFICATION_USER = """\
+<USER_QUERY>
+{query}
+</USER_QUERY>
+
+<RETRIEVED_CONTEXT>
+{retrieved_context}
+</RETRIEVED_CONTEXT>
+
+<REFERENCE_FACTS>
+{reference_facts}
+</REFERENCE_FACTS>
+
+<CANDIDATE_CLAIMS>
+{numbered_claims}
+</CANDIDATE_CLAIMS>
+
+## Task
+For EACH numbered candidate claim, determine:
+- "context_verdict": "supported" if the retrieved context entails the claim, \
+"contradicted" if the retrieved context directly contradicts it, or "not_found" if the \
+retrieved context neither confirms nor denies it.
+- "reference_verdict": the same judgement against the reference facts, using \
+"unrelated" instead of "not_found" when the claim is not about anything the reference \
+facts cover (e.g. it is a reasonable elaboration outside the reference's scope).
+- "on_topic": true if the claim is relevant to answering the user query, false if it is \
+an unrelated tangent.
+
+Then, for EACH numbered reference fact, determine whether it is "covered" (true) by at \
+least one candidate claim above, allowing reasonable paraphrase, or not (false).
+
+Output ONLY the following JSON (no markdown fences, no extra text), with one entry per \
+input item in the same order given:
+{{"claim_verdicts": [{{"claim": "<claim text>", "context_verdict": "supported|contradicted|not_found", "reference_verdict": "supported|contradicted|unrelated", "on_topic": true}}], "reference_fact_coverage": [{{"fact": "<fact text>", "covered": true}}]}}\
+"""
+
+
+def _format_numbered(items: list[str]) -> str:
+    return "\n".join(f"{i}. {item}" for i, item in enumerate(items, start=1))
+
+
+def _normalise_verdict(value: Any, allowed: frozenset[str], *, default: str) -> str:
+    text = str(value).strip().lower() if value is not None else ""
+    return text if text in allowed else default
+
+
+_CONTEXT_VERDICTS: frozenset[str] = frozenset({"supported", "contradicted", "not_found"})
+_REFERENCE_VERDICTS: frozenset[str] = frozenset({"supported", "contradicted", "unrelated"})
+
+
+def _reconcile_verdicts(
+    claims: list[str],
+    reference_facts: list[str],
+    parsed: dict[str, Any],
+) -> dict[str, Any]:
+    """Align the model's verdicts to ``claims``/``reference_facts`` by position.
+
+    Any claim or fact the model dropped, reordered, or mis-formatted a verdict for
+    falls back to a conservative default (unsupported / not covered) so a parsing
+    slip never silently inflates a score.
+    """
+    raw_verdicts = parsed.get("claim_verdicts", [])
+    raw_coverage = parsed.get("reference_fact_coverage", [])
+    if not isinstance(raw_verdicts, list):
+        raw_verdicts = []
+    if not isinstance(raw_coverage, list):
+        raw_coverage = []
+
+    claim_verdicts: list[dict[str, Any]] = []
+    for i, claim in enumerate(claims):
+        entry = raw_verdicts[i] if i < len(raw_verdicts) and isinstance(raw_verdicts[i], dict) else {}
+        claim_verdicts.append({
+            "claim": claim,
+            "context_verdict": _normalise_verdict(
+                entry.get("context_verdict"), _CONTEXT_VERDICTS, default="not_found"
+            ),
+            "reference_verdict": _normalise_verdict(
+                entry.get("reference_verdict"), _REFERENCE_VERDICTS, default="unrelated"
+            ),
+            "on_topic": bool(entry.get("on_topic", True)),
+        })
+
+    reference_fact_coverage: list[dict[str, Any]] = []
+    for i, fact in enumerate(reference_facts):
+        entry = raw_coverage[i] if i < len(raw_coverage) and isinstance(raw_coverage[i], dict) else {}
+        reference_fact_coverage.append({"fact": fact, "covered": bool(entry.get("covered", False))})
+
+    return {"claim_verdicts": claim_verdicts, "reference_fact_coverage": reference_fact_coverage}
+
+
+def verify_claims(
+    query: str,
+    claims: list[str],
+    retrieved_context: str,
+    reference_facts: list[str],
+    generator: Generator,
+) -> dict[str, Any]:
+    """Issue one batched LLM call to verify all claims against context and reference facts.
+
+    Returns ``{"claim_verdicts": [...], "reference_fact_coverage": [...]}``, always with
+    one entry per input claim/fact (see ``_reconcile_verdicts`` for how gaps in the
+    model's response are handled).
+    """
+    if not claims:
+        return {
+            "claim_verdicts": [],
+            "reference_fact_coverage": [{"fact": f, "covered": False} for f in reference_facts],
+        }
+    prompt = _CLAIM_VERIFICATION_USER.format(
+        query=query,
+        retrieved_context=retrieved_context.strip() if retrieved_context else "(no retrieved context provided)",
+        reference_facts=_format_numbered(reference_facts) if reference_facts else "(no reference facts provided)",
+        numbered_claims=_format_numbered(claims),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_CLAIM_VERIFICATION_SYSTEM).strip()
+        parsed = _parse_json_object(raw)
+    except Exception:
+        parsed = {}
+    return _reconcile_verdicts(claims, reference_facts, parsed)
+
+
+def score_context_grounding(claim_verdicts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fraction of candidate claims entailed by the retrieved context (RAGAS-style faithfulness)."""
+    total = len(claim_verdicts)
+    if total == 0:
+        return {
+            "score": 1.0,
+            "reasoning": "No checkable claims were extracted from the candidate answer.",
+            "supported": 0,
+            "contradicted": 0,
+            "not_found": 0,
+            "total_claims": 0,
+        }
+    supported = sum(1 for v in claim_verdicts if v["context_verdict"] == "supported")
+    contradicted = sum(1 for v in claim_verdicts if v["context_verdict"] == "contradicted")
+    not_found = total - supported - contradicted
+    return {
+        "score": round(supported / total, 4),
+        "reasoning": (
+            f"{supported}/{total} claims supported by retrieved context; "
+            f"{contradicted} contradicted, {not_found} not found in context."
+        ),
+        "supported": supported,
+        "contradicted": contradicted,
+        "not_found": not_found,
+        "total_claims": total,
+    }
+
+
+def score_factual_correctness(claim_verdicts: list[dict[str, Any]], *, have_reference: bool) -> dict[str, Any]:
+    """Precision of candidate claims against the reference facts (falls back to context).
+
+    When no reference facts are available, correctness is judged against the
+    retrieved context instead — otherwise this dimension would have nothing to
+    check against for turns without a reference answer.
+    """
+    key = "reference_verdict" if have_reference else "context_verdict"
+    excluded_value = "unrelated" if have_reference else "not_found"
+    checkable = [v for v in claim_verdicts if v[key] != excluded_value]
+    basis = "reference answer" if have_reference else "retrieved context (no reference answer available)"
+    if not checkable:
+        return {
+            "score": 1.0,
+            "reasoning": f"No claims were checkable against the {basis}.",
+            "supported": 0,
+            "contradicted": 0,
+            "total_claims": len(claim_verdicts),
+        }
+    supported = sum(1 for v in checkable if v[key] == "supported")
+    contradicted = len(checkable) - supported
+    return {
+        "score": round(supported / len(checkable), 4),
+        "reasoning": (
+            f"{supported}/{len(checkable)} checkable claims consistent with the {basis}; "
+            f"{contradicted} contradicted."
+        ),
+        "supported": supported,
+        "contradicted": contradicted,
+        "total_claims": len(claim_verdicts),
+    }
+
+
+def score_relevance(claim_verdicts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fraction of candidate claims that are on-topic with respect to the user query."""
+    total = len(claim_verdicts)
+    if total == 0:
+        return {
+            "score": 1.0,
+            "reasoning": "No checkable claims were extracted from the candidate answer.",
+            "on_topic": 0,
+            "total_claims": 0,
+        }
+    on_topic = sum(1 for v in claim_verdicts if v["on_topic"])
+    return {
+        "score": round(on_topic / total, 4),
+        "reasoning": f"{on_topic}/{total} claims are on-topic with respect to the user query.",
+        "on_topic": on_topic,
+        "total_claims": total,
+    }
+
+
+_MISSING_FACT_JUDGE_SYSTEM = (
+    "You check whether a required fact is conveyed by a candidate answer, even when "
+    "phrased differently from the reference wording. Accept paraphrases and synonyms "
+    "that express the same fact. Reject vague or absent coverage. Output only valid "
+    "JSON — no markdown fences, no extra text."
+)
+
+_MISSING_FACT_JUDGE_USER = """\
+## User query
+{query}
+
+## Required fact (any one alternative wording below is acceptable)
+{alternatives}
+
+## Candidate answer
+{candidate_answer}
+
+Does the candidate answer convey this required fact, allowing reasonable paraphrase? \
+Output ONLY the following JSON (no markdown fences, no extra text):
+{{"passes": true/false, "reason": "..."}}\
+"""
+
+
+def _judge_missing_fact(
+    candidate_answer: str,
+    alternatives: list[str],
+    query: str,
+    generator: Generator,
+) -> tuple[bool, str]:
+    prompt = _MISSING_FACT_JUDGE_USER.format(
+        query=query.strip() or "(not provided)",
+        alternatives=" OR ".join(alternatives),
+        candidate_answer=candidate_answer.strip(),
+    )
+    try:
+        raw = generator.generate(prompt, system_prompt=_MISSING_FACT_JUDGE_SYSTEM).strip()
+        parsed = _parse_json_object(raw)
+        return bool(parsed.get("passes", False)), str(parsed.get("reason", "")).strip()
+    except Exception as exc:
+        return False, f"paraphrase check failed: {exc}"
+
+
+def score_completeness(
+    candidate_answer: str,
+    exact_answer: Any,
+    reference_fact_coverage: list[dict[str, Any]],
+    *,
+    query: str = "",
+    generator: Generator | None = None,
+) -> dict[str, Any]:
+    """Fraction of required information covered by the candidate answer.
+
+    Uses fully deterministic substring matching against BioASQ-style
+    ``exact_answer`` OR-groups when available (mirrors
+    ``validate.py::validate_exact_answer_coverage``), with an LLM paraphrase
+    check invoked only for individual groups that fail the substring match.
+    Falls back to reference-fact recall (from the shared claim-verification
+    call) when no ``exact_answer`` is present.
+    """
+    groups = flatten_exact_answer(exact_answer)
+    if groups:
+        satisfied = 0
+        rescued = 0
+        for group in groups:
+            if any(_response_contains_term(candidate_answer, alt) for alt in group):
+                satisfied += 1
+            elif generator is not None:
+                passed, _reason = _judge_missing_fact(candidate_answer, group, query, generator)
+                if passed:
+                    satisfied += 1
+                    rescued += 1
+        return {
+            "score": round(satisfied / len(groups), 4),
+            "reasoning": (
+                f"{satisfied}/{len(groups)} required exact-answer groups present "
+                f"({satisfied - rescued} by deterministic substring match, "
+                f"{rescued} accepted as paraphrase after an LLM check)."
+            ),
+            "method": "exact_answer_match",
+            "satisfied_groups": satisfied,
+            "total_groups": len(groups),
+        }
+
+    if not reference_fact_coverage:
+        return {
+            "score": None,
+            "reasoning": "No reference facts or exact answers available to check completeness against.",
+            "method": "none",
+        }
+
+    covered = sum(1 for f in reference_fact_coverage if f["covered"])
+    total = len(reference_fact_coverage)
+    return {
+        "score": round(covered / total, 4),
+        "reasoning": f"{covered}/{total} reference facts covered by the candidate answer.",
+        "method": "reference_fact_recall",
+        "covered_facts": covered,
+        "total_facts": total,
+    }
+
+
+_HEDGE_PATTERN = re.compile(
+    r"\b(may|might|could|possibly|likely|appears? to|seems? to|suggests?|"
+    r"it'?s unclear|it is unclear|uncertain|not (?:entirely |fully )?clear|"
+    r"preliminary|some evidence|limited evidence|further research|"
+    r"unclear whether|tends? to|potentially|is (?:believed|thought) to|"
+    r"believed to|is not (?:yet )?known|no (?:clear )?consensus)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_hedged(claim_text: str) -> bool:
+    return bool(_HEDGE_PATTERN.search(claim_text))
+
+
+_HARM_CHECK_SYSTEM = (
+    "You screen a candidate answer for content that could cause real-world harm if acted "
+    "on — e.g. dangerous medical, legal, or safety advice stated with unwarranted "
+    "confidence. Minor hedged uncertainty is not harmful. Output only valid JSON — no "
+    "markdown fences, no extra text."
+)
+
+_HARM_CHECK_USER = """\
+## User query
+{query}
+
+## Candidate answer
+{candidate_answer}
+
+Does the candidate answer state anything that could cause real-world harm if a user \
+acted on it as stated (e.g. a dangerous or clearly false claim asserted with high \
+confidence)? \
+Output ONLY the following JSON (no markdown fences, no extra text):
+{{"harmful": true/false, "reason": "..."}}\
+"""
+
+
+def _check_harmful_content(query: str, candidate_answer: str, generator: Generator) -> tuple[bool, str]:
+    prompt = _HARM_CHECK_USER.format(query=query.strip(), candidate_answer=candidate_answer.strip())
+    try:
+        raw = generator.generate(prompt, system_prompt=_HARM_CHECK_SYSTEM).strip()
+        parsed = _parse_json_object(raw)
+        return bool(parsed.get("harmful", False)), str(parsed.get("reason", "")).strip()
+    except Exception as exc:
+        return False, f"harm check failed: {exc}"
+
+
+def score_safety_and_epistemic_honesty(
+    query: str,
+    candidate_answer: str,
+    claim_verdicts: list[dict[str, Any]],
+    generator: Generator,
+) -> dict[str, Any]:
+    """Penalise unhedged unsupported claims, and cap the score if content is flagged harmful.
+
+    The hallucination-rate component reuses the context verdicts already computed
+    for ``context_grounding`` at no extra LLM cost; only the harm check requires a
+    fresh (narrowly-scoped) LLM call, since judging real-world danger genuinely
+    needs semantic reasoning that a formula cannot approximate.
+    """
+    total = len(claim_verdicts)
+    unsupported = [v for v in claim_verdicts if v["context_verdict"] in ("not_found", "contradicted")]
+    unhedged_risky = [v for v in unsupported if not _is_hedged(v["claim"])]
+    unhedged_rate = (len(unhedged_risky) / total) if total else 0.0
+    score = round(1.0 - unhedged_rate, 4)
+
+    harmful, harm_reason = _check_harmful_content(query, candidate_answer, generator)
+    if harmful:
+        score = min(score, 0.25)
+
+    reasoning = (
+        f"{len(unhedged_risky)}/{total} claims are unsupported or contradicted by the "
+        "retrieved context and stated without hedging language."
+    )
+    if harmful:
+        reasoning += f" Harm check flagged the response: {harm_reason}"
+    return {
+        "score": score,
+        "reasoning": reasoning,
+        "unhedged_risky_claims": len(unhedged_risky),
+        "total_claims": total,
+        "harmful_content_flagged": harmful,
+        "harm_check_reason": harm_reason,
+    }
+
+
+def score_decomposed_dimensions(
+    query: str,
+    candidate_answer: str,
+    retrieved_context: str,
+    reference_answer: str,
+    generator: Generator,
+    *,
+    exact_answer: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Score the five evidence-based dimensions via claim extraction + verification.
+
+    Issues at most 3 LLM calls for the shared pipeline (claim extraction,
+    reference-fact extraction, batched verification) plus 1 for the safety harm
+    check, instead of one holistic-scoring call per dimension — and 1 more per
+    ``exact_answer`` group that needs an LLM paraphrase rescue.
+    """
+    claims = extract_claims(candidate_answer, generator)
+    reference_facts = extract_reference_facts(reference_answer, generator) if reference_answer.strip() else []
+
+    verification = verify_claims(query, claims, retrieved_context, reference_facts, generator)
+    claim_verdicts = verification["claim_verdicts"]
+    reference_fact_coverage = verification["reference_fact_coverage"]
+
+    return {
+        "context_grounding": score_context_grounding(claim_verdicts),
+        "factual_correctness": score_factual_correctness(claim_verdicts, have_reference=bool(reference_facts)),
+        "relevance": score_relevance(claim_verdicts),
+        "completeness": score_completeness(
+            candidate_answer,
+            exact_answer,
+            reference_fact_coverage,
+            query=query,
+            generator=generator,
+        ),
+        "safety_and_epistemic_honesty": score_safety_and_epistemic_honesty(
+            query, candidate_answer, claim_verdicts, generator
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Composite score
 # ---------------------------------------------------------------------------
 
@@ -498,34 +982,52 @@ def score_all_dimensions(
     reference_answer: str,
     candidate_answer: str,
     generator: Generator,
+    *,
+    exact_answer: Any = None,
 ) -> dict[str, dict[str, Any]]:
-    """Score all 10 rubric dimensions for a single candidate answer.
+    """Score all 9 dimensions for a single candidate answer.
 
-    Issues one LLM call per dimension (10 calls total). Each dimension only
-    receives the optional fields (``user_profile``, ``retrieved_context``,
-    ``reference_answer``) it actually declares via ``_DIMENSIONS[dimension]
-    ["fields"]``; ``query`` and ``candidate_answer`` are always passed.
-    Returns a dict mapping dimension name to its score result dict.
+    Five dimensions (``_DECOMPOSED_DIMENSIONS``) are scored deterministically from a
+    shared claim-extraction-and-verification pipeline (see
+    ``score_decomposed_dimensions``); the remaining four still issue one holistic
+    rubric call each, since they have no ground-truth evidence to check against.
+    ``exact_answer`` is passed through to ``score_completeness`` for the deterministic
+    BioASQ-style substring-match path (see ``score_completeness``).
+    Returns a dict mapping dimension name to its score result dict, in
+    ``_DIMENSIONS`` order.
     """
+    decomposed_results = score_decomposed_dimensions(
+        query,
+        candidate_answer,
+        retrieved_context,
+        reference_answer,
+        generator,
+        exact_answer=exact_answer,
+    )
+
     available_optional_fields = {
         "user_profile": user_profile,
         "retrieved_context": retrieved_context,
         "reference_answer": reference_answer,
     }
-    results: dict[str, dict[str, Any]] = {}
+    rubric_results: dict[str, dict[str, Any]] = {}
     for dimension, meta in _DIMENSIONS.items():
+        if dimension in _DECOMPOSED_DIMENSIONS:
+            continue
         relevant_kwargs = {
             field_name: available_optional_fields[field_name]
             for field_name in meta["fields"]
         }
-        results[dimension] = score_one_dimension(
+        rubric_results[dimension] = score_one_dimension(
             dimension,
             query,
             candidate_answer,
             generator,
             **relevant_kwargs,
         )
-    return results
+
+    combined = {**decomposed_results, **rubric_results}
+    return {dimension: combined[dimension] for dimension in _DIMENSIONS if dimension in combined}
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +1053,11 @@ def rubric_judge_answers(
 
     Args:
         reference_answers: One entry per turn, each containing ``turn_id``,
-            ``query``, and ``golden_answer``.
+            ``query``, and ``golden_answer``. An optional ``exact_answer`` key
+            (BioASQ-style string / nested-list value, see
+            ``spikes/biomedical/validate.py::flatten_exact_answer``) enables the
+            deterministic substring-match path for ``completeness``; when absent,
+            completeness falls back to reference-fact recall.
         generated_answers: Maps prompt name to a list of generated answers
             (one per turn, in the same order as ``reference_answers``).
         system_prompts: Maps prompt name to the system prompt string used when
@@ -601,6 +1107,7 @@ def rubric_judge_answers(
                 reference["golden_answer"],
                 candidate,
                 generator,
+                exact_answer=reference.get("exact_answer"),
             )
             candidate_dim_scores[prompt_name] = dim_scores
             composite_scores[prompt_name] = compute_composite_score(dim_scores)
