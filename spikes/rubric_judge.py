@@ -428,22 +428,43 @@ def score_one_dimension(
 #          / score_completeness / score_safety_and_epistemic_honesty below).
 # ---------------------------------------------------------------------------
 
+# Mirrors RAGAS ``StatementGeneratorPrompt`` (question + answer → pronoun-free
+# statements), keeping our ``claims`` JSON key and an explicit empty-list rule.
 _CLAIM_EXTRACTION_SYSTEM = (
-    "You extract atomic, independently-checkable factual claims from a piece of text. "
+    "Given a question and an answer, analyze the complexity of each sentence in the "
+    "answer. Break down each sentence into one or more fully understandable statements. "
+    "Ensure that no pronouns are used in any statement. Format the outputs in JSON. "
+    "If the answer makes no statements that can be decomposed (e.g. it only asks a "
+    "clarifying question or declines to answer), return an empty list. "
     "Output only valid JSON — no markdown fences, no extra text."
 )
 
 _CLAIM_EXTRACTION_USER = """\
-## Text to decompose
-{text}
+## Example
+Question: Who was Albert Einstein and what is he best known for?
+Answer: He was a German-born theoretical physicist, widely acknowledged to be one of \
+the greatest and most influential physicists of all time. He was best known for \
+developing the theory of relativity, he also made important contributions to the \
+development of the theory of quantum mechanics.
+Output:
+{{"claims": [
+  "Albert Einstein was a German-born theoretical physicist.",
+  "Albert Einstein is recognized as one of the greatest and most influential physicists of all time.",
+  "Albert Einstein was best known for developing the theory of relativity.",
+  "Albert Einstein also made important contributions to the development of the theory of quantum mechanics."
+]}}
+
+## Question
+{question}
+
+## Answer
+{answer}
 
 ## Task
-List every atomic factual claim made in the text above. Each claim must be a single, \
-self-contained statement that can be checked as true or false independently of the \
-others. Resolve pronouns and implicit references so each claim is understandable in \
-isolation. Do not include opinions, rhetorical questions, hedged filler, or purely \
-stylistic phrases. If the text makes no checkable factual claims (e.g. it only asks a \
-clarifying question or declines to answer), return an empty list.
+Break down each sentence in the answer into one or more fully understandable statements. \
+Ensure that no pronouns are used in any statement. If the answer makes no decomposable \
+statements (e.g. it only asks a clarifying question or declines to answer), return an \
+empty list.
 
 Output ONLY the following JSON (no markdown fences, no extra text):
 {{"claims": ["<claim 1>", "<claim 2>", ...]}}\
@@ -470,10 +491,18 @@ Output ONLY the following JSON (no markdown fences, no extra text):
 """
 
 
-def _extract_statements(text: str, generator: Generator, *, system_prompt: str, user_template: str) -> list[str]:
-    if not text.strip():
+def _extract_statements(
+    generator: Generator,
+    *,
+    system_prompt: str,
+    user_template: str,
+    **format_kwargs: str,
+) -> list[str]:
+    primary = format_kwargs.get("answer", format_kwargs.get("text", ""))
+    if not str(primary).strip():
         return []
-    prompt = user_template.format(text=text.strip())
+    cleaned = {k: v.strip() if isinstance(v, str) else v for k, v in format_kwargs.items()}
+    prompt = user_template.format(**cleaned)
     try:
         raw = generator.generate(prompt, system_prompt=system_prompt).strip()
         parsed = _parse_json_object(raw)
@@ -485,23 +514,24 @@ def _extract_statements(text: str, generator: Generator, *, system_prompt: str, 
     return [str(item).strip() for item in items if str(item).strip()]
 
 
-def extract_claims(candidate_answer: str, generator: Generator) -> list[str]:
-    """Decompose ``candidate_answer`` into atomic, independently-checkable claims."""
+def extract_claims(query: str, candidate_answer: str, generator: Generator) -> list[str]:
+    """Decompose ``candidate_answer`` into pronoun-free statements given ``query`` (RAGAS-style)."""
     return _extract_statements(
-        candidate_answer,
         generator,
         system_prompt=_CLAIM_EXTRACTION_SYSTEM,
         user_template=_CLAIM_EXTRACTION_USER,
+        question=query,
+        answer=candidate_answer,
     )
 
 
 def extract_reference_facts(reference_answer: str, generator: Generator) -> list[str]:
     """Decompose ``reference_answer`` into the atomic facts a complete answer should cover."""
     return _extract_statements(
-        reference_answer,
         generator,
         system_prompt=_REFERENCE_FACT_EXTRACTION_SYSTEM,
         user_template=_REFERENCE_FACT_EXTRACTION_USER,
+        text=reference_answer,
     )
 
 
@@ -919,7 +949,7 @@ def _score_decomposed_dimensions_with_details(
     details used to compute the scores. The latter are retained so top-level
     result builders can expose the judge's evidence decisions for auditing.
     """
-    claims = extract_claims(candidate_answer, generator)
+    claims = extract_claims(query, candidate_answer, generator)
     reference_facts = extract_reference_facts(reference_answer, generator) if reference_answer.strip() else []
 
     verification = verify_claims(query, claims, retrieved_context, reference_facts, generator)
