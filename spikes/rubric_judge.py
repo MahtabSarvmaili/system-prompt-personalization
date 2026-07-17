@@ -44,7 +44,8 @@ scoring the entire answer at once.
 The output of ``rubric_judge_answers`` is compatible with the existing
 ``attach_judge_rankings`` function in ``answer_similarity.py``: each turn result contains
 a ``rankings`` list using the same ``{name, rank, score, reason}`` schema, extended with
-a ``dimension_scores`` key that carries the per-dimension breakdown.
+``dimension_scores`` and ``decomposition_details`` keys carrying the per-dimension
+breakdown and the normalized verification decisions used to compute it.
 """
 
 from __future__ import annotations
@@ -898,7 +899,7 @@ def score_safety_and_epistemic_honesty(
     }
 
 
-def score_decomposed_dimensions(
+def _score_decomposed_dimensions_with_details(
     query: str,
     candidate_answer: str,
     retrieved_context: str,
@@ -906,7 +907,7 @@ def score_decomposed_dimensions(
     generator: Generator,
     *,
     exact_answer: Any = None,
-) -> tuple[dict[str, dict[str, Any]], list[str]]:
+) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, list[dict[str, Any]]]]:
     """Score the five evidence-based dimensions via claim extraction + verification.
 
     Issues at most 3 LLM calls for the shared pipeline (claim extraction,
@@ -914,9 +915,9 @@ def score_decomposed_dimensions(
     check, instead of one holistic-scoring call per dimension — and 1 more per
     ``exact_answer`` group that needs an LLM paraphrase rescue.
 
-    Also returns the extracted candidate claims so callers can reuse them for
-    other checks (e.g. ``score_clarity_and_coherence``'s internal-contradiction
-    detection) without a redundant extraction call.
+    Also returns the extracted candidate claims and the normalized verification
+    details used to compute the scores. The latter are retained so top-level
+    result builders can expose the judge's evidence decisions for auditing.
     """
     claims = extract_claims(candidate_answer, generator)
     reference_facts = extract_reference_facts(reference_answer, generator) if reference_answer.strip() else []
@@ -940,6 +941,32 @@ def score_decomposed_dimensions(
             query, candidate_answer, claim_verdicts, generator
         ),
     }
+    return results, claims, verification
+
+
+def score_decomposed_dimensions(
+    query: str,
+    candidate_answer: str,
+    retrieved_context: str,
+    reference_answer: str,
+    generator: Generator,
+    *,
+    exact_answer: Any = None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Score decomposed dimensions and return scores plus extracted claims.
+
+    This public wrapper preserves the existing return shape. Internal callers
+    that build serialized judge results use
+    ``_score_decomposed_dimensions_with_details`` to retain verification details.
+    """
+    results, claims, _details = _score_decomposed_dimensions_with_details(
+        query,
+        candidate_answer,
+        retrieved_context,
+        reference_answer,
+        generator,
+        exact_answer=exact_answer,
+    )
     return results, claims
 
 
@@ -1085,7 +1112,7 @@ def compute_composite_score(dimension_scores: dict[str, dict[str, Any]]) -> floa
 # ---------------------------------------------------------------------------
 
 
-def score_all_dimensions(
+def _score_all_dimensions_with_details(
     user_profile: str,
     query: str,
     retrieved_context: str,
@@ -1094,7 +1121,7 @@ def score_all_dimensions(
     generator: Generator,
     *,
     exact_answer: Any = None,
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Score all 9 dimensions for a single candidate answer.
 
     Five dimensions (``_DECOMPOSED_DIMENSIONS``) are scored deterministically from a
@@ -1106,10 +1133,10 @@ def score_all_dimensions(
     ground-truth evidence to check against.
     ``exact_answer`` is passed through to ``score_completeness`` for the deterministic
     BioASQ-style substring-match path (see ``score_completeness``).
-    Returns a dict mapping dimension name to its score result dict, in
-    ``_DIMENSIONS`` order.
+    Returns the dimension-score mapping in ``_DIMENSIONS`` order plus the
+    normalized claim-verification details used by the decomposed dimensions.
     """
-    decomposed_results, claims = score_decomposed_dimensions(
+    decomposed_results, claims, decomposition_details = _score_decomposed_dimensions_with_details(
         query,
         candidate_answer,
         retrieved_context,
@@ -1142,7 +1169,47 @@ def score_all_dimensions(
         )
 
     combined = {**decomposed_results, **rubric_results}
-    return {dimension: combined[dimension] for dimension in _DIMENSIONS if dimension in combined}
+    ordered_scores = {
+        dimension: combined[dimension]
+        for dimension in _DIMENSIONS
+        if dimension in combined
+    }
+    return ordered_scores, decomposition_details
+
+
+class _DimensionScoreResults(dict[str, dict[str, Any]]):
+    """Dimension-score mapping carrying non-serialized verification metadata."""
+
+    def __init__(
+        self,
+        scores: dict[str, dict[str, Any]],
+        decomposition_details: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        super().__init__(scores)
+        self.decomposition_details = decomposition_details
+
+
+def score_all_dimensions(
+    user_profile: str,
+    query: str,
+    retrieved_context: str,
+    reference_answer: str,
+    candidate_answer: str,
+    generator: Generator,
+    *,
+    exact_answer: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Score all 9 dimensions and return the existing dimension-score mapping."""
+    dimension_scores, decomposition_details = _score_all_dimensions_with_details(
+        user_profile,
+        query,
+        retrieved_context,
+        reference_answer,
+        candidate_answer,
+        generator,
+        exact_answer=exact_answer,
+    )
+    return _DimensionScoreResults(dimension_scores, decomposition_details)
 
 
 # ---------------------------------------------------------------------------
@@ -1163,8 +1230,8 @@ def rubric_judge_answers(
 
     This is the drop-in replacement for ``rank_generated_answers_with_judge`` when
     using rubric-based evaluation.  The output uses the same ``rankings`` schema
-    consumed by ``attach_judge_rankings``, extended with a ``dimension_scores`` key
-    on each ranking entry.
+    consumed by ``attach_judge_rankings``, extended with ``dimension_scores`` and
+    ``decomposition_details`` keys on each ranking entry.
 
     Args:
         reference_answers: One entry per turn, each containing ``turn_id``,
@@ -1194,8 +1261,10 @@ def rubric_judge_answers(
           - ``turn_id``
           - ``score_items``: index-based list (parity with simple judge)
           - ``rankings``: name-based list sorted by composite score, each entry
-            including ``name``, ``rank``, ``score``, ``reason``, and
-            ``dimension_scores``.
+            including ``name``, ``rank``, ``score``, ``reason``,
+            ``dimension_scores``, and ``decomposition_details``. The latter
+            contains the normalized ``claim_verdicts`` and
+            ``reference_fact_coverage`` used by the decomposed scorers.
           - ``parse_error``: aggregated error string if any dimension calls
             failed to parse, otherwise None.
     """
@@ -1210,6 +1279,9 @@ def rubric_judge_answers(
         retrieved_context_str = format_retrieved_context(contexts)
 
         candidate_dim_scores: dict[str, dict[str, dict[str, Any]]] = {}
+        candidate_decomposition_details: dict[
+            str, dict[str, list[dict[str, Any]]]
+        ] = {}
         composite_scores: dict[str, float] = {}
 
         for prompt_name in prompt_names:
@@ -1224,7 +1296,13 @@ def rubric_judge_answers(
                 generator,
                 exact_answer=reference.get("exact_answer"),
             )
+            decomposition_details = getattr(
+                dim_scores,
+                "decomposition_details",
+                {"claim_verdicts": [], "reference_fact_coverage": []},
+            )
             candidate_dim_scores[prompt_name] = dim_scores
+            candidate_decomposition_details[prompt_name] = decomposition_details
             composite_scores[prompt_name] = compute_composite_score(dim_scores)
 
         score_items = [
@@ -1248,6 +1326,7 @@ def rubric_judge_answers(
                 "score": composite_scores[name],
                 "reason": _primary_reason(candidate_dim_scores[name]),
                 "dimension_scores": candidate_dim_scores[name],
+                "decomposition_details": candidate_decomposition_details[name],
             }
             for rank, name in enumerate(ranked_names, start=1)
         ]

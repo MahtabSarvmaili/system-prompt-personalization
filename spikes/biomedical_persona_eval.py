@@ -539,6 +539,7 @@ def _build_evaluation_turns(
                 "llm_judge_rank",
                 "llm_judge_reason",
                 "llm_judge_dimension_scores",
+                "llm_judge_decomposition_details",
             ):
                 if key in prompt_score:
                     entry[key.removeprefix("llm_judge_")] = prompt_score[key]

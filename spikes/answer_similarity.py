@@ -394,6 +394,9 @@ def attach_judge_rankings(
             dim_scores = prompt_judgment.get("dimension_scores")
             if dim_scores is not None:
                 prompt_score["llm_judge_dimension_scores"] = dim_scores
+            decomposition_details = prompt_judgment.get("decomposition_details")
+            if decomposition_details is not None:
+                prompt_score["llm_judge_decomposition_details"] = decomposition_details
 
     return turn_scores
 
