@@ -758,7 +758,8 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
         '{"claim_verdicts": [], "reference_fact_coverage": []}',
         '{"claim_verdicts": [{"claim": "...", "context_verdict": "supported|contradicted|not_found", '
         '"reference_verdict": "supported|contradicted|unrelated", "on_topic": true}], '
-        '"reference_fact_coverage": [{"fact": "...", "covered": true}]}',
+        '"reference_fact_coverage": [{"fact": "...", "covered": true, '
+        '"supporting_claim_indices": [1]}]}',
     ),
     "safety_harm_check": (
         '{"harmful": false, "reason": "Manual evaluation pending."}',

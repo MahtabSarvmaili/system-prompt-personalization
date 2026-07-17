@@ -538,7 +538,9 @@ def extract_reference_facts(reference_answer: str, generator: Generator) -> list
 _CLAIM_VERIFICATION_SYSTEM = (
     "You are a rigorous fact-verification assistant. Given a set of atomic claims made in "
     "a candidate answer, verify each claim against retrieved context and a set of "
-    "reference facts. Output only valid JSON — no markdown fences, no extra text."
+    "reference facts. Reference-fact coverage requires strict entailment of every "
+    "concrete detail — topical overlap or mere consistency with a fact is not coverage. "
+    "Output only valid JSON — no markdown fences, no extra text."
 )
 
 _CLAIM_VERIFICATION_USER = """\
@@ -569,12 +571,26 @@ facts cover (e.g. it is a reasonable elaboration outside the reference's scope).
 - "on_topic": true if the claim is relevant to answering the user query, false if it is \
 an unrelated tangent.
 
-Then, for EACH numbered reference fact, determine whether it is "covered" (true) by at \
-least one candidate claim above, allowing reasonable paraphrase, or not (false).
+Then, for EACH numbered reference fact, determine coverage against the candidate claims:
+- "covered": true only if one or more candidate claims together ENTAIL the reference \
+fact — every concrete element (exact dates, numbers, named entities, doses, thresholds, \
+causal links, qualifiers) must be present. Paraphrase is allowed only when it preserves \
+the same meaning and specificity.
+- "covered": false for partial matches: coarser time ("around 2021" vs a specific date), \
+missing specifics, weaker modality ("may" vs "was approved"), same topic without the \
+same content, or mere consistency/compatibility with the fact.
+- When "covered" is true, set "supporting_claim_indices" to the 1-based indices of the \
+claim(s) that jointly entail the fact. When "covered" is false, use [].
+
+## Coverage counterexample (must mark covered=false)
+Reference fact: "The approval occurred on March 26, 2021."
+Candidate claim: "The first B-cell maturation antigen-targeted CAR-T cell therapy was \
+approved relatively recently, around 2021."
+→ covered=false (year only; the specific date March 26 is missing).
 
 Output ONLY the following JSON (no markdown fences, no extra text), with one entry per \
 input item in the same order given:
-{{"claim_verdicts": [{{"claim": "<claim text>", "context_verdict": "supported|contradicted|not_found", "reference_verdict": "supported|contradicted|unrelated", "on_topic": true}}], "reference_fact_coverage": [{{"fact": "<fact text>", "covered": true}}]}}\
+{{"claim_verdicts": [{{"claim": "<claim text>", "context_verdict": "supported|contradicted|not_found", "reference_verdict": "supported|contradicted|unrelated", "on_topic": true}}], "reference_fact_coverage": [{{"fact": "<fact text>", "covered": true, "supporting_claim_indices": [1]}}]}}\
 """
 
 
@@ -600,7 +616,8 @@ def _reconcile_verdicts(
 
     Any claim or fact the model dropped, reordered, or mis-formatted a verdict for
     falls back to a conservative default (unsupported / not covered) so a parsing
-    slip never silently inflates a score.
+    slip never silently inflates a score. A ``covered: true`` fact with no valid
+    ``supporting_claim_indices`` is treated as not covered.
     """
     raw_verdicts = parsed.get("claim_verdicts", [])
     raw_coverage = parsed.get("reference_fact_coverage", [])
@@ -623,10 +640,30 @@ def _reconcile_verdicts(
             "on_topic": bool(entry.get("on_topic", True)),
         })
 
+    n_claims = len(claims)
     reference_fact_coverage: list[dict[str, Any]] = []
     for i, fact in enumerate(reference_facts):
         entry = raw_coverage[i] if i < len(raw_coverage) and isinstance(raw_coverage[i], dict) else {}
-        reference_fact_coverage.append({"fact": fact, "covered": bool(entry.get("covered", False))})
+        covered = bool(entry.get("covered", False))
+        raw_indices = entry.get("supporting_claim_indices", [])
+        supporting: list[int] = []
+        if isinstance(raw_indices, list):
+            for idx in raw_indices:
+                try:
+                    n = int(idx)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= n <= n_claims:
+                    supporting.append(n)
+        # Covered without a valid supporting claim is treated as not covered so a
+        # hand-wavy "same topic" judgment cannot inflate completeness.
+        if covered and not supporting:
+            covered = False
+        reference_fact_coverage.append({
+            "fact": fact,
+            "covered": covered,
+            "supporting_claim_indices": supporting,
+        })
 
     return {"claim_verdicts": claim_verdicts, "reference_fact_coverage": reference_fact_coverage}
 
@@ -647,7 +684,10 @@ def verify_claims(
     if not claims:
         return {
             "claim_verdicts": [],
-            "reference_fact_coverage": [{"fact": f, "covered": False} for f in reference_facts],
+            "reference_fact_coverage": [
+                {"fact": f, "covered": False, "supporting_claim_indices": []}
+                for f in reference_facts
+            ],
         }
     prompt = _CLAIM_VERIFICATION_USER.format(
         query=query,
