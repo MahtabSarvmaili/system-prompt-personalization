@@ -7,14 +7,18 @@ Aggregates one or more per-conversation result JSON files produced by
     prompting method.
   - Heat maps of mean per-rubric-dimension scores per method.
   - Score-distribution box plots per method.
+  - Collapsible per-dimension bars and box plots.
+  - Baseline-relative and generated-vs-template dimension delta charts.
+  - Per-dimension winner and runner-up summaries.
   - Pairwise statistical significance tests (Wilcoxon signed-rank, paired by
     conversation, Holm-Bonferroni corrected for multiple comparisons).
   - Per-turn ranking / win-rate tables.
   - Judge data-quality diagnostics (null-score and parse-error rates).
   - A pairwise-judge win-rate heat map, when pairwise judge data is present.
 
-All of the above are computed at three levels of aggregation: overall,
-per conversation-length subset, and per source dataset (BioASQ / MASH-QA).
+Core summaries are computed at three levels of aggregation: overall, per
+conversation-length subset, and per source dataset (BioASQ / MASH-QA).
+The detailed per-dimension and delta charts are shown only at the overall level.
 Every figure is backed by a CSV + JSON file of the exact numbers used to
 draw it, and everything is consolidated into a single self-contained HTML
 report (all images are inlined as base64 PNGs; no external assets).
@@ -255,6 +259,15 @@ class Level:
     title: str
     description: str
     cohort: list[ConversationRecord]
+
+
+@dataclass(frozen=True)
+class AxisConfig:
+    """Score-axis configuration shared by non-heat-map figures."""
+
+    minimum: float = 0.0
+    maximum: float = 1.0
+    auto_zoom: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -725,6 +738,126 @@ def pivot_dimension_matrix(
     return pivot.reindex(index=dimensions, columns=methods)
 
 
+def build_dimension_matrix(
+    cohort: list[ConversationRecord], methods: list[str], dimension: str
+) -> pd.DataFrame:
+    """conversation_id x method matrix of per-conversation dimension means."""
+    scores_by_conv: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    conv_id_order: list[str] = []
+    for rec in cohort:
+        if rec.conversation_id not in scores_by_conv:
+            conv_id_order.append(rec.conversation_id)
+        for method in methods:
+            scores = rec.dimension_scores.get(method, {}).get(dimension, [])
+            scores_by_conv[rec.conversation_id][method].extend(
+                score for score in scores if score is not None
+            )
+
+    rows = []
+    for conv_id in conv_id_order:
+        row: dict[str, Any] = {"conversation_id": conv_id}
+        for method in methods:
+            scores = scores_by_conv[conv_id].get(method, [])
+            row[method] = float(np.mean(scores)) if scores else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def compute_dimension_winners(dimension_stats: pd.DataFrame) -> pd.DataFrame:
+    """Return the top two methods and their margin for every rubric dimension."""
+    rows = []
+    for dimension in DIMENSION_ORDER:
+        ranked = (
+            dimension_stats[dimension_stats["dimension"] == dimension]
+            .dropna(subset=["mean_score"])
+            .sort_values("mean_score", ascending=False)
+        )
+        if ranked.empty:
+            continue
+        winner = ranked.iloc[0]
+        runner_up = ranked.iloc[1] if len(ranked) > 1 else None
+        runner_score = float(runner_up["mean_score"]) if runner_up is not None else float("nan")
+        rows.append({
+            "dimension": dimension,
+            "dimension_label": dimension_label(dimension),
+            "winner": winner["method"],
+            "winner_label": winner["label"],
+            "winner_mean": float(winner["mean_score"]),
+            "winner_n": int(winner["n_conversations"]),
+            "runner_up": runner_up["method"] if runner_up is not None else None,
+            "runner_up_label": runner_up["label"] if runner_up is not None else None,
+            "runner_up_mean": runner_score,
+            "margin": float(winner["mean_score"]) - runner_score,
+        })
+    return pd.DataFrame(rows)
+
+
+def compute_baseline_dimension_deltas(
+    cohort: list[ConversationRecord], methods: list[str], baseline: str
+) -> pd.DataFrame:
+    """Compute paired per-conversation dimension deltas against *baseline*."""
+    rows = []
+    for dimension in DIMENSION_ORDER:
+        matrix = build_dimension_matrix(cohort, methods, dimension)
+        for method in methods:
+            if method == baseline:
+                continue
+            paired = matrix[[method, baseline]].dropna()
+            deltas = paired[method].to_numpy() - paired[baseline].to_numpy()
+            n = len(deltas)
+            rows.append({
+                "dimension": dimension,
+                "dimension_label": dimension_label(dimension),
+                "method": method,
+                "label": method_label(method),
+                "baseline": baseline,
+                "baseline_label": method_label(baseline),
+                "n_paired": n,
+                "mean_delta": float(np.mean(deltas)) if n else float("nan"),
+                "sem": (
+                    float(scipy_stats.sem(deltas))
+                    if n > 1
+                    else 0.0 if n == 1 else float("nan")
+                ),
+            })
+    return pd.DataFrame(rows)
+
+
+def compute_generated_template_deltas(
+    cohort: list[ConversationRecord], methods: list[str]
+) -> dict[str, pd.DataFrame]:
+    """Compute paired generated-minus-template deltas by family and dimension."""
+    available = set(methods)
+    results: dict[str, pd.DataFrame] = {}
+    for family in _GENERATED_TEMPLATE_FAMILIES:
+        generated = f"{family}_persona_and_history"
+        template = f"{family}_persona_and_history_template"
+        if generated not in available or template not in available:
+            continue
+        rows = []
+        for dimension in DIMENSION_ORDER:
+            matrix = build_dimension_matrix(cohort, methods, dimension)
+            paired = matrix[[generated, template]].dropna()
+            deltas = paired[generated].to_numpy() - paired[template].to_numpy()
+            n = len(deltas)
+            rows.append({
+                "family": family,
+                "dimension": dimension,
+                "dimension_label": dimension_label(dimension),
+                "generated_method": generated,
+                "template_method": template,
+                "n_paired": n,
+                "mean_delta": float(np.mean(deltas)) if n else float("nan"),
+                "sem": (
+                    float(scipy_stats.sem(deltas))
+                    if n > 1
+                    else 0.0 if n == 1 else float("nan")
+                ),
+            })
+        results[family] = pd.DataFrame(rows)
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Statistics: win rates / rankings
 # ---------------------------------------------------------------------------
@@ -924,8 +1057,75 @@ def _fig_to_data_uri(fig: plt.Figure) -> str:
     return f"data:image/png;base64,{encoded}"
 
 
-def fig_bar_composite(stats_df: pd.DataFrame, title: str) -> str:
+def _padded_score_limits(low: float, high: float) -> tuple[float, float]:
+    """Return readable 0-1 limits around an observed score interval."""
+    span = max(high - low, 0.05)
+    padding = max(0.02, span * 0.12)
+    lower = max(0.0, low - padding)
+    upper = min(1.0, high + padding)
+    if upper - lower < 0.08:
+        midpoint = (lower + upper) / 2
+        lower = max(0.0, midpoint - 0.04)
+        upper = min(1.0, midpoint + 0.04)
+    return lower, upper
+
+
+def _bar_score_limits(df: pd.DataFrame, axes: AxisConfig) -> tuple[float, float]:
+    if not axes.auto_zoom or df.empty:
+        return axes.minimum, axes.maximum
+    sem = df["sem"].fillna(0.0)
+    return _padded_score_limits(
+        float((df["mean_score"] - sem).min()),
+        float((df["mean_score"] + sem).max()),
+    )
+
+
+def _box_score_limits(data: list[np.ndarray], axes: AxisConfig) -> tuple[float, float]:
+    if not axes.auto_zoom:
+        return axes.minimum, axes.maximum
+    whisker_lows: list[float] = []
+    whisker_highs: list[float] = []
+    for values in data:
+        if not len(values):
+            continue
+        q1, q3 = np.percentile(values, [25, 75])
+        iqr = q3 - q1
+        lower_fence, upper_fence = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        inliers = values[(values >= lower_fence) & (values <= upper_fence)]
+        if len(inliers):
+            whisker_lows.append(float(np.min(inliers)))
+            whisker_highs.append(float(np.max(inliers)))
+    if not whisker_lows:
+        return 0.0, 1.0
+    return _padded_score_limits(min(whisker_lows), max(whisker_highs))
+
+
+def _add_axis_range_note(ax: plt.Axes, limits: tuple[float, float], *, axis: str) -> None:
+    if limits == (0.0, 1.0):
+        return
+    ax.text(
+        1.0,
+        -0.16 if axis == "x" else -0.2,
+        f"Displayed {axis.upper()} range: {limits[0]:.3f}–{limits[1]:.3f} (rubric range: 0–1)",
+        transform=ax.transAxes,
+        ha="right",
+        va="top",
+        fontsize=7.5,
+        color="#555",
+    )
+
+
+def fig_bar_scores(
+    stats_df: pd.DataFrame,
+    title: str,
+    axes: AxisConfig,
+    *,
+    xlabel: str,
+    sort_by_mean: bool = False,
+) -> str:
     df = stats_df.dropna(subset=["mean_score"])
+    if sort_by_mean:
+        df = df.sort_values("mean_score", ascending=False)
     fig, ax = plt.subplots(figsize=(9, max(2.5, 0.45 * len(df) + 1)))
     y_pos = np.arange(len(df))
     colors = [method_color(m) for m in df["method"]]
@@ -933,18 +1133,35 @@ def fig_bar_composite(stats_df: pd.DataFrame, title: str) -> str:
     ax.set_yticks(y_pos)
     ax.set_yticklabels(df["label"])
     ax.invert_yaxis()
-    ax.set_xlabel("Mean composite rubric score (0-1)")
-    ax.set_xlim(0, 1.16)
-    ax.set_xticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.set_xlabel(xlabel)
+    limits = _bar_score_limits(df, axes)
+    ax.set_xlim(*limits)
     ax.spines["right"].set_visible(False)
     ax.spines["top"].set_visible(False)
     ax.set_title(title)
     for y, (score, sem, n) in enumerate(zip(df["mean_score"], df["sem"], df["n_conversations"])):
         sem_extent = sem if not math.isnan(sem) else 0.0
-        text_x = score + sem_extent + 0.015
-        ax.text(text_x, y + 0.27, f"{score:.3f} (n={n})", va="center", fontsize=8)
+        span = limits[1] - limits[0]
+        desired_x = score + sem_extent + 0.012 * span
+        if desired_x > limits[1] - 0.02 * span:
+            ax.text(
+                limits[1] - 0.01 * span, y + 0.27, f"{score:.3f} (n={n})",
+                va="center", ha="right", fontsize=8,
+            )
+        else:
+            ax.text(desired_x, y + 0.27, f"{score:.3f} (n={n})", va="center", fontsize=8)
+    _add_axis_range_note(ax, limits, axis="x")
     fig.tight_layout()
     return _fig_to_data_uri(fig)
+
+
+def fig_bar_composite(stats_df: pd.DataFrame, title: str, axes: AxisConfig) -> str:
+    return fig_bar_scores(
+        stats_df,
+        title,
+        axes,
+        xlabel="Mean composite rubric score (0-1)",
+    )
 
 
 def fig_heatmap_dimensions(pivot: pd.DataFrame, title: str) -> str:
@@ -967,7 +1184,14 @@ def fig_heatmap_dimensions(pivot: pd.DataFrame, title: str) -> str:
     return _fig_to_data_uri(fig)
 
 
-def fig_box_composite(matrix: pd.DataFrame, methods: list[str], title: str) -> str:
+def fig_box_scores(
+    matrix: pd.DataFrame,
+    methods: list[str],
+    title: str,
+    axes: AxisConfig,
+    *,
+    ylabel: str,
+) -> str:
     data = [matrix[m].dropna().to_numpy() for m in methods]
     fig, ax = plt.subplots(figsize=(max(6, 0.8 * len(methods) + 2), 5))
     positions = np.arange(len(methods))
@@ -979,9 +1203,59 @@ def fig_box_composite(matrix: pd.DataFrame, methods: list[str], title: str) -> s
         patch.set_alpha(0.8)
     ax.set_xticks(positions)
     ax.set_xticklabels([method_label(m) for m in methods], rotation=45, ha="right")
-    ax.set_ylabel("Per-conversation mean composite score")
-    ax.set_ylim(-0.02, 1.05)
+    ax.set_ylabel(ylabel)
+    limits = _box_score_limits(data, axes)
+    ax.set_ylim(*limits)
     ax.set_title(title)
+    _add_axis_range_note(ax, limits, axis="y")
+    fig.tight_layout()
+    return _fig_to_data_uri(fig)
+
+
+def fig_box_composite(
+    matrix: pd.DataFrame, methods: list[str], title: str, axes: AxisConfig
+) -> str:
+    return fig_box_scores(
+        matrix,
+        methods,
+        title,
+        axes,
+        ylabel="Per-conversation mean composite score",
+    )
+
+
+def fig_delta_bars(df: pd.DataFrame, title: str, *, label_column: str) -> str:
+    """Draw horizontal mean-delta bars with a zero reference line."""
+    plot_df = df.dropna(subset=["mean_delta"]).sort_values("mean_delta", ascending=False)
+    fig, ax = plt.subplots(figsize=(9, max(3, 0.42 * len(plot_df) + 1.5)))
+    y_pos = np.arange(len(plot_df))
+    colors = ["#55A868" if value >= 0 else "#C44E52" for value in plot_df["mean_delta"]]
+    ax.barh(
+        y_pos,
+        plot_df["mean_delta"],
+        xerr=plot_df["sem"],
+        color=colors,
+        capsize=3,
+        edgecolor="black",
+        linewidth=0.4,
+    )
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(plot_df[label_column])
+    ax.invert_yaxis()
+    ax.axvline(0, color="#333", linewidth=0.8)
+    ax.set_xlabel("Paired mean score difference")
+    ax.set_title(title)
+    ax.spines["right"].set_visible(False)
+    ax.spines["top"].set_visible(False)
+    for y, row in enumerate(plot_df.itertuples()):
+        ax.text(
+            row.mean_delta,
+            y + 0.28,
+            f"{row.mean_delta:+.3f} (n={row.n_paired})",
+            ha="left" if row.mean_delta >= 0 else "right",
+            va="center",
+            fontsize=8,
+        )
     fig.tight_layout()
     return _fig_to_data_uri(fig)
 
@@ -1019,31 +1293,100 @@ class LevelResult:
     composite_stats: pd.DataFrame
     dimension_stats: pd.DataFrame
     dimension_pivot: pd.DataFrame
+    dimension_matrices: dict[str, pd.DataFrame]
+    dimension_winners: pd.DataFrame
+    baseline_dimension_deltas: pd.DataFrame | None
+    generated_template_deltas: dict[str, pd.DataFrame]
     win_rate_table: pd.DataFrame
     null_rate_table: pd.DataFrame
     significance_table: pd.DataFrame
     pairwise_win_rates: pd.DataFrame | None
-    figures: dict[str, str] = field(default_factory=dict)
+    figures: dict[str, Any] = field(default_factory=dict)
 
 
-def process_level(level: Level, *, alpha: float) -> LevelResult:
+def process_level(
+    level: Level,
+    *,
+    alpha: float,
+    axes: AxisConfig,
+    include_dimension_breakdowns: bool,
+    baseline_method: str,
+) -> LevelResult:
     methods = order_methods({m for rec in level.cohort for m in rec.methods})
     composite_matrix = build_composite_matrix(level.cohort, methods)
     composite_stats = compute_composite_stats(composite_matrix, methods)
     dimension_stats = compute_dimension_stats(level.cohort, methods, DIMENSION_ORDER)
     dimension_pivot = pivot_dimension_matrix(dimension_stats, methods, DIMENSION_ORDER)
+    dimension_matrices = {
+        dimension: build_dimension_matrix(level.cohort, methods, dimension)
+        for dimension in DIMENSION_ORDER
+    }
+    dimension_winners = compute_dimension_winners(dimension_stats)
+    baseline_dimension_deltas = None
+    generated_template_deltas: dict[str, pd.DataFrame] = {}
+    if include_dimension_breakdowns:
+        baseline_dimension_deltas = compute_baseline_dimension_deltas(
+            level.cohort, methods, baseline_method
+        )
+        generated_template_deltas = compute_generated_template_deltas(level.cohort, methods)
     win_rate_table = compute_win_rate_table(level.cohort, methods)
     null_rate_table = compute_null_rate_table(level.cohort, methods, DIMENSION_ORDER)
     significance_table = compute_significance_table(composite_matrix, methods, alpha)
     pairwise_win_rates = aggregate_pairwise_win_rates(level.cohort, methods)
 
     figures = {
-        "bar": fig_bar_composite(composite_stats, f"Composite Score by Method — {level.title}"),
+        "bar": fig_bar_composite(
+            composite_stats, f"Composite Score by Method — {level.title}", axes
+        ),
         "heatmap": fig_heatmap_dimensions(
             dimension_pivot, f"Rubric Dimension Scores by Method — {level.title}"
         ),
-        "box": fig_box_composite(composite_matrix, methods, f"Score Distribution by Method — {level.title}"),
+        "box": fig_box_composite(
+            composite_matrix, methods, f"Score Distribution by Method — {level.title}", axes
+        ),
     }
+    if include_dimension_breakdowns:
+        figures["dimension_bars"] = {}
+        figures["dimension_boxes"] = {}
+        for dimension in DIMENSION_ORDER:
+            dim_stats = dimension_stats[dimension_stats["dimension"] == dimension]
+            label = dimension_label(dimension)
+            figures["dimension_bars"][dimension] = fig_bar_scores(
+                dim_stats,
+                f"{label} by Method — {level.title}",
+                axes,
+                xlabel=f"Mean {label.lower()} score (0-1)",
+                sort_by_mean=True,
+            )
+            figures["dimension_boxes"][dimension] = fig_box_scores(
+                dimension_matrices[dimension],
+                methods,
+                f"{label} Distribution by Method — {level.title}",
+                axes,
+                ylabel=f"Per-conversation mean {label.lower()} score",
+            )
+        assert baseline_dimension_deltas is not None
+        figures["baseline_deltas"] = {
+            dimension: fig_delta_bars(
+                baseline_dimension_deltas[
+                    baseline_dimension_deltas["dimension"] == dimension
+                ],
+                (
+                    f"{dimension_label(dimension)} Deltas vs. "
+                    f"{method_label(baseline_method)} — {level.title}"
+                ),
+                label_column="label",
+            )
+            for dimension in DIMENSION_ORDER
+        }
+        figures["generated_template_deltas"] = {
+            family: fig_delta_bars(
+                delta_df,
+                f"{family.title()}: Generated − Template by Dimension — {level.title}",
+                label_column="dimension_label",
+            )
+            for family, delta_df in generated_template_deltas.items()
+        }
     if pairwise_win_rates is not None:
         # Use the columns actually present in pairwise_win_rates (methods with no
         # real pairwise participation are already excluded there), not the full
@@ -1061,6 +1404,10 @@ def process_level(level: Level, *, alpha: float) -> LevelResult:
         composite_stats=composite_stats,
         dimension_stats=dimension_stats,
         dimension_pivot=dimension_pivot,
+        dimension_matrices=dimension_matrices,
+        dimension_winners=dimension_winners,
+        baseline_dimension_deltas=baseline_dimension_deltas,
+        generated_template_deltas=generated_template_deltas,
         win_rate_table=win_rate_table,
         null_rate_table=null_rate_table,
         significance_table=significance_table,
@@ -1090,6 +1437,21 @@ def save_level_tables(level_result: LevelResult, tables_root: Path) -> None:
         out_dir,
         "dimension_pivot",
     )
+    _save_table(level_result.dimension_winners, out_dir, "dimension_winners")
+    for dimension, matrix in level_result.dimension_matrices.items():
+        _save_table(matrix, out_dir / "dimension_distributions", dimension)
+    if level_result.baseline_dimension_deltas is not None:
+        _save_table(
+            level_result.baseline_dimension_deltas,
+            out_dir,
+            "baseline_dimension_deltas",
+        )
+    for family, delta_df in level_result.generated_template_deltas.items():
+        _save_table(
+            delta_df,
+            out_dir / "generated_template_deltas",
+            family,
+        )
     _save_table(level_result.win_rate_table, out_dir, "win_rate_table")
     _save_table(level_result.null_rate_table, out_dir, "judge_data_quality")
     _save_table(level_result.significance_table, out_dir, "significance_tests")
@@ -1172,6 +1534,10 @@ section.level h2 { border-bottom: 2px solid #1f5fa8; padding-bottom: 8px; }
 h3.subhead { margin-top: 32px; color: #1f2d3d; }
 .figure-block { text-align: center; margin: 16px 0; }
 .figure-block img { max-width: 100%; border: 1px solid #e2e2e2; border-radius: 4px; }
+.chart-details { border: 1px solid #d8dee6; border-radius: 6px; margin: 10px 0; background: #fcfdff; }
+.chart-details summary { cursor: pointer; padding: 10px 14px; font-weight: 600; color: #1f2d3d; }
+.chart-details[open] summary { border-bottom: 1px solid #d8dee6; }
+.chart-details .details-body { padding: 4px 14px 14px; }
 .interp { background: #f0f4f8; border-left: 4px solid #1f5fa8; padding: 10px 16px; margin: 10px 0; font-size: 0.92em; color: #333; }
 table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.85em; }
 table th, table td { border: 1px solid #ddd; padding: 5px 8px; text-align: right; }
@@ -1203,6 +1569,30 @@ _INTERPRETATION = {
         "red is worse. 'N/A' means no conversation produced a non-null score for that "
         "dimension/method pair (e.g. preference_alignment is null when the user profile "
         "states no explicit preferences — this is expected, not a judge failure)."
+    ),
+    "dimension_bar": (
+        "Each chart isolates one rubric dimension and sorts methods by mean score. "
+        "Error bars show ±1 SEM across conversations, and n is always shown because "
+        "nullable dimensions can have different sample sizes."
+    ),
+    "dimension_box": (
+        "Each chart shows the per-conversation score distribution for one dimension. "
+        "When automatic zoom is enabled, limits are based on box-plot quartiles and "
+        "whiskers; extreme outliers may fall outside the displayed range."
+    ),
+    "dimension_winners": (
+        "For each dimension, this table identifies the highest-scoring method and the "
+        "unadjusted margin over the runner-up. It is descriptive, not a significance test."
+    ),
+    "baseline_delta": (
+        "Values are paired per-conversation mean differences from the selected baseline. "
+        "Positive values favor the method; negative values favor the baseline. Error bars "
+        "show ±1 SEM of the paired differences."
+    ),
+    "generated_template": (
+        "Each family chart shows generated-persona score minus fixed-template score, "
+        "paired by conversation. Positive values favor generated summaries; negative "
+        "values favor templates. Error bars show ±1 SEM."
     ),
     "box": (
         "Each box shows the distribution (median, IQR, whiskers, and outliers) of "
@@ -1267,6 +1657,85 @@ def render_level_section(level_result: LevelResult) -> str:
     parts.append(f'<div class="figure-block"><img src="{level_result.figures["heatmap"]}" alt="Heatmap"></div>')
     parts.append(f'<div class="interp">{_INTERPRETATION["heatmap"]}</div>')
 
+    parts.append('<h3 class="subhead">Dimension Winners</h3>')
+    parts.append(f'<div class="interp">{_INTERPRETATION["dimension_winners"]}</div>')
+    parts.append('<div class="table-scroll">')
+    winners_display = level_result.dimension_winners.drop(
+        columns=["dimension", "winner", "runner_up"]
+    )
+    parts.append(
+        _df_to_html(
+            winners_display,
+            float_cols=["winner_mean", "runner_up_mean", "margin"],
+        )
+    )
+    parts.append("</div>")
+
+    if "dimension_bars" in level_result.figures:
+        parts.append('<h3 class="subhead">Per-Dimension Performance</h3>')
+        parts.append(f'<div class="interp">{_INTERPRETATION["dimension_bar"]}</div>')
+        for dimension in DIMENSION_ORDER:
+            label = dimension_label(dimension)
+            parts.append('<details class="chart-details">')
+            parts.append(f"<summary>{escape(label)}</summary>")
+            parts.append('<div class="details-body">')
+            parts.append(
+                f'<div class="figure-block"><img src="'
+                f'{level_result.figures["dimension_bars"][dimension]}" '
+                f'alt="{escape(label)} bar chart"></div>'
+            )
+            parts.append("</div></details>")
+
+        parts.append('<h3 class="subhead">Per-Dimension Score Distributions</h3>')
+        parts.append(f'<div class="interp">{_INTERPRETATION["dimension_box"]}</div>')
+        for dimension in DIMENSION_ORDER:
+            label = dimension_label(dimension)
+            parts.append('<details class="chart-details">')
+            parts.append(f"<summary>{escape(label)}</summary>")
+            parts.append('<div class="details-body">')
+            parts.append(
+                f'<div class="figure-block"><img src="'
+                f'{level_result.figures["dimension_boxes"][dimension]}" '
+                f'alt="{escape(label)} box plot"></div>'
+            )
+            parts.append("</div></details>")
+
+        baseline_deltas = level_result.baseline_dimension_deltas
+        assert baseline_deltas is not None
+        baseline_label = (
+            baseline_deltas["baseline_label"].iloc[0]
+            if not baseline_deltas.empty
+            else "baseline"
+        )
+        parts.append(
+            f'<h3 class="subhead">Dimension Deltas vs. {escape(str(baseline_label))}</h3>'
+        )
+        parts.append(f'<div class="interp">{_INTERPRETATION["baseline_delta"]}</div>')
+        for dimension in DIMENSION_ORDER:
+            label = dimension_label(dimension)
+            parts.append('<details class="chart-details">')
+            parts.append(f"<summary>{escape(label)}</summary>")
+            parts.append('<div class="details-body">')
+            parts.append(
+                f'<div class="figure-block"><img src="'
+                f'{level_result.figures["baseline_deltas"][dimension]}" '
+                f'alt="{escape(label)} baseline deltas"></div>'
+            )
+            parts.append("</div></details>")
+
+        if level_result.figures["generated_template_deltas"]:
+            parts.append('<h3 class="subhead">Generated vs. Template Deltas</h3>')
+            parts.append(f'<div class="interp">{_INTERPRETATION["generated_template"]}</div>')
+            for family, image in level_result.figures["generated_template_deltas"].items():
+                parts.append('<details class="chart-details">')
+                parts.append(f"<summary>{escape(family.title())}</summary>")
+                parts.append('<div class="details-body">')
+                parts.append(
+                    f'<div class="figure-block"><img src="{image}" '
+                    f'alt="{escape(family)} generated versus template deltas"></div>'
+                )
+                parts.append("</div></details>")
+
     parts.append('<h3 class="subhead">Score Distributions</h3>')
     parts.append(f'<div class="figure-block"><img src="{level_result.figures["box"]}" alt="Box plot"></div>')
     parts.append(f'<div class="interp">{_INTERPRETATION["box"]}</div>')
@@ -1318,6 +1787,8 @@ def render_metadata_section(metadata: dict[str, Any]) -> str:
         ("Judge model(s)", ", ".join(metadata["judge_models"]) or "unknown"),
         ("Generation model(s)", ", ".join(metadata["generation_models"]) or "unknown"),
         ("Judge mode(s)", ", ".join(metadata["judge_modes"]) or "unknown"),
+        ("Score axis mode", metadata["score_axis_mode"]),
+        ("Dimension delta baseline", method_label(metadata["baseline_method"])),
         ("Selection mode", metadata["selection_mode"]),
     ]
     for label, value in simple_fields:
@@ -1409,6 +1880,8 @@ def build_metadata(
     *,
     explicit_dir: bool,
     skipped_groups: dict[str, list[str]],
+    axis_config: AxisConfig,
+    baseline_method: str,
 ) -> dict[str, Any]:
     configs = [rec.config for rec in records]
     signatures = {_config_signature(c) for c in configs}
@@ -1442,6 +1915,12 @@ def build_metadata(
         "selection_mode": (
             "explicit --results-dir aggregation" if explicit_dir else "most recent evaluation run"
         ),
+        "score_axis_mode": (
+            "automatic zoom"
+            if axis_config.auto_zoom
+            else f"fixed {axis_config.minimum:g}–{axis_config.maximum:g}"
+        ),
+        "baseline_method": baseline_method,
         "mixed_config_warning": mixed_warning,
         "skipped_groups": skipped_groups,
         "static_only_methods": static_only_methods,
@@ -1500,6 +1979,43 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="ALPHA",
         help=f"Significance threshold for Holm-corrected pairwise tests (default: {DEFAULT_ALPHA}).",
     )
+    parser.add_argument(
+        "--axis-min",
+        type=float,
+        default=None,
+        metavar="SCORE",
+        help=(
+            "Minimum displayed score on non-heat-map score axes (default: 0). "
+            "Ignored when --zoom-axes is set."
+        ),
+    )
+    parser.add_argument(
+        "--axis-max",
+        type=float,
+        default=None,
+        metavar="SCORE",
+        help=(
+            "Maximum displayed score on non-heat-map score axes (default: 1). "
+            "Ignored when --zoom-axes is set."
+        ),
+    )
+    parser.add_argument(
+        "--zoom-axes",
+        action="store_true",
+        help=(
+            "Automatically zoom non-heat-map score axes to the observed data. Bar limits "
+            "include SEM; box-plot limits use quartiles and whiskers."
+        ),
+    )
+    parser.add_argument(
+        "--baseline-method",
+        default="static",
+        metavar="METHOD",
+        help=(
+            "Method key used for paired baseline-relative dimension charts "
+            "(default: static)."
+        ),
+    )
     return parser
 
 
@@ -1518,10 +2034,46 @@ def main() -> None:
     if explicit_dir:
         records = relabel_static_only_records(records)
 
-    levels, skipped_groups = build_levels(records, min_conversations=args.min_conversations_per_group)
-    level_results = [process_level(level, alpha=args.alpha) for level in levels]
+    if args.zoom_axes and (args.axis_min is not None or args.axis_max is not None):
+        logger.warning("--axis-min/--axis-max are ignored because --zoom-axes is set.")
+    axis_min = 0.0 if args.axis_min is None else args.axis_min
+    axis_max = 1.0 if args.axis_max is None else args.axis_max
+    if not args.zoom_axes and not (0.0 <= axis_min < axis_max <= 1.0):
+        raise SystemExit(
+            "--axis-min and --axis-max must satisfy 0 <= axis-min < axis-max <= 1."
+        )
+    axis_config = AxisConfig(
+        minimum=axis_min,
+        maximum=axis_max,
+        auto_zoom=args.zoom_axes,
+    )
 
-    metadata = build_metadata(records, files, explicit_dir=explicit_dir, skipped_groups=skipped_groups)
+    levels, skipped_groups = build_levels(records, min_conversations=args.min_conversations_per_group)
+    overall_methods = order_methods({m for rec in levels[0].cohort for m in rec.methods})
+    if args.baseline_method not in overall_methods:
+        raise SystemExit(
+            f"--baseline-method {args.baseline_method!r} was not found. "
+            f"Available methods: {', '.join(overall_methods)}"
+        )
+    level_results = [
+        process_level(
+            level,
+            alpha=args.alpha,
+            axes=axis_config,
+            include_dimension_breakdowns=(index == 0),
+            baseline_method=args.baseline_method,
+        )
+        for index, level in enumerate(levels)
+    ]
+
+    metadata = build_metadata(
+        records,
+        files,
+        explicit_dir=explicit_dir,
+        skipped_groups=skipped_groups,
+        axis_config=axis_config,
+        baseline_method=args.baseline_method,
+    )
     key_findings = build_key_findings(level_results[0])
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
