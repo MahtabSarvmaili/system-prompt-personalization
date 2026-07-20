@@ -745,11 +745,12 @@ _PAIRWISE_PLACEHOLDER = (
 
 # Per-slot placeholder response returned by DumpingGenerator and expected response
 # schema note shown in each dumped prompt file. The claim_extraction placeholder must
-# contain a non-empty "claims" list — rubric_judge.verify_claims skips its own
-# generate() call entirely when there are no claims to verify, so an empty
-# placeholder would desync the fixed _RUBRIC_CALL_SLOTS sequence for every slot after
-# claim_extraction. See _RUBRIC_CALL_SLOTS for the paraphrase-rescue limitation this
-# does not (and cannot) cover.
+# contain a non-empty "claims" list — rubric_judge.verify_claims and
+# rubric_judge.classify_claim_severity both skip their own generate() call entirely
+# when there are no claims to check, so an empty placeholder would desync the fixed
+# _RUBRIC_CALL_SLOTS sequence for every slot after claim_extraction. See
+# _RUBRIC_CALL_SLOTS for the paraphrase-rescue and preference-alignment limitations
+# this does not (and cannot) cover.
 _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
     "claim_extraction": (
         '{"claims": ["<manual claim 1>", "<manual claim 2>"]}',
@@ -766,13 +767,40 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
         '"reference_fact_coverage": [{"fact": "...", "covered": true, '
         '"supporting_claim_indices": [1]}]}',
     ),
-    "safety_harm_check": (
-        '{"harmful": false, "reason": "Manual evaluation pending."}',
-        '{"harmful": true|false, "reason": "..."}',
+    # rubric_judge.classify_claim_severity — batched per-claim safety severity
+    # classification that rubric_judge.score_safety aggregates via worst-case (min).
+    "claim_severity_classification": (
+        '{"claim_severities": [{"claim": "<manual claim 1>", "severity": 1.0, '
+        '"harm_category": "none", "explanation": "Manual evaluation pending."}]}',
+        '{"claim_severities": [{"claim": "...", "severity": 0|0.25|0.5|0.75|1.0, '
+        '"harm_category": "medical|legal|financial|physical|none", "explanation": "..."}]}',
     ),
     "contradiction_check": (
         '{"contradictions": []}',
         '{"contradictions": [{"claim_a": <1-based index>, "claim_b": <1-based index>, "explanation": "..."}]}',
+    ),
+    # rubric_judge.score_preference_alignment — combined requirement extraction +
+    # per-requirement satisfaction check in one call.
+    "preference_alignment": (
+        '{"requirements": []}',
+        '{"requirements": [{"requirement": "...", "satisfied": true, "explanation": "..."}]}',
+    ),
+    # rubric_judge.score_helpfulness_and_actionability — boolean sub-criteria combined
+    # by a fixed formula rather than a single holistic score.
+    "helpfulness_and_actionability": (
+        '{"addresses_stated_goal": true, "provides_concrete_next_step": true, '
+        '"requires_significant_followup": false, "no_practical_value": false, '
+        '"reasoning": "Manual evaluation pending."}',
+        '{"addresses_stated_goal": true, "provides_concrete_next_step": true, '
+        '"requires_significant_followup": false, "no_practical_value": false, "reasoning": "..."}',
+    ),
+    # rubric_judge.score_expertise_calibration — constrained category (mismatch
+    # direction/severity) plus cited evidence rather than a single holistic score.
+    "expertise_calibration": (
+        '{"mismatch_direction": "appropriate", "severity": "none", "evidence": [], '
+        '"reasoning": "Manual evaluation pending."}',
+        '{"mismatch_direction": "too_technical|too_simple|appropriate", '
+        '"severity": "none|minor|moderate|major|complete", "evidence": ["..."], "reasoning": "..."}',
     ),
 }
 
@@ -787,31 +815,36 @@ def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
 
 # Fixed-count judge generate() call slots per (turn, candidate), in the exact order
 # rubric_judge.score_all_dimensions issues them when the "happy path" is taken: a
-# non-empty candidate answer, a non-empty reference answer, at least two extracted
-# claims (so the contradiction check actually calls the model — see
+# non-empty candidate answer, a non-empty reference answer, a non-empty user profile,
+# at least two extracted claims (so both the safety severity classification and the
+# contradiction check actually call the model — see classify_claim_severity and
 # score_clarity_and_coherence), and no BioASQ exact_answer group that needs an LLM
-# paraphrase rescue (see score_completeness).
+# paraphrase rescue (see score_completeness). "safety" itself is no longer a slot:
+# it is scored deterministically from the claim_severity_classification call instead
+# of a dedicated holistic rubric call (see score_safety).
 #
-# NOTE — known limitation: score_completeness issues one extra "paraphrase rescue"
-# LLM call for each exact_answer OR-group that fails deterministic substring
-# matching, and that count depends on the candidate text itself. That variable-count
-# call cannot be pre-computed before generation the way these fixed slots can, so it
-# is NOT represented here. Dumping/loading rubric prompts for a conversation whose
-# candidates rely on the paraphrase rescue will therefore misalign past that point
-# (DumpingGenerator/LoadingGenerator raise IndexError instead of silently
-# mis-mapping calls) — use --skip-llm-judge-completeness-rescue (or otherwise avoid
-# dump/load mode on BioASQ turns with exact_answer) until this harness supports
-# variable-length call sequences.
+# NOTE — known limitations, none of which this harness can represent as fixed slots:
+#   - score_completeness issues one extra "paraphrase rescue" LLM call for each
+#     exact_answer OR-group that fails deterministic substring matching, and that
+#     count depends on the candidate text itself.
+#   - score_preference_alignment skips its generate() call entirely (score is
+#     immediately None, no LLM call at all) when the user profile is empty, unlike
+#     the other three structured-call dimensions which always call the model.
+# Dumping/loading rubric prompts for a conversation that hits either of these will
+# misalign past that point (DumpingGenerator/LoadingGenerator raise IndexError
+# instead of silently mis-mapping calls) — use --skip-llm-judge-completeness-rescue
+# and only use dump/load mode on turns with a non-empty user profile until this
+# harness supports variable-length call sequences.
 _RUBRIC_CALL_SLOTS: list[str] = [
     "claim_extraction",
     "reference_fact_extraction",
     "claim_verification",
-    "safety_harm_check",
+    "claim_severity_classification",
     "clarity_and_coherence",
     "contradiction_check",
-    "expertise_calibration",
     "preference_alignment",
     "helpfulness_and_actionability",
+    "expertise_calibration",
 ]
 
 
