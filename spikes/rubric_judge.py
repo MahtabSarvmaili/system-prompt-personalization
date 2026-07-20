@@ -1,6 +1,6 @@
 """Judge that evaluates RAG answers with a mix of decomposed evidence checks and rubrics.
 
-Five evidence-grounded dimensions (``factual_correctness``, ``completeness``,
+Five evidence-grounded dimensions (``factual_precision``, ``completeness``,
 ``relevance``, ``context_grounding``, ``safety_and_epistemic_honesty``) are scored
 via a claim-decomposition pipeline modelled on RAGAS/ARES/DeepEval rather than a
 single holistic rubric call per dimension:
@@ -68,7 +68,7 @@ class Generator(Protocol):
 
 
 DIMENSION_WEIGHTS: dict[str, float] = {
-    "factual_correctness": 0.15,
+    "factual_precision": 0.15,
     "completeness": 0.13,
     "relevance": 0.11,
     "context_grounding": 0.14,
@@ -99,7 +99,7 @@ _FIELD_ORDER: list[tuple[str, str]] = [
 # ``levels``, ``guidance``, or ``fields`` because they are never rendered into a rubric
 # prompt; see ``score_decomposed_dimensions`` for how each is actually computed.
 _DECOMPOSED_DIMENSIONS: frozenset[str] = frozenset({
-    "factual_correctness",
+    "factual_precision",
     "completeness",
     "relevance",
     "context_grounding",
@@ -107,8 +107,8 @@ _DECOMPOSED_DIMENSIONS: frozenset[str] = frozenset({
 })
 
 _DIMENSIONS: dict[str, dict[str, Any]] = {
-    "factual_correctness": {
-        "label": "Factual Correctness",
+    "factual_precision": {
+        "label": "Factual Precision",
         "nullable": False,
     },
     "completeness": {
@@ -424,7 +424,7 @@ def score_one_dimension(
 # Stage B: verify every candidate claim against the retrieved context and the
 #          reference facts, and check reference-fact coverage, in one batched call.
 # Stage C: deterministically aggregate the verdicts into each dimension's score
-#          (see score_context_grounding / score_factual_correctness / score_relevance
+#          (see score_context_grounding / score_factual_precision / score_relevance
 #          / score_completeness / score_safety_and_epistemic_honesty below).
 # ---------------------------------------------------------------------------
 
@@ -731,7 +731,7 @@ def score_context_grounding(claim_verdicts: list[dict[str, Any]]) -> dict[str, A
     }
 
 
-def score_factual_correctness(claim_verdicts: list[dict[str, Any]], *, have_reference: bool) -> dict[str, Any]:
+def score_factual_precision(claim_verdicts: list[dict[str, Any]], *, have_reference: bool) -> dict[str, Any]:
     """Precision of candidate claims against the reference facts (falls back to context).
 
     When no reference facts are available, correctness is judged against the
@@ -998,7 +998,7 @@ def _score_decomposed_dimensions_with_details(
 
     results = {
         "context_grounding": score_context_grounding(claim_verdicts),
-        "factual_correctness": score_factual_correctness(claim_verdicts, have_reference=bool(reference_facts)),
+        "factual_precision": score_factual_precision(claim_verdicts, have_reference=bool(reference_facts)),
         "relevance": score_relevance(claim_verdicts),
         "completeness": score_completeness(
             candidate_answer,
@@ -1419,7 +1419,7 @@ def rubric_judge_answers(
 
 
 def _primary_reason(dimension_scores: dict[str, dict[str, Any]]) -> str:
-    """Return the factual_correctness reasoning as the canonical one-line reason."""
-    entry = dimension_scores.get("factual_correctness", {})
+    """Return the factual_precision reasoning as the canonical one-line reason."""
+    entry = dimension_scores.get("factual_precision", {})
     reason = entry.get("reasoning", "").strip()
     return reason or "No reasoning provided."
