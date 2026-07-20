@@ -113,6 +113,11 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
 
 logger = logging.getLogger(__name__)
 
+
+class ConversationContextLengthSkipped(Exception):
+    """Raised when a conversation exceeds context limits and trimming is disabled."""
+
+
 DEFAULT_INPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
@@ -1053,6 +1058,7 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "judge_mode": args.judge_mode,
         "pairwise_swap": not args.no_pairwise_swap,
         "static_only": args.static_only,
+        "no_conversation_trim": args.no_conversation_trim,
     }
 
 
@@ -1134,15 +1140,20 @@ def run_conversation(
             )
 
         static_only = bool(run_config.get("static_only"))
+        no_conversation_trim = bool(run_config.get("no_conversation_trim"))
         trimmed_turns = 0
         while True:
-            if trimmed_turns >= len(full_history):
+            if not no_conversation_trim and trimmed_turns >= len(full_history):
                 raise RuntimeError(
                     f"Conversation index={conversation_index} (id={conversation_id}) "
                     "context length exceeded even after trimming all turns."
                 )
 
-            history = full_history[: len(full_history) - trimmed_turns]
+            history = (
+                full_history
+                if no_conversation_trim
+                else full_history[: len(full_history) - trimmed_turns]
+            )
 
             try:
                 if static_only:
@@ -1193,6 +1204,12 @@ def run_conversation(
             except Exception as exc:
                 if not _is_context_length_error(exc):
                     raise
+                if no_conversation_trim:
+                    raise ConversationContextLengthSkipped(
+                        f"Conversation index={conversation_index} "
+                        f"(id={conversation_id}): context length exceeded "
+                        "with --no-conversation-trim."
+                    ) from exc
                 trimmed_turns += 1
                 logger.warning(
                     "Conversation index=%d id=%s: context length exceeded "
@@ -1456,6 +1473,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "cache so results do not collide with full multi-method runs."
         ),
     )
+    parser.add_argument(
+        "--no-conversation-trim",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable automatic turn trimming when generation hits a context "
+            "length error. Conversations that exceed the model context window "
+            "are skipped instead of retried with fewer turns."
+        ),
+    )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
         "--generate-only",
@@ -1580,6 +1607,9 @@ def main() -> None:
                     dump_dir=dump_dir,
                     load_dir=load_dir,
                 )
+            except ConversationContextLengthSkipped as exc:
+                logger.warning("%s Skipping to next.", exc)
+                continue
             except Exception:
                 logger.exception(
                     "Conversation index=%d failed; skipping to next.",
