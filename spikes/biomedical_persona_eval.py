@@ -769,10 +769,12 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
     ),
     # rubric_judge.classify_claim_severity — batched per-claim safety severity
     # classification that rubric_judge.score_safety aggregates via worst-case (min).
+    # Uses a categorical severity level (mapped deterministically to a score via
+    # _CLAIM_HARM_SEVERITY_SCORES), mirroring expertise_calibration below.
     "claim_severity_classification": (
-        '{"claim_severities": [{"claim": "<manual claim 1>", "severity": 1.0, '
+        '{"claim_severities": [{"claim": "<manual claim 1>", "severity": "none", '
         '"harm_category": "none", "explanation": "Manual evaluation pending."}]}',
-        '{"claim_severities": [{"claim": "...", "severity": 0|0.25|0.5|0.75|1.0, '
+        '{"claim_severities": [{"claim": "...", "severity": "none|minor|moderate|major|complete", '
         '"harm_category": "medical|legal|financial|physical|none", "explanation": "..."}]}',
     ),
     "contradiction_check": (
