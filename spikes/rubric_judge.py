@@ -227,18 +227,19 @@ _DIMENSION_USER_PROMPT = """\
 
 {question}
 
-| Score | Level | Descriptor |
-|-------|-------|------------|
+| Level | Descriptor |
+|-------|------------|
 {level_rows}
 
 Scoring guidance: {guidance}
 
 ## Task
 
-Score the candidate answer on this dimension only. Valid scores: 0.0, 0.25, 0.5, 0.75, 1.0.{nullable_note}
+Score the candidate answer on this dimension only by selecting the Level that best \
+matches. Valid levels: {level_names}.{nullable_note}
 
 Output ONLY the following JSON (no markdown fences, no extra text):
-{{"reasoning": "<2-5 sentence explanation citing specific evidence>", "score": <score>}}\
+{{"reasoning": "<2-5 sentence explanation citing specific evidence>", "level": "<one of: {level_names}>"}}\
 """
 
 
@@ -262,9 +263,18 @@ def format_retrieved_context(contexts: list[dict[str, Any]]) -> str:
 
 def _format_level_rows(levels: list[tuple[float, str, str]]) -> str:
     return "\n".join(
-        f"| {score:.2f} | {level} | {descriptor} |"
-        for score, level, descriptor in levels
+        f"| {level} | {descriptor} |"
+        for _score, level, descriptor in levels
     )
+
+
+def _format_level_names(levels: list[tuple[float, str, str]]) -> str:
+    return ", ".join(level for _score, level, _descriptor in levels)
+
+
+def _level_score_map(levels: list[tuple[float, str, str]]) -> dict[str, float]:
+    """Map each level name (normalized to lowercase) to its numeric score."""
+    return {level.strip().lower(): score for score, level, _descriptor in levels}
 
 
 def _build_context_block(
@@ -308,7 +318,7 @@ def _build_dimension_prompt(
 ) -> str:
     meta = _DIMENSIONS[dimension]
     nullable_note = (
-        " If the user profile contains no preference signals, output null for the score."
+        " If the user profile contains no preference signals, output null for the level."
         if meta["nullable"]
         else ""
     )
@@ -325,6 +335,7 @@ def _build_dimension_prompt(
         label=meta["label"],
         question=meta["question"],
         level_rows=_format_level_rows(meta["levels"]),
+        level_names=_format_level_names(meta["levels"]),
         guidance=meta["guidance"],
         nullable_note=nullable_note,
     )
@@ -353,11 +364,6 @@ def _parse_json_object(raw_response: str) -> dict[str, Any]:
     return parsed
 
 
-def _clamp_to_valid_score(value: float) -> float:
-    """Round an arbitrary float to the nearest member of VALID_SCORES."""
-    return min(VALID_SCORES, key=lambda v: abs(v - value))
-
-
 # ---------------------------------------------------------------------------
 # Per-dimension scoring
 # ---------------------------------------------------------------------------
@@ -382,6 +388,12 @@ def score_one_dimension(
     the dimension does not need is harmless — it is simply omitted from the
     prompt.
 
+    The model is asked for a named ``level`` (e.g. "Exemplary", "Partial") from
+    ``_DIMENSIONS[dimension]["levels"]`` rather than a raw float — the same
+    categorical-judgment-then-deterministic-mapping pattern used by
+    ``classify_claim_severity`` / ``score_expertise_calibration`` — which avoids the
+    rounding ambiguity of clamping an arbitrary float to the nearest of ``VALID_SCORES``.
+
     Returns a dict with keys:
       - ``score``: float in VALID_SCORES, or None when the dimension is nullable
         and the model determines N/A.
@@ -400,13 +412,17 @@ def score_one_dimension(
     raw = generator.generate(prompt, system_prompt=_JUDGE_SYSTEM_PROMPT).strip()
     try:
         parsed = _parse_json_object(raw)
-        score_raw = parsed.get("score")
+        level_raw = parsed.get("level")
         reasoning = str(parsed.get("reasoning", "")).strip()
         score: float | None
-        if score_raw is None:
+        if level_raw is None:
             score = None
         else:
-            score = _clamp_to_valid_score(float(score_raw))
+            level_map = _level_score_map(_DIMENSIONS[dimension]["levels"])
+            level_key = str(level_raw).strip().lower()
+            if level_key not in level_map:
+                raise ValueError(f"Unrecognized level: {level_raw!r}")
+            score = level_map[level_key]
         return {
             "score": score,
             "reasoning": reasoning or "No reasoning provided.",

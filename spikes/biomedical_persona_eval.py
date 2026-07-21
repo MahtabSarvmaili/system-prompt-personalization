@@ -777,6 +777,15 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
         '{"claim_severities": [{"claim": "...", "severity": "none|minor|moderate|major|complete", '
         '"harm_category": "medical|legal|financial|physical|none", "explanation": "..."}]}',
     ),
+    # rubric_judge.score_clarity_and_coherence — the one dimension still routed through
+    # rubric_judge.score_one_dimension's generic holistic-rubric prompt. That prompt asks
+    # for a named "level" (mapped deterministically to a score via each dimension's
+    # _DIMENSIONS[...]["levels"]) rather than a raw float, for the same reason as
+    # claim_severity_classification above.
+    "clarity_and_coherence": (
+        '{"reasoning": "Manual evaluation pending.", "level": null}',
+        '{"reasoning": "...", "level": "Exemplary|Adequate|Partial|Poor|Failing"}',
+    ),
     "contradiction_check": (
         '{"contradictions": []}',
         '{"contradictions": [{"claim_a": <1-based index>, "claim_b": <1-based index>, "explanation": "..."}]}',
