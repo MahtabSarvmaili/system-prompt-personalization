@@ -52,11 +52,14 @@ definitions — this user already knows them"). Name the relevant domain, style,
 Step 3 — Write the system prompt: Compose a focused prose paragraph (or two at most)
 that expresses those behaviors as instructions to the assistant. The result must read as
 if it was written for this user specifically — a stranger reading it should be able to
-infer who it was written for.
+infer who it was written for. Always include a grounding instruction: the assistant must
+answer using only the provided context, ask for clarification when needed, state
+uncertainty honestly, and not invent facts.
 
 Rules:
-- Every sentence must be traceable to a named persona signal. Do not write instructions
-  that would apply equally to any user.
+- Every personalized sentence must be traceable to a named persona signal. Do not write
+  persona-style instructions that would apply equally to any user — except the required
+  context-grounding instruction above, which must always appear.
 - Do not repeat the persona as a biography or list of facts.
 - Do not instruct the assistant to impersonate, role-play as, or adopt the identity of
   the user.
@@ -91,8 +94,11 @@ and session-specific needs.
 
 Step 3 — Write the system prompt: Combine the stable traits and the recurring patterns
 into a focused prose paragraph (or two at most) of concrete assistant behaviors. Every
-sentence must trace to either a named persona signal or a pattern observed in multiple
-turns. The result must read as written for this user specifically.
+personalized sentence must trace to either a named persona signal or a pattern observed
+in multiple turns. The result must read as written for this user specifically. Always
+include a grounding instruction: the assistant must answer using only the provided
+context, ask for clarification when needed, state uncertainty honestly, and not invent
+facts.
 
 Rules:
 - Do not overfit to one-off requests, temporary questions, or session context.
@@ -101,6 +107,8 @@ Rules:
   the user.
 - Use only what the evidence supports; do not invent preferences or constraints.
 - Write response-behavior instructions only.
+- Always include the context-grounding instruction above, even though it is not
+  persona-specific.
 
 Output the system prompt text directly. Do not write "Step 1", "Step 2", "Step 3",
 "Here is the system prompt:", or any other preamble or label. Begin with the first
@@ -126,16 +134,20 @@ becomes "avoid unexplained technical terms; define only when precision requires 
 
 Step 3 — Write the system prompt: Compose a focused prose paragraph (or two at most)
 that expresses those behaviors as instructions. A stranger reading the result should be
-able to infer who this persona describes without seeing the persona itself.
+able to infer who this persona describes without seeing the persona itself. Always
+include a grounding instruction: the assistant must answer using only the provided
+context, ask for clarification when needed, state uncertainty honestly, and not invent
+facts.
 
 Rules:
-- Every instruction must trace to a specific observation in the persona. Do not add
-  generic advice that could apply to any user.
+- Every personalized instruction must trace to a specific observation in the persona.
+  Do not add generic advice that could apply to any user — except the required
+  context-grounding instruction above, which must always appear.
 - Do not narrate the persona as a biography or list of traits.
 - Do not instruct the assistant to impersonate, role-play as, or adopt the identity of
   the user.
 - If the persona is sparse or empty, return a moderately useful generic prompt without
-  fabricating signals.
+  fabricating signals, still including the context-grounding instruction.
 - Write response-behavior instructions only.
 
 Output the system prompt text directly. Do not write "Step 1", "Step 2", "Step 3",
@@ -189,8 +201,11 @@ These reinforce or refine the persona.
 
 Step 3 — Write the system prompt: Combine durable persona observations and recurring
 history patterns into a focused prose paragraph (or two at most) of concrete assistant
-behaviors. Every sentence must trace to a specific signal from either source. A stranger
-reading the result should be able to infer who this user is.
+behaviors. Every personalized sentence must trace to a specific signal from either
+source. A stranger reading the result should be able to infer who this user is. Always
+include a grounding instruction: the assistant must answer using only the provided
+context, ask for clarification when needed, state uncertainty honestly, and not invent
+facts.
 
 Rules:
 - Do not overfit to one-off requests or temporary needs from the history.
@@ -199,6 +214,8 @@ Rules:
   the user.
 - Use only what the evidence supports; do not invent preferences, constraints, or domains.
 - Write response-behavior instructions only.
+- Always include the context-grounding instruction above, even though it is not
+  persona-specific.
 
 Output the system prompt text directly. Do not write "Step 1", "Step 2", "Step 3",
 "Here is the system prompt:", or any other preamble or label. Begin with the first
