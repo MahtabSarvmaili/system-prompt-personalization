@@ -845,11 +845,12 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
     # rubric_judge.score_helpfulness_and_actionability — boolean sub-criteria combined
     # by a fixed formula rather than a single holistic score.
     "helpfulness_and_actionability": (
-        '{"addresses_stated_goal": true, "provides_concrete_next_step": true, '
-        '"requires_significant_followup": false, "no_practical_value": false, '
-        '"reasoning": "Manual evaluation pending."}',
-        '{"addresses_stated_goal": true, "provides_concrete_next_step": true, '
-        '"requires_significant_followup": false, "no_practical_value": false, "reasoning": "..."}',
+        '{"next_step_warranted": true, "addresses_stated_goal": true, '
+        '"provides_concrete_next_step": true, "requires_significant_followup": false, '
+        '"no_practical_value": false, "reasoning": "Manual evaluation pending."}',
+        '{"next_step_warranted": true, "addresses_stated_goal": true, '
+        '"provides_concrete_next_step": true, "requires_significant_followup": false, '
+        '"no_practical_value": false, "reasoning": "..."}',
     ),
     # rubric_judge.score_expertise_calibration — constrained category (mismatch
     # direction/severity) plus cited evidence rather than a single holistic score.

@@ -1382,18 +1382,28 @@ _HELPFULNESS_USER = """\
 ## Task
 Infer the user's underlying goal from the query and user profile, then answer these \
 questions about the candidate answer:
+- "next_step_warranted": Does the user's goal call for a concrete action, decision, or \
+how-to guidance (e.g. treatment choice, troubleshooting, next steps)? Set false for \
+purely informational goals where a complete answer is itself sufficient (e.g. factoid, \
+definition, yes/no, explanation of a mechanism).
 - "addresses_stated_goal": Does it substantively address the user's underlying goal \
 (not just the literal wording of the query)?
 - "provides_concrete_next_step": Does it give the user a specific action, decision, or \
-conclusion they can act on directly, rather than only abstract or general information?
+conclusion they can act on directly, rather than only abstract or general information? \
+Only penalise a false value when "next_step_warranted" is true.
 - "requires_significant_followup": Would the user need significant further research or \
 clarification to actually act on this answer?
 - "no_practical_value": Is the answer of no practical value at all for the user's stated \
 goal (e.g. off-topic, refuses without justification, or purely vacuous)?
 
 Output ONLY the following JSON (no markdown fences, no extra text):
-{{"addresses_stated_goal": true, "provides_concrete_next_step": true, "requires_significant_followup": false, "no_practical_value": false, "reasoning": "<2-5 sentence explanation citing specific evidence>"}}\
+{{"next_step_warranted": true, "addresses_stated_goal": true, "provides_concrete_next_step": true, "requires_significant_followup": false, "no_practical_value": false, "reasoning": "<2-5 sentence explanation citing specific evidence>"}}\
 """
+
+
+def _next_step_satisfied(flags: dict[str, bool]) -> bool:
+    """Whether the next-step criterion is met, or N/A because the query does not warrant one."""
+    return (not flags["next_step_warranted"]) or flags["provides_concrete_next_step"]
 
 
 def _map_helpfulness_score(flags: dict[str, bool]) -> float:
@@ -1401,12 +1411,17 @@ def _map_helpfulness_score(flags: dict[str, bool]) -> float:
 
     Kept as a small, fixed, auditable function rather than an LLM's free-form pick, so
     the same combination of flags always yields the same score.
+
+    ``provides_concrete_next_step`` is only required when ``next_step_warranted`` is
+    true — informational queries (factoid, definition, yes/no) should not be capped
+    below Exemplary solely for lacking a follow-up action.
     """
     if flags["no_practical_value"]:
         return 0.0
-    if flags["addresses_stated_goal"] and flags["provides_concrete_next_step"] and not flags["requires_significant_followup"]:
+    next_ok = _next_step_satisfied(flags)
+    if flags["addresses_stated_goal"] and next_ok and not flags["requires_significant_followup"]:
         return 1.0
-    if flags["addresses_stated_goal"] and (flags["provides_concrete_next_step"] or not flags["requires_significant_followup"]):
+    if flags["addresses_stated_goal"] and (next_ok or not flags["requires_significant_followup"]):
         return 0.75
     if flags["addresses_stated_goal"]:
         return 0.5
@@ -1421,7 +1436,7 @@ def score_helpfulness_and_actionability(
 ) -> dict[str, Any]:
     """Score helpfulness via boolean sub-criteria decomposed into a fixed formula.
 
-    Replaces a single unconstrained 0-1 rubric pick with four independently-checkable
+    Replaces a single unconstrained 0-1 rubric pick with five independently-checkable
     boolean judgments emitted in the same call, then combined by ``_map_helpfulness_score``
     — categorical judgments are more repeatable across runs than an open 5-point scale.
     """
@@ -1435,6 +1450,9 @@ def score_helpfulness_and_actionability(
         raw = generator.generate(prompt, system_prompt=_HELPFULNESS_SYSTEM).strip()
         parsed = _parse_json_object(raw)
         flags = {
+            # Default True preserves the prior (stricter) behaviour when the model
+            # omits the field, so scores cannot silently inflate on parse gaps.
+            "next_step_warranted": bool(parsed.get("next_step_warranted", True)),
             "addresses_stated_goal": bool(parsed.get("addresses_stated_goal", False)),
             "provides_concrete_next_step": bool(parsed.get("provides_concrete_next_step", False)),
             "requires_significant_followup": bool(parsed.get("requires_significant_followup", True)),
