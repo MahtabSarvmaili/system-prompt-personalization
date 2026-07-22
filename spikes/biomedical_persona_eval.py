@@ -50,6 +50,10 @@ Examples:
     # Static baseline only (skip misleading + all personalized methods):
     PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
         --static-only
+
+    # Only run conversations with exactly 4 QA turns, capped at 5 of them:
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --num-turns 4 --num-conversations 5
 """
 
 from __future__ import annotations
@@ -198,6 +202,48 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, Any]]:
             })
             query = ""
     return history
+
+
+def select_conversations_by_turn_count(
+    conversations: list[dict[str, Any]],
+    num_turns: int,
+    num_conversations: int | None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Return (index, conversation) pairs with exactly *num_turns* QA turns.
+
+    "Turns" here means extracted QA pairs (``len(to_extractor_history(conv))``),
+    not raw entries in the conversation's ``turns`` list. Matches are taken in
+    dataset order; when *num_conversations* is set, only the first that many
+    matches are returned. If fewer matches exist than requested, a warning is
+    logged and all available matches are returned instead of raising.
+    """
+    if not conversations:
+        raise ValueError("No conversations found in the input file.")
+
+    matches = [
+        (i, conv)
+        for i, conv in enumerate(conversations)
+        if len(to_extractor_history(conv)) == num_turns
+    ]
+
+    if not matches:
+        raise ValueError(
+            f"No conversations with --num-turns {num_turns} were found in the input file."
+        )
+
+    if num_conversations is not None:
+        if num_conversations > len(matches):
+            logger.warning(
+                "--num-conversations %d exceeds the %d conversation(s) with "
+                "--num-turns %d; proceeding with all %d available.",
+                num_conversations,
+                len(matches),
+                num_turns,
+                len(matches),
+            )
+        matches = matches[:num_conversations]
+
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1485,31 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--num-turns",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Only run conversations with exactly N extracted QA turns (i.e. "
+            "len(to_extractor_history(conversation)) == N). When set, this "
+            "replaces --conversation-start/--conversation-end-based selection "
+            "and cannot be combined with --conversation-end. Combine with "
+            "--num-conversations to cap how many matching conversations run."
+        ),
+    )
+    parser.add_argument(
+        "--num-conversations",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Limit the number of conversations to run to the first N (in "
+            "dataset order). Most useful with --num-turns. If N exceeds the "
+            "number of available/matching conversations, a warning is printed "
+            "and all available conversations are run instead."
+        ),
+    )
+    parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
         help=(
@@ -1589,12 +1660,27 @@ def main() -> None:
     dump_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.dump_judge_queries else None
     load_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.load_judge_responses else None
 
+    if args.num_turns is not None and args.conversation_end is not None:
+        raise SystemExit(
+            "--num-turns cannot be combined with --conversation-end; "
+            "--num-turns selects conversations by QA-turn count instead of "
+            "by index range."
+        )
+    if args.num_conversations is not None and args.num_turns is None:
+        raise SystemExit("--num-conversations requires --num-turns to be set.")
+
     run_config = _build_run_config(args)
     mode = run_config["mode"]
-    multi_conversation = args.conversation_end is not None
 
     conversations = load_conversations(DEFAULT_INPUT)
-    selected = select_conversations(conversations, args.conversation_start, args.conversation_end)
+    if args.num_turns is not None:
+        selected = select_conversations_by_turn_count(
+            conversations, args.num_turns, args.num_conversations
+        )
+        multi_conversation = len(selected) > 1
+    else:
+        selected = select_conversations(conversations, args.conversation_start, args.conversation_end)
+        multi_conversation = args.conversation_end is not None
 
     generator: VllmGenerator | None = None
     if mode != "evaluate_only":
