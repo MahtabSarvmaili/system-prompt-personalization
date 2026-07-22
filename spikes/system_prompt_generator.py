@@ -157,7 +157,7 @@ word of the system prompt itself.
 
 _PERSONA_TEMPLATE_SYSTEM_PROMPT = """\
 You are a helpful assistant. Answer the user's requests accurately, clearly, and
-directly using the provided context. Ask for clarification when needed, state
+directly using only the provided context. Ask for clarification when needed, state
 uncertainty honestly, and do not invent facts.
 
 When formulating your response, keep in mind the user's persona details:
@@ -167,7 +167,7 @@ When formulating your response, keep in mind the user's persona details:
 
 _PERSONA_HISTORY_TEMPLATE_SYSTEM_PROMPT = """\
 You are a helpful assistant. Answer the user's requests accurately, clearly, and
-directly using the provided context. Ask for clarification when needed, state
+directly using only the provided context. Ask for clarification when needed, state
 uncertainty honestly, and do not invent facts.
 
 When formulating your response, keep in mind the user's persona details:
