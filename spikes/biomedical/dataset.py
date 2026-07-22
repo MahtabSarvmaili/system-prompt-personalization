@@ -178,23 +178,25 @@ def load_bioasq_questions(data_dir: Path | str | None = None) -> list[dict[str, 
 
 
 def load_bioasq_sample(
-    n: int,
+    n: int | None = None,
     *,
     seed: int = 42,
     data_dir: Path | str | None = None,
     allowed_types: frozenset[str] | None = _DEFAULT_ALLOWED_TYPES,
     exclude_ids: frozenset[str] | None = None,
 ) -> list[BioASQRecord]:
-    """Load a reproducible sample of ``n`` BioASQ records from local JSON files.
+    """Load a reproducible sample of BioASQ records from local JSON files.
 
     Applies the following transformations in order:
     1. Optionally filter to ``allowed_types`` (default: factoid and list).
     2. Deduplicate on the question body (case-insensitive).
     3. Optionally remove records whose ``id`` is in ``exclude_ids``.
-    4. Shuffle with ``seed`` and take the first ``n`` records.
+    4. Shuffle with ``seed`` and take the first ``n`` records (or all when
+       ``n`` is ``None``).
 
     Args:
-        n: Number of records to return.
+        n: Number of records to return. Pass ``None`` to return the full
+            shuffled pool after filtering.
         seed: Random seed for reproducible sampling.
         data_dir: Directory containing BioASQ golden JSON files.
         allowed_types: Question types to include. Pass ``None`` to include all types.
@@ -202,7 +204,8 @@ def load_bioasq_sample(
             record is excluded, returns an empty list instead of raising.
 
     Returns:
-        A list of at most ``n`` ``BioASQRecord`` instances.
+        A list of at most ``n`` ``BioASQRecord`` instances (or the full pool
+        when ``n`` is ``None``).
 
     Raises:
         FileNotFoundError: If ``data_dir`` is missing or contains no JSON files.
@@ -243,7 +246,7 @@ def load_bioasq_sample(
 
     rng = random.Random(seed)
     rng.shuffle(deduped)
-    selected = deduped[:n]
+    selected = deduped if n is None else deduped[:n]
 
     records: list[BioASQRecord] = []
     for row in selected:
@@ -403,21 +406,23 @@ def load_mashqa_questions(data_dir: Path | str | None = None) -> list[dict[str, 
 
 
 def load_mashqa_sample(
-    n: int,
+    n: int | None = None,
     *,
     seed: int = 42,
     data_dir: Path | str | None = None,
     exclude_ids: frozenset[str] | None = None,
 ) -> list[MashQARecord]:
-    """Load a reproducible sample of ``n`` MASH-QA records, one per article.
+    """Load a reproducible sample of MASH-QA records, one per article.
 
     Applies the following transformations in order:
     1. Deduplicate on the question body (case-insensitive).
     2. Optionally remove records whose ``id`` is in ``exclude_ids``.
-    3. Shuffle with ``seed`` and take the first ``n`` records.
+    3. Shuffle with ``seed`` and take the first ``n`` records (or all when
+       ``n`` is ``None``).
 
     Args:
-        n: Number of records to return.
+        n: Number of records to return. Pass ``None`` to return the full
+            shuffled pool after filtering.
         seed: Random seed for reproducible sampling.
         data_dir: Directory containing MASH-QA JSON files.
         exclude_ids: MASH-QA QA item IDs to omit from the sampling pool.
@@ -425,7 +430,8 @@ def load_mashqa_sample(
             raising.
 
     Returns:
-        A list of at most ``n`` ``MashQARecord`` instances.
+        A list of at most ``n`` ``MashQARecord`` instances (or the full pool
+        when ``n`` is ``None``).
 
     Raises:
         FileNotFoundError: If ``data_dir`` is missing or contains no JSON files.
@@ -454,7 +460,7 @@ def load_mashqa_sample(
 
     rng = random.Random(seed)
     rng.shuffle(deduped)
-    selected = deduped[:n]
+    selected = deduped if n is None else deduped[:n]
 
     return [
         MashQARecord(

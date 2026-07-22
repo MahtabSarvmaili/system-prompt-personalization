@@ -5,6 +5,11 @@ randomly generated medical persona, generates a multi-turn conversation, and
 writes the results to a JSONL file immediately consumable by the step1
 evaluation pipeline.
 
+Pass ``--min-turns`` to require a minimum number of dialogue turns (user–agent
+pairs). Records whose context cannot support that many turns are skipped before
+generation; the sampler continues through the shuffled pool until N conversations
+are written or the pool is exhausted.
+
 Dataset selection
 -----------------
 Use ``--dataset bioasq`` (default) to sample from BioASQ golden JSON files or
@@ -24,7 +29,8 @@ Resuming only happens when the saved configuration fingerprint (seed, record
 count, dataset, source dir, type filter, models, base URLs, and think flags)
 matches the current run; otherwise a fresh run starts and existing outputs are
 backed up.  Pass ``--no-resume`` to force regeneration from the beginning. The
-checkpoint is deleted once a run finishes cleanly.
+checkpoint is deleted once a run finishes cleanly. The fingerprint includes
+``--min-turns``, so changing that value starts a fresh run.
 
 Pass ``--append`` to add new conversations to an existing output file instead of
 replacing it. Existing records are preserved, included in summary metrics, and
@@ -50,6 +56,11 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
         --dataset mashqa \\
         --num-conversations 15
+
+    # Require at least 5 dialogue turns (skip thin-context records):
+    PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
+        --min-turns 5 \\
+        --num-conversations 20
 
     # Append a new batch to an existing dataset instead of replacing it:
     PYTHONPATH=src:. python spikes/biomedical/build_dataset.py \\
@@ -86,7 +97,7 @@ where ``followup_fallback_flag.count > 0``.  Both flags may be used together
 In regeneration mode the dataset type is inferred automatically from each
 ``conversation_id`` prefix (``bioasq-`` or ``mash-qa-``), so the file may
 contain a mix of BioASQ and MASH-QA conversations and both are handled in a
-single run.  ``--dataset``, ``--num-conversations``, and
+single run.  ``--dataset``, ``--num-conversations``, ``--min-turns``, and
 ``--all-question-types`` are silently ignored.  ``--bioasq-dir`` and
 ``--mashqa-dir`` are still used to locate source records.
 
@@ -138,6 +149,7 @@ try:
         build_conversation,
         build_conversation_mashqa,
         mashqa_conversation_quality_ok,
+        preview_dialogue_turn_count,
     )
     from spikes.biomedical.persona import generate_persona
 except ModuleNotFoundError:
@@ -151,6 +163,7 @@ except ModuleNotFoundError:
         build_conversation,
         build_conversation_mashqa,
         mashqa_conversation_quality_ok,
+        preview_dialogue_turn_count,
     )
     from persona import generate_persona  # type: ignore[no-redef]
 
@@ -160,6 +173,7 @@ DEFAULT_LOG_DIR = Path("spikes/biomedical/logs")
 logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_CONVERSATIONS = 15
+DEFAULT_MIN_TURNS = 1
 DEFAULT_SEED = 42
 DEFAULT_OUTPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
@@ -231,14 +245,16 @@ def _run_fingerprint(
 ) -> dict:
     """Return the config identity that two runs must share to resume each other.
 
-    Any field that changes which records are selected (seed, count, dataset,
-    source dir, type filter) or how conversations are generated (models, base
-    URLs, think flags) is included. If any of these differ, resuming would
-    splice together inconsistent data, so a mismatch forces a fresh run.
+    Any field that changes which records are selected (seed, count, min turns,
+    dataset, source dir, type filter) or how conversations are generated
+    (models, base URLs, think flags) is included. If any of these differ,
+    resuming would splice together inconsistent data, so a mismatch forces a
+    fresh run.
     """
     fp: dict = {
         "seed": args.seed,
         "num_conversations": args.num_conversations,
+        "min_turns": int(args.min_turns),
         "dataset": args.dataset,
         "model": args.model,
         "base_url": args.base_url,
@@ -455,6 +471,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_NUM_CONVERSATIONS,
         help=f"Number of conversations to generate (default: {DEFAULT_NUM_CONVERSATIONS}).",
+    )
+    parser.add_argument(
+        "--min-turns",
+        type=int,
+        default=DEFAULT_MIN_TURNS,
+        help=(
+            "Minimum dialogue turns (user–agent pairs) required for a "
+            f"conversation to be kept (default: {DEFAULT_MIN_TURNS}). "
+            "Records whose context cannot support this many turns are skipped "
+            "before generation; sampling continues until --num-conversations "
+            "are written or the pool is exhausted. Ignored in regeneration "
+            "and cleanup modes."
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -1288,6 +1317,9 @@ def _run_regeneration(
 def main() -> None:
     args = build_parser().parse_args()
 
+    if args.min_turns < 1:
+        build_parser().error("--min-turns must be >= 1.")
+
     in_regen_mode = args.regenerate_flagged or args.regenerate_fallback
     in_cleanup_mode = bool(args.cleanup_flagged)
 
@@ -1350,6 +1382,11 @@ def main() -> None:
         if args.all_question_types:
             logger.info(
                 "--all-question-types is ignored in regeneration mode."
+            )
+        if args.min_turns != DEFAULT_MIN_TURNS:
+            logger.info(
+                "--min-turns=%s is ignored in regeneration mode.",
+                args.min_turns,
             )
         _run_regeneration(
             args,
@@ -1433,33 +1470,43 @@ def main() -> None:
         # A fresh run must not inherit a stale checkpoint from a previous config.
         checkpoint_path.unlink(missing_ok=True)
 
+    # Load the full shuffled pool so thin-context skips and generation failures
+    # can be replaced until --num-conversations are written.
     if args.dataset == "bioasq":
         logger.info(
-            "Loading %d BioASQ records (seed=%d, dir=%s, all_types=%s)...",
-            args.num_conversations,
+            "Loading BioASQ candidate pool (seed=%d, dir=%s, all_types=%s, "
+            "target=%d, min_turns=%d)...",
             args.seed,
             args.bioasq_dir,
             args.all_question_types,
+            args.num_conversations,
+            args.min_turns,
         )
         sample_kwargs: dict = {"seed": args.seed, "data_dir": args.bioasq_dir}
         if args.all_question_types:
             sample_kwargs["allowed_types"] = None
         if exclude_source_ids:
             sample_kwargs["exclude_ids"] = exclude_source_ids
-        records = load_bioasq_sample(args.num_conversations, **sample_kwargs)
+        records = load_bioasq_sample(None, **sample_kwargs)
     else:
         logger.info(
-            "Loading %d MASH-QA records (seed=%d, dir=%s)...",
-            args.num_conversations,
+            "Loading MASH-QA candidate pool (seed=%d, dir=%s, target=%d, "
+            "min_turns=%d)...",
             args.seed,
             args.mashqa_dir,
+            args.num_conversations,
+            args.min_turns,
         )
         mashqa_kwargs: dict = {"seed": args.seed, "data_dir": args.mashqa_dir}
         if exclude_source_ids:
             mashqa_kwargs["exclude_ids"] = exclude_source_ids
-        records = load_mashqa_sample(args.num_conversations, **mashqa_kwargs)
+        records = load_mashqa_sample(None, **mashqa_kwargs)
 
-    logger.info("Loaded %d records.", len(records))
+    logger.info(
+        "Loaded %d candidate record(s); will write up to %d conversation(s).",
+        len(records),
+        args.num_conversations,
+    )
     if args.append and len(records) < args.num_conversations:
         logger.warning(
             "Append mode: only %d new record(s) available after excluding "
@@ -1473,7 +1520,7 @@ def main() -> None:
         metrics.accumulate(
             conversation,
             index=replay_index,
-            total=len(records),
+            total=file_offset + args.num_conversations,
             log_warnings=False,
         )
     if resume_state is not None:
@@ -1488,10 +1535,46 @@ def main() -> None:
             written_count,
         )
 
+    skipped_short_count = 0
     with args.output.open(file_mode, encoding="utf-8") as out_fh:
         for i, record in enumerate(records, start=1):
+            if written_count >= args.num_conversations:
+                break
             if i <= start_index:
                 continue
+
+            if args.dataset == "bioasq":
+                source_id = record.bioasq_id
+                record_type = record.question_type
+            else:
+                source_id = record.mashqa_id
+                record_type = "webmd_qa"
+
+            if args.min_turns > 1:
+                dialogue_turns = preview_dialogue_turn_count(
+                    record,
+                    abstract_cache=abstract_cache,
+                )
+                if dialogue_turns < args.min_turns:
+                    skipped_short_count += 1
+                    logger.info(
+                        "[%d written / %d target] Skipping source_id=%s: "
+                        "context supports %d dialogue turn(s), need >= %d.",
+                        written_count,
+                        args.num_conversations,
+                        source_id,
+                        dialogue_turns,
+                        args.min_turns,
+                    )
+                    _save_checkpoint(
+                        checkpoint_path,
+                        fingerprint,
+                        processed_records=i,
+                        written_count=written_count,
+                        rng_state=persona_rng.getstate(),
+                        file_offset=file_offset,
+                    )
+                    continue
 
             question_body = (
                 record.body if args.dataset == "bioasq" else record.question
@@ -1503,14 +1586,11 @@ def main() -> None:
                 validator=validator,
             )
 
-            if args.dataset == "bioasq":
-                source_id = record.bioasq_id
-                record_type = record.question_type
-            else:
-                source_id = record.mashqa_id
-                record_type = "webmd_qa"
             logger.info(
-                "[%d/%d] source_id=%s type=%s persona=%s attempts=%s",
+                "[%d written / %d target | pool %d/%d] source_id=%s type=%s "
+                "persona=%s attempts=%s",
+                written_count,
+                args.num_conversations,
                 i,
                 len(records),
                 source_id,
@@ -1543,9 +1623,10 @@ def main() -> None:
                             )
                             persona_validation_attempts.append(persona_validation)
                             logger.info(
-                                "[%d/%d] mashqa quality retry %d/%d persona=%s",
-                                i,
-                                len(records),
+                                "[%d written / %d target] mashqa quality retry "
+                                "%d/%d persona=%s",
+                                written_count,
+                                args.num_conversations,
                                 mashqa_attempt,
                                 _MASHQA_CONVERSATION_MAX_ATTEMPTS,
                                 persona.slug,
@@ -1564,9 +1645,8 @@ def main() -> None:
                             .get("ratio")
                         )
                         logger.warning(
-                            "MASH-QA conversation %d (%s) exceeded fallback ratio "
+                            "MASH-QA conversation for %s exceeded fallback ratio "
                             "threshold on attempt %d (ratio=%s).",
-                            i,
                             source_id,
                             mashqa_attempt,
                             fallback_ratio,
@@ -1577,7 +1657,11 @@ def main() -> None:
                             persona_validation_attempts
                         )
             except Exception:
-                logger.error("Failed to generate conversation %d; skipping.", i, exc_info=True)
+                logger.error(
+                    "Failed to generate conversation for %s; skipping.",
+                    source_id,
+                    exc_info=True,
+                )
                 # Record i is permanently consumed: the RNG has advanced past its
                 # persona generation, so mark it processed to avoid re-running it.
                 _save_checkpoint(
@@ -1599,8 +1683,8 @@ def main() -> None:
 
             metrics.accumulate(
                 conversation,
-                index=i,
-                total=len(records),
+                index=file_offset + written_count,
+                total=file_offset + args.num_conversations,
                 log_warnings=True,
             )
 
@@ -1634,11 +1718,20 @@ def main() -> None:
     # configuration starts fresh instead of resuming a completed dataset.
     checkpoint_path.unlink(missing_ok=True)
 
-    if args.append and written_count < args.num_conversations:
+    if written_count < args.num_conversations:
         logger.warning(
-            "Append mode: wrote %d new conversation(s), fewer than the requested %d.",
+            "Wrote %d new conversation(s), fewer than the requested %d "
+            "(skipped %d for insufficient context turns; pool may be exhausted).",
             written_count,
             args.num_conversations,
+            skipped_short_count,
+        )
+    elif skipped_short_count:
+        logger.info(
+            "Skipped %d candidate(s) whose context could not support "
+            "--min-turns=%d.",
+            skipped_short_count,
+            args.min_turns,
         )
 
     logger.info(

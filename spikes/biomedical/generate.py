@@ -1984,3 +1984,38 @@ def mashqa_conversation_quality_ok(
     fallback_count = int(fallback_meta.get("count", 0) or 0)
     ratio = fallback_count / effective_n
     return ratio <= max_fallback_ratio
+
+
+def preview_dialogue_turn_count(
+    record: BioASQRecord | MashQARecord,
+    *,
+    abstract_cache: dict[str, dict[str, str]] | None = None,
+) -> int:
+    """Return expected dialogue-turn count (1 + follow-ups) without generating.
+
+    A dialogue turn is one user–agent pair. Turn 1 is the initial Q&A; each
+    follow-up adds one more. The count matches what ``build_conversation`` /
+    ``build_conversation_mashqa`` would set via ``followup_effective_n``.
+
+    For BioASQ this may fetch PubMed abstracts (populating *abstract_cache*
+    when provided) so the preview matches the contexts used at generation time.
+    """
+    if isinstance(record, MashQARecord):
+        contexts = record.to_contexts()
+        section_count = _count_article_sections(record.context)
+        target_n = _target_followup_count_for_article(
+            len(record.context),
+            section_count=section_count,
+        )
+        effective_n = _effective_followup_count(contexts, target_n)
+        return 1 + effective_n
+
+    snippet_contexts = record.to_contexts()
+    followup_contexts, _ = _followup_contexts_for_record(
+        record,
+        snippet_contexts,
+        abstract_cache=abstract_cache,
+    )
+    target_n = _target_followup_count(followup_contexts)
+    effective_n = _effective_followup_count(followup_contexts, target_n)
+    return 1 + effective_n
