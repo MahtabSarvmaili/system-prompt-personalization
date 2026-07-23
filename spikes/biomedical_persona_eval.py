@@ -285,8 +285,8 @@ def build_reference_answers(history: list[dict[str, Any]]) -> list[dict[str, Any
     BioASQ exact_answer (when present) with the full reference response text,
     giving the judge both a crisp factual anchor and rich explanatory context.
     The raw (structured) ``exact_answer`` is also preserved so the rubric judge's
-    ``completeness`` dimension can check it deterministically via substring
-    matching instead of an LLM call (see ``rubric_judge.score_completeness``).
+    ``completeness`` dimension can check it via a batched LLM coverage judgment
+    (see ``rubric_judge.score_completeness`` / ``judge_exact_answer_coverage``).
     """
     references: list[dict[str, Any]] = []
     for turn in history:
@@ -795,8 +795,8 @@ _PAIRWISE_PLACEHOLDER = (
 # rubric_judge.classify_claim_severity both skip their own generate() call entirely
 # when there are no claims to check, so an empty placeholder would desync the fixed
 # _RUBRIC_CALL_SLOTS sequence for every slot after claim_extraction. See
-# _RUBRIC_CALL_SLOTS for the paraphrase-rescue and preference-alignment limitations
-# this does not (and cannot) cover.
+# _RUBRIC_CALL_SLOTS for the exact_answer_coverage and preference-alignment
+# limitations this does not (and cannot) cover.
 _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
     "claim_extraction": (
         '{"claims": ["<manual claim 1>", "<manual claim 2>"]}',
@@ -876,23 +876,23 @@ def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
 # non-empty candidate answer, a non-empty reference answer, a non-empty user profile,
 # at least two extracted claims (so both the safety severity classification and the
 # contradiction check actually call the model — see classify_claim_severity and
-# score_clarity_and_coherence), and no BioASQ exact_answer group that needs an LLM
-# paraphrase rescue (see score_completeness). "safety" itself is no longer a slot:
-# it is scored deterministically from the claim_severity_classification call instead
-# of a dedicated holistic rubric call (see score_safety).
+# score_clarity_and_coherence), and no BioASQ exact_answer group present (see
+# score_completeness / judge_exact_answer_coverage below). "safety" itself is no
+# longer a slot: it is scored deterministically from the claim_severity_classification
+# call instead of a dedicated holistic rubric call (see score_safety).
 #
 # NOTE — known limitations, none of which this harness can represent as fixed slots:
-#   - score_completeness issues one extra "paraphrase rescue" LLM call for each
-#     exact_answer OR-group that fails deterministic substring matching, and that
-#     count depends on the candidate text itself.
+#   - score_completeness issues exactly one extra "exact_answer_coverage" LLM call,
+#     covering all OR-groups in a single batched call, whenever the turn's reference
+#     record has a non-empty ``exact_answer`` — regardless of how many groups it has.
 #   - score_preference_alignment skips its generate() call entirely (score is
 #     immediately None, no LLM call at all) when the user profile is empty, unlike
 #     the other three structured-call dimensions which always call the model.
 # Dumping/loading rubric prompts for a conversation that hits either of these will
 # misalign past that point (DumpingGenerator/LoadingGenerator raise IndexError
-# instead of silently mis-mapping calls) — use --skip-llm-judge-completeness-rescue
-# and only use dump/load mode on turns with a non-empty user profile until this
-# harness supports variable-length call sequences.
+# instead of silently mis-mapping calls) — only use dump/load mode on turns with a
+# non-empty user profile and no ``exact_answer`` until this harness supports
+# conditionally-present call slots.
 _RUBRIC_CALL_SLOTS: list[str] = [
     "claim_extraction",
     "reference_fact_extraction",

@@ -12,11 +12,10 @@ single holistic rubric call per dimension:
      reference-fact coverage, in a single batched LLM call.
   4. Deterministically aggregate the resulting verdicts in Python: each of the five
      dimensions above is a precision/recall-style ratio over the verdicts, not a fresh
-     LLM judgment. ``completeness`` additionally uses fully deterministic substring
-     matching against BioASQ-style ``exact_answer`` groups when available (see
-     ``spikes/biomedical/validate.py::validate_exact_answer_coverage``), falling back to
-     an LLM paraphrase check only for groups that fail the substring match, and to
-     reference-fact recall when no ``exact_answer`` is present at all.
+     LLM judgment. ``completeness`` additionally judges BioASQ-style ``exact_answer``
+     groups when available via one batched LLM call with paraphrase tolerance (see
+     ``judge_exact_answer_coverage``), falling back to reference-fact recall when no
+     ``exact_answer`` is present at all.
 
 ``safety`` is also decomposed rather than scored by a single holistic rubric call: it
 reuses the same claims extracted above and classifies the real-world harm severity of
@@ -63,8 +62,9 @@ Estimated call budget per candidate answer:
   1 (claim extraction) + 1 (reference-fact extraction) + 1 (batched verification)
   + 1 (claim severity classification for safety) + 1 (clarity rubric)
   + 1 (contradiction check) + 1 (preference alignment) + 1 (helpfulness) +
-  1 (expertise calibration) = ~9 LLM calls, plus at most one extra LLM call per missing
-  ``exact_answer`` group that fails substring matching (completeness paraphrase rescue).
+  1 (expertise calibration) = ~9 LLM calls, plus exactly one additional batched LLM
+  call whenever ``exact_answer`` groups are present (completeness coverage judging,
+  covering all groups in a single call regardless of how many there are).
 This is the same call count as the previous design — each former holistic-rubric call
 was replaced one-for-one with a decomposed-classification call rather than adding new
 calls — but the larger benefit is reliability: most calls now perform a small,
@@ -85,10 +85,10 @@ import re
 from typing import Any, Protocol
 
 try:
-    from spikes.biomedical.validate import _response_contains_term, flatten_exact_answer
+    from spikes.biomedical.validate import _format_exact_answer_groups, flatten_exact_answer
 except ModuleNotFoundError:
     from biomedical.validate import (  # type: ignore
-        _response_contains_term,
+        _format_exact_answer_groups,
         flatten_exact_answer,
     )
 
@@ -804,46 +804,89 @@ def score_relevance(claim_verdicts: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-_MISSING_FACT_JUDGE_SYSTEM = (
-    "You check whether a required fact is conveyed by a candidate answer, even when "
-    "phrased differently from the reference wording. Accept paraphrases and synonyms "
-    "that express the same fact. Reject vague or absent coverage. Output only valid "
-    "JSON — no markdown fences, no extra text."
+_EXACT_ANSWER_COVERAGE_SYSTEM = (
+    "You check whether each of a set of required facts is conveyed by a candidate "
+    "answer, even when phrased differently from the given wording. Accept paraphrases "
+    "and synonyms that express the same fact; reject vague, partial, or absent "
+    "coverage. Output only valid JSON — no markdown fences, no extra text."
 )
 
-_MISSING_FACT_JUDGE_USER = """\
-## User query
+_EXACT_ANSWER_COVERAGE_USER = """\
+<USER_QUERY>
 {query}
+</USER_QUERY>
 
-## Required fact (any one alternative wording below is acceptable)
-{alternatives}
-
-## Candidate answer
+<CANDIDATE_ANSWER>
 {candidate_answer}
+</CANDIDATE_ANSWER>
 
-Does the candidate answer convey this required fact, allowing reasonable paraphrase? \
-Output ONLY the following JSON (no markdown fences, no extra text):
-{{"passes": true/false, "reason": "..."}}\
+<REQUIRED_FACTS>
+Each numbered item below is a required fact. Where an item lists multiple \
+alternatives joined by "OR", any one of those alternatives is sufficient to satisfy \
+that item.
+{numbered_groups}
+</REQUIRED_FACTS>
+
+## Task
+For EACH numbered required fact, determine whether the candidate answer conveys it, \
+allowing reasonable paraphrase but rejecting vague, partial, or absent coverage:
+- "covered": true if the candidate answer conveys at least one of that item's \
+alternatives (exactly or via clear paraphrase/synonym).
+- "covered": false otherwise.
+- When "covered" is true, set "matched_alternative" to the specific alternative \
+(verbatim from the item) that was satisfied. When "covered" is false, use "".
+
+Output ONLY the following JSON (no markdown fences, no extra text), with one entry \
+per input item in the same order given:
+{{"coverage": [{{"covered": true, "matched_alternative": "<alternative text or \"\">", "reason": "<why>"}}]}}\
 """
 
 
-def _judge_missing_fact(
+def judge_exact_answer_coverage(
     candidate_answer: str,
-    alternatives: list[str],
+    groups: list[list[str]],
     query: str,
     generator: Generator,
-) -> tuple[bool, str]:
-    prompt = _MISSING_FACT_JUDGE_USER.format(
+) -> list[dict[str, Any]]:
+    """Issue one batched LLM call to judge coverage of every ``exact_answer`` OR-group.
+
+    Each ``groups[i]`` is an OR-group of acceptable alternative phrasings (see
+    ``flatten_exact_answer``); the candidate answer satisfies a group if it conveys
+    any one alternative, exactly or via reasonable paraphrase. Judged directly against
+    the raw candidate answer text (not the decomposed claim list), mirroring the
+    per-group LLM check this replaces.
+
+    Returns one entry per group, in order, each with ``group`` (the original
+    alternatives), ``covered``, ``matched_alternative``, and ``reason``. Any group the
+    model drops, reorders, or mis-formats a verdict for falls back to
+    ``covered=False`` so a parsing slip never silently inflates the score.
+    """
+    if not groups:
+        return []
+    prompt = _EXACT_ANSWER_COVERAGE_USER.format(
         query=query.strip() or "(not provided)",
-        alternatives=" OR ".join(alternatives),
         candidate_answer=candidate_answer.strip(),
+        numbered_groups=_format_exact_answer_groups(groups),
     )
     try:
-        raw = generator.generate(prompt, system_prompt=_MISSING_FACT_JUDGE_SYSTEM).strip()
+        raw = generator.generate(prompt, system_prompt=_EXACT_ANSWER_COVERAGE_SYSTEM).strip()
         parsed = _parse_json_object(raw)
-        return bool(parsed.get("passes", False)), str(parsed.get("reason", "")).strip()
-    except Exception as exc:
-        return False, f"paraphrase check failed: {exc}"
+        raw_coverage = parsed.get("coverage", [])
+        if not isinstance(raw_coverage, list):
+            raw_coverage = []
+    except Exception:
+        raw_coverage = []
+
+    results: list[dict[str, Any]] = []
+    for i, group in enumerate(groups):
+        entry = raw_coverage[i] if i < len(raw_coverage) and isinstance(raw_coverage[i], dict) else {}
+        results.append({
+            "group": group,
+            "covered": bool(entry.get("covered", False)),
+            "matched_alternative": str(entry.get("matched_alternative", "")).strip(),
+            "reason": str(entry.get("reason", "")).strip(),
+        })
+    return results
 
 
 def score_completeness(
@@ -856,35 +899,31 @@ def score_completeness(
 ) -> dict[str, Any]:
     """Fraction of required information covered by the candidate answer.
 
-    Uses fully deterministic substring matching against BioASQ-style
-    ``exact_answer`` OR-groups when available (mirrors
-    ``validate.py::validate_exact_answer_coverage``), with an LLM paraphrase
-    check invoked only for individual groups that fail the substring match.
-    Falls back to reference-fact recall (from the shared claim-verification
-    call) when no ``exact_answer`` is present.
+    Judges BioASQ-style ``exact_answer`` OR-groups when available via one batched
+    LLM call (see ``judge_exact_answer_coverage``), which accepts reasonable
+    paraphrase rather than requiring a deterministic substring match. Falls back to
+    reference-fact recall (from the shared claim-verification call) when no
+    ``exact_answer`` is present. When ``exact_answer`` groups are present but no
+    ``generator`` is supplied, every group is conservatively treated as not covered.
     """
     groups = flatten_exact_answer(exact_answer)
     if groups:
-        satisfied = 0
-        rescued = 0
-        for group in groups:
-            if any(_response_contains_term(candidate_answer, alt) for alt in group):
-                satisfied += 1
-            elif generator is not None:
-                passed, _reason = _judge_missing_fact(candidate_answer, group, query, generator)
-                if passed:
-                    satisfied += 1
-                    rescued += 1
+        coverage = (
+            judge_exact_answer_coverage(candidate_answer, groups, query, generator)
+            if generator is not None
+            else [{"group": g, "covered": False, "matched_alternative": "", "reason": "no generator provided"} for g in groups]
+        )
+        satisfied = sum(1 for c in coverage if c["covered"])
         return {
             "score": round(satisfied / len(groups), 4),
             "reasoning": (
-                f"{satisfied}/{len(groups)} required exact-answer groups present "
-                f"({satisfied - rescued} by deterministic substring match, "
-                f"{rescued} accepted as paraphrase after an LLM check)."
+                f"{satisfied}/{len(groups)} required exact-answer groups covered by the "
+                "candidate answer (judged with paraphrase tolerance)."
             ),
             "method": "exact_answer_match",
             "satisfied_groups": satisfied,
             "total_groups": len(groups),
+            "coverage": coverage,
         }
 
     if not reference_fact_coverage:
@@ -1097,8 +1136,8 @@ def _score_decomposed_dimensions_with_details(
 
     Issues at most 3 LLM calls for the shared pipeline (claim extraction,
     reference-fact extraction, batched verification), instead of one
-    holistic-scoring call per dimension — plus 1 more per ``exact_answer`` group
-    that needs an LLM paraphrase rescue.
+    holistic-scoring call per dimension — plus exactly 1 more batched call when
+    ``exact_answer`` groups are present, covering all of them at once.
 
     Also returns the extracted candidate claims and the normalized verification
     details used to compute the scores. The latter are retained so top-level
@@ -1734,7 +1773,7 @@ def rubric_judge_answers(
             ``query``, and ``golden_answer``. An optional ``exact_answer`` key
             (BioASQ-style string / nested-list value, see
             ``spikes/biomedical/validate.py::flatten_exact_answer``) enables the
-            deterministic substring-match path for ``completeness``; when absent,
+            LLM exact-answer-coverage path for ``completeness``; when absent,
             completeness falls back to reference-fact recall.
         generated_answers: Maps prompt name to a list of generated answers
             (one per turn, in the same order as ``reference_answers``).
