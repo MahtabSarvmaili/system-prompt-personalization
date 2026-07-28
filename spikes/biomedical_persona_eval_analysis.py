@@ -24,9 +24,10 @@ draw it, and everything is consolidated into a single self-contained HTML
 report (all images are inlined as base64 PNGs; no external assets).
 
 By default, the script locates the most recent evaluation run in
-``spikes/results/biomedical_eval`` (all result files sharing the newest
-file's run configuration). Pass ``--results-dir`` to instead aggregate
-every conforming result file found anywhere under a given directory.
+``spikes/results/biomedical_eval`` (including files under ``evaluations/``;
+all result files sharing the newest file's run configuration). Pass
+``--results-dir`` to instead aggregate every conforming result file found
+anywhere under a given directory.
 
 When ``--results-dir`` is used and the directory contains ``static_only``
 runs (see ``biomedical_persona_eval.py --static-only``, typically used to
@@ -298,14 +299,15 @@ def _is_conforming_result(data: Any) -> bool:
 
 
 def discover_conforming_files(directory: Path, *, recursive: bool) -> list[Path]:
-    """Find result JSON files under *directory*, skipping dump/ trees and junk files."""
+    """Find result JSON files under *directory*, skipping dump/conversations trees."""
     if not directory.is_dir():
         raise FileNotFoundError(f"Results directory not found: {directory}")
     pattern = "**/*.json" if recursive else "*.json"
     candidates = sorted(directory.glob(pattern))
     conforming: list[Path] = []
     for path in candidates:
-        if "dump" in path.relative_to(directory).parts[:-1]:
+        rel_parts = path.relative_to(directory).parts[:-1]
+        if "dump" in rel_parts or "conversations" in rel_parts:
             continue
         data = _load_json(path)
         if data is not None and _is_conforming_result(data):
@@ -324,8 +326,11 @@ def _config_signature(config: dict[str, Any]) -> tuple[tuple[str, Any], ...]:
 
 
 def select_most_recent_run_files(directory: Path) -> list[Path]:
-    """Return all result files sharing the run config of the most recently written file."""
-    files = discover_conforming_files(directory, recursive=False)
+    """Return all result files sharing the run config of the most recently written file.
+
+    Searches recursively so evaluation caches under ``evaluations/`` are found.
+    """
+    files = discover_conforming_files(directory, recursive=True)
     if not files:
         raise FileNotFoundError(
             f"No conforming biomedical_persona_eval.py result files found in {directory}."
@@ -1947,8 +1952,10 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help=(
             "Directory to aggregate all conforming result files from (recursively, "
-            "skipping dump/ trees). When omitted, the most recent evaluation run in "
-            f"{DEFAULT_RESULTS_DIR} is used automatically. Any static_only run result "
+            "skipping dump/ and conversations/ trees). When omitted, the most "
+            "recent evaluation run in "
+            f"{DEFAULT_RESULTS_DIR} is used automatically (including "
+            f"{DEFAULT_RESULTS_DIR / 'evaluations'}). Any static_only run result "
             "files found are automatically included as extra, model-qualified methods."
         ),
     )

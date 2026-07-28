@@ -4,6 +4,13 @@ Compares ten system prompt strategies using the rubric judge. All LLM calls
 run at temperature=0 for reproducibility. No cosine similarity or BERTScore
 is computed; evaluation relies entirely on the rubric judge.
 
+Generation outputs are cached under ``spikes/results/biomedical_eval/conversations/``
+keyed by conversation index and generation model. Evaluation results are cached
+under ``spikes/results/biomedical_eval/evaluations/`` keyed by generation model,
+judge model, judge mode, think flags, static_only, and pairwise_swap. Re-runs
+with the same configuration reuse both caches; pass ``--force-reevaluate`` to
+redo judging.
+
 System prompts tested:
   Baselines (2):
     static               — generic helpful-assistant prompt
@@ -47,6 +54,10 @@ Examples:
         --evaluate-only --judge-mode rubric-only \\
         --load-judge-responses
 
+    # Re-run judges even when evaluation results are already cached:
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --evaluate-only --force-reevaluate
+
     # Static baseline only (skip misleading + all personalized methods):
     PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
         --static-only
@@ -64,7 +75,6 @@ import json
 import logging
 import math
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +140,7 @@ DEFAULT_JUDGE_BASE_URL = "http://0.0.0.0:8000"
 ANSWER_WINDOW = 3
 RESULTS_DIR = Path("spikes/results/biomedical_eval")
 CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
+EVALUATIONS_DIR = RESULTS_DIR / "evaluations"
 CHECKPOINT_FILE = RESULTS_DIR / "checkpoint.json"
 DEFAULT_JUDGE_IO_DIR = RESULTS_DIR / "dump"
 TEMPERATURE = 0.0
@@ -677,6 +688,10 @@ def build_conversation_result(
 # ---------------------------------------------------------------------------
 
 
+def _slug_model(model: str) -> str:
+    return model.replace("/", "_").replace(":", "_")
+
+
 def _conversation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
     """Return the cache file path for the generation data of a conversation.
 
@@ -685,7 +700,7 @@ def _conversation_cache_path(conversation_index: int, run_config: dict[str, Any]
     same cached file. ``static_only`` is included so static-only caches do not
     collide with full multi-method runs.
     """
-    model_slug = run_config["model"].replace("/", "_").replace(":", "_")
+    model_slug = _slug_model(run_config["model"])
     think_suffix = "_think" if run_config.get("think") else ""
     static_suffix = "_static" if run_config.get("static_only") else ""
     return (
@@ -713,6 +728,68 @@ def _load_conversation_cache(path: Path) -> dict[str, Any] | None:
 def _save_conversation_cache(path: Path, data: dict[str, Any]) -> None:
     """Write conversation generation data to *path* atomically."""
     CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# Evaluation cache
+# ---------------------------------------------------------------------------
+
+
+def _evaluation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
+    """Return the cache file path for evaluation results of a conversation.
+
+    The path encodes conversation index plus generation and judge settings so that
+    changing the judge model, judge mode, think flags, static_only, or
+    pairwise_swap produces a distinct file. Generation-only knobs that do not
+    affect scoring beyond the generation cache are omitted.
+    """
+    model_slug = _slug_model(run_config["model"])
+    judge_slug = _slug_model(run_config["judge_model"])
+    think_suffix = "_think" if run_config.get("think") else ""
+    judge_think_suffix = "_judgethink" if run_config.get("judge_think") else ""
+    static_suffix = "_static" if run_config.get("static_only") else ""
+    judge_mode = run_config.get("judge_mode", "both")
+    noswap_suffix = "" if run_config.get("pairwise_swap", True) else "_noswap"
+    return (
+        EVALUATIONS_DIR
+        / (
+            f"conv_{conversation_index}_{model_slug}{think_suffix}"
+            f"_{judge_slug}{judge_think_suffix}_{judge_mode}"
+            f"{static_suffix}{noswap_suffix}.json"
+        )
+    )
+
+
+def _load_evaluation_cache(path: Path) -> dict[str, Any] | None:
+    """Load cached evaluation results from *path*; return None on any failure."""
+    if not path.exists():
+        return None
+    try:
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        logger.warning(
+            "Evaluation cache at %s could not be loaded; re-evaluating.",
+            path,
+            exc_info=True,
+        )
+        return None
+    if not isinstance(data, dict) or "evaluation" not in data or "config" not in data:
+        logger.warning(
+            "Evaluation cache at %s is missing required keys; re-evaluating.",
+            path,
+        )
+        return None
+    return data
+
+
+def _save_evaluation_cache(path: Path, data: dict[str, Any]) -> None:
+    """Write evaluation results to *path* atomically."""
+    EVALUATIONS_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, ensure_ascii=False)
@@ -761,22 +838,12 @@ def _delete_checkpoint() -> None:
 # ---------------------------------------------------------------------------
 
 
-def write_result(
-    output: dict[str, Any],
-    *,
-    multi_conversation: bool,
-    conversation_index: int,
-) -> Path:
-    """Write one conversation result to the results directory and return its path."""
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    if multi_conversation:
-        filename = f"results_conv_{conversation_index}_{timestamp}.json"
-    else:
-        filename = f"results_{timestamp}.json"
-    output_path = RESULTS_DIR / filename
-    with output_path.open("w", encoding="utf-8") as fh:
-        json.dump(output, fh, indent=2, ensure_ascii=False)
+def write_result(output: dict[str, Any]) -> Path:
+    """Write one conversation result to the evaluation cache and return its path."""
+    config = output["config"]
+    conversation_index = int(config["conversation_index"])
+    output_path = _evaluation_cache_path(conversation_index, config)
+    _save_evaluation_cache(output_path, output)
     return output_path
 
 
@@ -865,7 +932,7 @@ _RUBRIC_SLOT_PLACEHOLDERS: dict[str, tuple[str, str]] = {
 
 def _conv_prefix(conversation_index: int, run_config: dict[str, Any]) -> str:
     """Build the per-conversation directory name used in dump/load path trees."""
-    model_slug = run_config["model"].replace("/", "_").replace(":", "_")
+    model_slug = _slug_model(run_config["model"])
     think_suffix = "_think" if run_config.get("think") else ""
     static_suffix = "_static" if run_config.get("static_only") else ""
     return f"conv_{conversation_index}_{model_slug}{think_suffix}{static_suffix}"
@@ -1162,6 +1229,7 @@ def run_conversation(
     *,
     dump_dir: Path | None = None,
     load_dir: Path | None = None,
+    force_reevaluate: bool = False,
 ) -> dict[str, Any] | None:
     """Run the evaluation pipeline for a single conversation.
 
@@ -1172,21 +1240,41 @@ def run_conversation(
       4. Generate answers for every system prompt across all turns.
       5. Build reference answers from exact_answer + agent response text.
 
-    Evaluation steps (always run fresh, judge-model-dependent):
-      6. Score with rubric judge; attach rankings to turn records.
+    Evaluation steps (cached per conversation + generation/judge config):
+      6. Score with rubric / pairwise judge; attach rankings to turn records.
       7. Assemble and return the result dict.
 
     The generation steps are skipped when a cache file already exists for this
     (conversation_index, model, think) combination, allowing re-evaluation with
     a different judge model without regenerating all answers.
 
+    Evaluation is skipped when an evaluation cache file already exists for this
+    conversation and judge configuration, unless ``force_reevaluate`` is set or
+    ``dump_dir`` is set (dump never reads or writes the evaluation cache).
+
     ``run_config["mode"]`` controls which steps run:
       ``"full"``           — generation (cache miss) + evaluation (default)
       ``"generate_only"``  — generation + caching only; returns None
-      ``"evaluate_only"``  — evaluation only; raises if no cache exists
+      ``"evaluate_only"``  — evaluation only; raises if no generation cache exists
     """
     mode = run_config.get("mode", "full")
     conversation_id = conversation.get("conversation_id", "?")
+
+    eval_cache_path = _evaluation_cache_path(conversation_index, run_config)
+    if (
+        mode != "generate_only"
+        and dump_dir is None
+        and not force_reevaluate
+    ):
+        eval_data = _load_evaluation_cache(eval_cache_path)
+        if eval_data is not None:
+            logger.info(
+                "Conversation index=%d id=%s: loading cached evaluation from %s",
+                conversation_index,
+                conversation_id,
+                eval_cache_path,
+            )
+            return eval_data
 
     cache_path = _conversation_cache_path(conversation_index, run_config)
 
@@ -1435,7 +1523,7 @@ def run_conversation(
             swap=swap,
         )
 
-    return build_conversation_result(
+    result = build_conversation_result(
         conversation=conversation,
         conversation_index=conversation_index,
         history=history,
@@ -1450,6 +1538,13 @@ def run_conversation(
         pairwise_data=pairwise_data,
         trimmed_turns=trimmed_turns,
     )
+
+    # Dump mode writes placeholder scores only; never persist those as eval cache.
+    if dump_dir is None:
+        _save_evaluation_cache(eval_cache_path, result)
+        logger.info("  Evaluation cached to %s", eval_cache_path)
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1622,6 +1717,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "judge model is available."
         ),
     )
+    parser.add_argument(
+        "--force-reevaluate",
+        action="store_true",
+        default=False,
+        help=(
+            "Ignore any existing evaluation cache and re-run the judge(s), "
+            "overwriting the cached result. Generation caches are still reused "
+            "unless deleted separately. No-op with --generate-only."
+        ),
+    )
     query_group = parser.add_mutually_exclusive_group()
     query_group.add_argument(
         "--dump-judge-queries",
@@ -1692,10 +1797,22 @@ def main() -> None:
             temperature=TEMPERATURE,
         )
 
-    # Skip creating a real judge when a DumpingGenerator or LoadingGenerator
-    # will be used in its place.
+    force_reevaluate = bool(args.force_reevaluate)
+
+    def _needs_judge_client() -> bool:
+        if mode == "generate_only" or dump_dir is not None or load_dir is not None:
+            return False
+        if force_reevaluate:
+            return True
+        return any(
+            _load_evaluation_cache(_evaluation_cache_path(idx, run_config)) is None
+            for idx, _ in selected
+        )
+
+    # Skip creating a real judge when dump/load wrappers are used, or when every
+    # selected conversation already has a matching evaluation cache.
     judge: VllmGenerator | None = None
-    if mode != "generate_only" and dump_dir is None and load_dir is None:
+    if _needs_judge_client():
         judge = VllmGenerator(
             run_config["judge_model"],
             base_url=run_config["judge_base_url"],
@@ -1712,7 +1829,7 @@ def main() -> None:
                 "Previously completed conversations will still be skipped."
             )
         completed = checkpoint.get("completed", {})
-        if completed:
+        if completed and not force_reevaluate:
             logger.info(
                 "Resuming: %d conversation(s) already completed.",
                 len(completed),
@@ -1721,7 +1838,7 @@ def main() -> None:
     try:
         for conversation_index, conversation in selected:
             key = str(conversation_index)
-            if key in completed:
+            if key in completed and not force_reevaluate:
                 logger.info(
                     "Skipping conversation index=%d (already in checkpoint).",
                     conversation_index,
@@ -1737,6 +1854,7 @@ def main() -> None:
                     run_config,
                     dump_dir=dump_dir,
                     load_dir=load_dir,
+                    force_reevaluate=force_reevaluate,
                 )
             except ConversationContextLengthSkipped as exc:
                 logger.warning("%s Skipping to next.", exc)
@@ -1768,14 +1886,9 @@ def main() -> None:
                 _save_checkpoint({"run_config": run_config, "completed": completed})
                 continue
 
-            output_path = write_result(
-                result,
-                multi_conversation=multi_conversation,
-                conversation_index=conversation_index,
-            )
-
+            output_path = _evaluation_cache_path(conversation_index, run_config)
             print(json.dumps(result, indent=2, ensure_ascii=False))
-            print(f"\nResult written to {output_path}", flush=True)
+            print(f"\nResult at {output_path}", flush=True)
 
             completed[key] = str(output_path)
             _save_checkpoint({"run_config": run_config, "completed": completed})
