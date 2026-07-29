@@ -6,6 +6,8 @@ Aggregates one or more per-conversation result JSON files produced by
   - Bar charts (mean +/- SEM) of composite rubric-judge scores per system
     prompting method.
   - Heat maps of mean per-rubric-dimension scores per method.
+  - Faceted Cleveland (mean +/- SEM) plots of per-dimension scores by method
+    (Misleading Static excluded from this chart only; per-panel auto-zoom).
   - Score-distribution box plots per method.
   - Collapsible per-dimension bars and box plots.
   - Baseline-relative and generated-vs-template dimension delta charts.
@@ -1189,6 +1191,100 @@ def fig_heatmap_dimensions(pivot: pd.DataFrame, title: str) -> str:
     return _fig_to_data_uri(fig)
 
 
+def fig_faceted_dimension_dots(dimension_stats: pd.DataFrame, title: str) -> str:
+    """Faceted Cleveland plots of per-dimension mean +/- SEM by method.
+
+    Misleading Static is omitted from this chart only (when present) so the
+    remaining methods are easier to compare. Methods are ordered by their
+    mean score averaged across dimensions (high to low). Each panel auto-zooms
+    its x-axis around the observed mean+/-SEM range.
+    """
+    df = dimension_stats.dropna(subset=["mean_score"]).copy()
+    df = df[df["method"] != "misleading_static"]
+    if df.empty:
+        fig, ax = plt.subplots(figsize=(6, 2))
+        ax.axis("off")
+        ax.set_title(title)
+        ax.text(0.5, 0.5, "No dimension scores available", ha="center", va="center")
+        fig.tight_layout()
+        return _fig_to_data_uri(fig)
+
+    methods = order_methods(df["method"].unique().tolist())
+    overall_means = df.groupby("method")["mean_score"].mean().reindex(methods)
+    methods_sorted = list(overall_means.sort_values(ascending=False).index)
+
+    dimensions = [d for d in DIMENSION_ORDER if d in set(df["dimension"])]
+    n_cols = 2
+    n_rows = max(1, math.ceil(len(dimensions) / n_cols))
+    fig, axes = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(12.0, 1.85 * n_rows + 1.0),
+        sharex=False,
+    )
+    axes_flat = np.asarray(axes).ravel()
+
+    last_i = -1
+    for i, dim in enumerate(dimensions):
+        last_i = i
+        ax = axes_flat[i]
+        sub = df[df["dimension"] == dim].set_index("method").reindex(methods_sorted)
+        y_pos = np.arange(len(methods_sorted))
+        means = sub["mean_score"].to_numpy(dtype=float)
+        sems = sub["sem"].fillna(0.0).to_numpy(dtype=float)
+        colors = [method_color(m) for m in methods_sorted]
+
+        ax.errorbar(
+            means,
+            y_pos,
+            xerr=sems,
+            fmt="none",
+            ecolor="#666",
+            elinewidth=1.0,
+            capsize=2.5,
+            zorder=2,
+        )
+        ax.scatter(
+            means,
+            y_pos,
+            c=colors,
+            s=42,
+            edgecolors="black",
+            linewidths=0.4,
+            zorder=3,
+        )
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels([method_label(m) for m in methods_sorted], fontsize=7.5)
+        ax.invert_yaxis()
+
+        valid = ~np.isnan(means)
+        if valid.any():
+            lo = float(np.nanmin(means[valid] - sems[valid]))
+            hi = float(np.nanmax(means[valid] + sems[valid]))
+            limits = _padded_score_limits(lo, hi)
+        else:
+            limits = (0.0, 1.0)
+        ax.set_xlim(*limits)
+        ax.set_title(dimension_label(dim), fontsize=10, pad=4)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.tick_params(axis="x", labelsize=8)
+        ax.grid(axis="x", linestyle=":", linewidth=0.5, alpha=0.7)
+        if i % n_cols != 0:
+            ax.set_yticklabels([])
+
+    for j in range(last_i + 1, len(axes_flat)):
+        axes_flat[j].axis("off")
+
+    fig.suptitle(title, fontsize=12)
+    fig.supxlabel(
+        "Mean score  ·  error bars = ±1 SEM across conversations",
+        fontsize=9,
+    )
+    fig.tight_layout()
+    return _fig_to_data_uri(fig)
+
+
 def fig_box_scores(
     matrix: pd.DataFrame,
     methods: list[str],
@@ -1345,6 +1441,10 @@ def process_level(
         ),
         "heatmap": fig_heatmap_dimensions(
             dimension_pivot, f"Rubric Dimension Scores by Method — {level.title}"
+        ),
+        "dimension_dots": fig_faceted_dimension_dots(
+            dimension_stats,
+            f"Rubric Dimension Scores by Method (mean ± SEM) — {level.title}",
         ),
         "box": fig_box_composite(
             composite_matrix, methods, f"Score Distribution by Method — {level.title}", axes
@@ -1575,6 +1675,14 @@ _INTERPRETATION = {
         "dimension/method pair (e.g. preference_alignment is null when the user profile "
         "states no explicit preferences — this is expected, not a judge failure)."
     ),
+    "dimension_dots": (
+        "Each panel is one rubric dimension. Points are per-method means (averaged "
+        "per-conversation then across conversations); horizontal whiskers show ±1 SEM. "
+        "Methods are ordered by overall mean across dimensions (high to low). Misleading "
+        "Static is omitted from this chart only so the remaining methods are easier to "
+        "compare. Each panel auto-zooms its x-axis around the observed mean±SEM range "
+        "(still within the rubric's 0–1 scale)."
+    ),
     "dimension_bar": (
         "Each chart isolates one rubric dimension and sorts methods by mean score. "
         "Error bars show ±1 SEM across conversations, and n is always shown because "
@@ -1661,6 +1769,13 @@ def render_level_section(level_result: LevelResult) -> str:
     parts.append('<h3 class="subhead">Rubric Dimension Heat Map</h3>')
     parts.append(f'<div class="figure-block"><img src="{level_result.figures["heatmap"]}" alt="Heatmap"></div>')
     parts.append(f'<div class="interp">{_INTERPRETATION["heatmap"]}</div>')
+
+    parts.append('<h3 class="subhead">Rubric Dimension Scores (mean ± SEM)</h3>')
+    parts.append(
+        f'<div class="figure-block"><img src="{level_result.figures["dimension_dots"]}" '
+        f'alt="Faceted dimension mean SEM plot"></div>'
+    )
+    parts.append(f'<div class="interp">{_INTERPRETATION["dimension_dots"]}</div>')
 
     parts.append('<h3 class="subhead">Dimension Winners</h3>')
     parts.append(f'<div class="interp">{_INTERPRETATION["dimension_winners"]}</div>')
