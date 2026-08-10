@@ -1894,22 +1894,31 @@ def fig_faceted_dimension_by_turn(
         axes_flat[j].axis("off")
 
     handles, labels = axes_flat[0].get_legend_handles_labels()
-    if handles:
-        fig.legend(
-            handles,
-            labels,
-            loc="center left",
-            bbox_to_anchor=(1.01, 0.5),
-            fontsize=7.5,
-            frameon=False,
-        )
     fig.suptitle(title, fontsize=12)
     fig.supxlabel("Turn index (n = conversations with that turn)", fontsize=9)
     fig.supylabel(
         "Mean score  ·  dodged error bars = ±1 SEM across conversations",
         fontsize=9,
     )
-    fig.tight_layout(rect=[0, 0, 0.82, 1])
+    # Use the full figure width for the facet grid. Place the legend just below
+    # the axes; savefig(bbox_inches="tight") includes it without a right margin.
+    # Prefer fewer columns when labels are long so the legend does not force
+    # extra horizontal padding around the facet grid.
+    fig.tight_layout()
+    if handles:
+        max_label_len = max(len(label) for label in labels)
+        ncol = 2 if max_label_len > 24 else min(len(handles), 3)
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.01),
+            ncol=ncol,
+            fontsize=7.5,
+            frameon=False,
+            columnspacing=1.2,
+            handlelength=2.0,
+        )
     return _fig_to_data_uri(fig)
 
 
