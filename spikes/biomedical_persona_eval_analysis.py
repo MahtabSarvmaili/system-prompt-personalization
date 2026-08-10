@@ -20,9 +20,11 @@ Aggregates one or more per-conversation result JSON files produced by
   - Judge data-quality diagnostics (null-score and parse-error rates).
   - A pairwise-judge win-rate heat map, when pairwise judge data is present.
 
-Core summaries are computed at three levels of aggregation: overall, per
-conversation-length subset, and per source dataset (BioASQ / MASH-QA).
-The detailed per-dimension and delta charts are shown only at the overall level.
+Core summaries are computed at four kinds of aggregation: overall, per
+conversation-length subset, per source dataset (BioASQ / MASH-QA), and per
+absolute turn index (scores at that turn only, pooled across the overall
+cohort). The detailed per-dimension and delta charts are shown only at the
+overall level.
 Every figure is backed by a CSV + JSON file of the exact numbers used to
 draw it, and everything is consolidated into a single self-contained HTML
 report (all images are inlined as base64 PNGs; no external assets).
@@ -249,8 +251,15 @@ class ConversationRecord:
     num_turns: int
     trimmed_turns: int
     methods: list[str]
+    turn_ids: list[str]
     composite_scores: dict[str, list[float]]
     ranks: dict[str, list[int]]
+    # turn_id -> method -> value (used to build per-turn aggregation levels)
+    composite_by_turn: dict[str, dict[str, float]]
+    ranks_by_turn: dict[str, dict[str, int]]
+    # turn_id -> method -> dimension -> value
+    dimension_by_turn: dict[str, dict[str, dict[str, float | None]]]
+    dimension_parse_errors_by_turn: dict[str, dict[str, dict[str, bool]]]
     dimension_scores: dict[str, dict[str, list[float | None]]]
     dimension_parse_errors: dict[str, dict[str, list[bool]]]
     pairwise_wins: dict[str, dict[str, float]] | None
@@ -380,30 +389,46 @@ def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | 
         return None
 
     methods: list[str] = []
+    turn_ids: list[str] = []
     composite: dict[str, list[float]] = defaultdict(list)
     ranks: dict[str, list[int]] = defaultdict(list)
+    composite_by_turn: dict[str, dict[str, float]] = {}
+    ranks_by_turn: dict[str, dict[str, int]] = {}
+    dimension_by_turn: dict[str, dict[str, dict[str, float | None]]] = {}
+    dimension_parse_errors_by_turn: dict[str, dict[str, dict[str, bool]]] = {}
     dim_scores: dict[str, dict[str, list[float | None]]] = defaultdict(lambda: defaultdict(list))
     dim_parse_err: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
 
     for turn in turns:
+        turn_id = str(turn.get("turn_id", len(turn_ids) + 1))
+        turn_ids.append(turn_id)
+        composite_by_turn[turn_id] = {}
+        ranks_by_turn[turn_id] = {}
+        dimension_by_turn[turn_id] = defaultdict(dict)
+        dimension_parse_errors_by_turn[turn_id] = defaultdict(dict)
         candidates = turn.get("candidates", {})
         for name, cand in candidates.items():
             if name not in methods:
                 methods.append(name)
             score = cand.get("score")
             if isinstance(score, (int, float)):
-                composite[name].append(float(score))
+                score_f = float(score)
+                composite[name].append(score_f)
+                composite_by_turn[turn_id][name] = score_f
             rank = cand.get("rank")
             if isinstance(rank, int):
                 ranks[name].append(rank)
+                ranks_by_turn[turn_id][name] = rank
             for dim, entry in cand.get("dimension_scores", {}).items():
                 if not isinstance(entry, dict):
                     continue
                 value = entry.get("score")
-                dim_scores[name][dim].append(
-                    float(value) if isinstance(value, (int, float)) else None
-                )
-                dim_parse_err[name][dim].append(bool(entry.get("parse_error")))
+                score_or_none = float(value) if isinstance(value, (int, float)) else None
+                parse_err = bool(entry.get("parse_error"))
+                dim_scores[name][dim].append(score_or_none)
+                dim_parse_err[name][dim].append(parse_err)
+                dimension_by_turn[turn_id][name][dim] = score_or_none
+                dimension_parse_errors_by_turn[turn_id][name][dim] = parse_err
 
     if not methods:
         return None
@@ -422,8 +447,19 @@ def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | 
         num_turns=len(conversation.get("turns", [])),
         trimmed_turns=int(conversation.get("trimmed_turns", 0) or 0),
         methods=methods,
+        turn_ids=turn_ids,
         composite_scores=dict(composite),
         ranks=dict(ranks),
+        composite_by_turn=composite_by_turn,
+        ranks_by_turn=ranks_by_turn,
+        dimension_by_turn={
+            tid: {m: dict(dims) for m, dims in methods_dims.items()}
+            for tid, methods_dims in dimension_by_turn.items()
+        },
+        dimension_parse_errors_by_turn={
+            tid: {m: dict(dims) for m, dims in methods_dims.items()}
+            for tid, methods_dims in dimension_parse_errors_by_turn.items()
+        },
         dimension_scores={k: dict(v) for k, v in dim_scores.items()},
         dimension_parse_errors={k: dict(v) for k, v in dim_parse_err.items()},
         pairwise_wins=wins_matrix,
@@ -522,6 +558,13 @@ def relabel_static_only_records(records: list[ConversationRecord]) -> list[Conve
                 rec.num_turns,
                 target_n,
             )
+            dropped_ids = rec.turn_ids[target_n:]
+            rec.turn_ids = rec.turn_ids[:target_n]
+            for tid in dropped_ids:
+                rec.composite_by_turn.pop(tid, None)
+                rec.ranks_by_turn.pop(tid, None)
+                rec.dimension_by_turn.pop(tid, None)
+                rec.dimension_parse_errors_by_turn.pop(tid, None)
             for scores in rec.composite_scores.values():
                 del scores[target_n:]
             for rk in rec.ranks.values():
@@ -542,6 +585,14 @@ def relabel_static_only_records(records: list[ConversationRecord]) -> list[Conve
         rec.ranks[new_key] = rec.ranks.pop("static")
         rec.dimension_scores[new_key] = rec.dimension_scores.pop("static")
         rec.dimension_parse_errors[new_key] = rec.dimension_parse_errors.pop("static")
+        for turn_map in (rec.composite_by_turn, rec.ranks_by_turn):
+            for per_method in turn_map.values():
+                if "static" in per_method:
+                    per_method[new_key] = per_method.pop("static")
+        for turn_map in (rec.dimension_by_turn, rec.dimension_parse_errors_by_turn):
+            for per_method in turn_map.values():
+                if "static" in per_method:
+                    per_method[new_key] = per_method.pop("static")
         if rec.pairwise_wins is not None:
             rec.pairwise_wins = {
                 (new_key if outer == "static" else outer): {
@@ -572,6 +623,14 @@ def relabel_static_only_records(records: list[ConversationRecord]) -> list[Conve
                 rec.ranks.pop(new_key, None)
                 rec.dimension_scores.pop(new_key, None)
                 rec.dimension_parse_errors.pop(new_key, None)
+                for turn_map in (
+                    rec.composite_by_turn,
+                    rec.ranks_by_turn,
+                    rec.dimension_by_turn,
+                    rec.dimension_parse_errors_by_turn,
+                ):
+                    for per_method in turn_map.values():
+                        per_method.pop(new_key, None)
 
     return records
 
@@ -598,13 +657,68 @@ def validate_judge_mode_compatibility(records: list[ConversationRecord]) -> None
 # ---------------------------------------------------------------------------
 
 
+def _turn_id_sort_key(turn_id: str) -> tuple[int, str]:
+    """Sort turn ids numerically when possible, otherwise lexicographically."""
+    try:
+        return (0, f"{int(turn_id):08d}")
+    except ValueError:
+        return (1, turn_id)
+
+
+def slice_record_to_turn(rec: ConversationRecord, turn_id: str) -> ConversationRecord | None:
+    """Return a copy of *rec* retaining only scores from *turn_id*, or None if absent.
+
+    Pairwise judge results are dropped: they are conversation-level aggregates and
+    would be misleading inside a turn-specific level.
+    """
+    composite_at = rec.composite_by_turn.get(turn_id, {})
+    ranks_at = rec.ranks_by_turn.get(turn_id, {})
+    methods_at = order_methods(set(composite_at) | set(ranks_at))
+    if not methods_at:
+        return None
+
+    composite_scores = {
+        method: [composite_at[method]] for method in methods_at if method in composite_at
+    }
+    ranks = {method: [ranks_at[method]] for method in methods_at if method in ranks_at}
+
+    dim_at = rec.dimension_by_turn.get(turn_id, {})
+    err_at = rec.dimension_parse_errors_by_turn.get(turn_id, {})
+    dimension_scores: dict[str, dict[str, list[float | None]]] = {}
+    dimension_parse_errors: dict[str, dict[str, list[bool]]] = {}
+    for method, dims in dim_at.items():
+        dimension_scores[method] = {dim: [score] for dim, score in dims.items()}
+    for method, dims in err_at.items():
+        dimension_parse_errors[method] = {dim: [err] for dim, err in dims.items()}
+
+    return ConversationRecord(
+        path=rec.path,
+        config=rec.config,
+        conversation_id=rec.conversation_id,
+        dataset=rec.dataset,
+        num_turns=1,
+        trimmed_turns=rec.trimmed_turns,
+        methods=methods_at,
+        turn_ids=[turn_id],
+        composite_scores=composite_scores,
+        ranks=ranks,
+        composite_by_turn={turn_id: dict(composite_at)},
+        ranks_by_turn={turn_id: dict(ranks_at)},
+        dimension_by_turn={turn_id: {m: dict(d) for m, d in dim_at.items()}},
+        dimension_parse_errors_by_turn={turn_id: {m: dict(d) for m, d in err_at.items()}},
+        dimension_scores=dimension_scores,
+        dimension_parse_errors=dimension_parse_errors,
+        pairwise_wins=None,
+    )
+
+
 def build_levels(
     records: list[ConversationRecord],
     *,
     min_conversations: int,
 ) -> tuple[list[Level], dict[str, Any]]:
-    """Build the overall / by-length / by-dataset levels, plus a note of skipped groups."""
-    skipped: dict[str, list[str]] = {"by_length": [], "by_dataset": []}
+    """Build overall / by-length / by-dataset / by-turn levels, plus skipped groups."""
+    skipped: dict[str, list[str]] = {"by_length": [], "by_dataset": [], "by_turn": []}
     levels = [
         Level(
             key="overall",
@@ -644,6 +758,35 @@ def build_levels(
                 key=f"dataset_{dataset.lower().replace('-', '_')}",
                 title=f"Dataset: {dataset}",
                 description=f"Conversations sourced from {dataset} (n={len(cohort)}).",
+                cohort=cohort,
+            )
+        )
+
+    # Absolute turn-index levels: pool the overall cohort, but retain only the
+    # score(s) from that turn so conversation means collapse to the turn value.
+    turn_ids = sorted(
+        {tid for rec in records for tid in rec.turn_ids},
+        key=_turn_id_sort_key,
+    )
+    for turn_id in turn_ids:
+        cohort = [
+            sliced
+            for rec in records
+            if (sliced := slice_record_to_turn(rec, turn_id)) is not None
+        ]
+        n_conversations = len({rec.conversation_id for rec in cohort})
+        if n_conversations < min_conversations:
+            skipped["by_turn"].append(f"turn {turn_id} (n={n_conversations})")
+            continue
+        levels.append(
+            Level(
+                key=f"turn_{turn_id}",
+                title=f"Turn {turn_id}",
+                description=(
+                    f"Scores at absolute turn index {turn_id} only, pooled across all "
+                    f"conversations that include that turn (n={n_conversations} "
+                    f"conversations). Later turns draw only from longer conversations."
+                ),
                 cohort=cohort,
             )
         )
@@ -2226,8 +2369,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MIN_CONVERSATIONS_PER_GROUP,
         metavar="N",
         help=(
-            "Minimum number of conversations required to report a conversation-length "
-            f"or dataset subgroup (default: {DEFAULT_MIN_CONVERSATIONS_PER_GROUP})."
+            "Minimum number of conversations required to report a conversation-length, "
+            "dataset, or absolute turn-index subgroup "
+            f"(default: {DEFAULT_MIN_CONVERSATIONS_PER_GROUP})."
         ),
     )
     parser.add_argument(
