@@ -12,8 +12,8 @@ Aggregates one or more per-conversation result JSON files produced by
     (Misleading Static excluded from this chart only; per-panel auto-zoom).
   - Faceted mean +/- SEM lines of per-dimension scores vs. absolute turn index
     (Overall level only; separate generated and template figures, both with
-    Static; Misleading Static excluded; SEM ribbons; n per turn on x-axis;
-    early→late Δ tables; per-panel auto-zoom).
+    Static; Misleading Static excluded; dodged SEM error bars; n per turn on
+    x-axis; early→late Δ tables; per-panel auto-zoom).
   - Score-distribution box plots per method.
   - Collapsible per-dimension bars and box plots.
   - Baseline-relative and generated-vs-template dimension delta charts.
@@ -1758,6 +1758,9 @@ def _turn_leader_label(
     return method_label(winner)
 
 
+_TURN_CHART_DODGE = 0.07
+
+
 def fig_faceted_dimension_by_turn(
     stats_df: pd.DataFrame,
     dimension_stats: pd.DataFrame,
@@ -1768,11 +1771,12 @@ def fig_faceted_dimension_by_turn(
     """Faceted mean ± SEM lines of each rubric dimension vs. absolute turn index.
 
     ``variant`` selects generated or template persona methods (Static / Static Only
-    included on both; Misleading Static omitted). SEM is drawn as shaded ribbons.
-    X-tick labels include the turn-level cohort n. Each panel annotates the turn-1
-    and last-turn leaders. Methods are ordered by overall mean across dimensions
-    (high to low), matching the Cleveland overview. Each panel auto-zooms its
-    y-axis around the observed mean±SEM range.
+    included on both; Misleading Static omitted). SEM is drawn as capped error bars
+    with a small per-method x-offset (dodge) so overlapping series stay readable.
+    Lines connect the dodged marker positions. X-tick labels include the turn-level
+    cohort n. Each panel annotates the turn-1 and last-turn leaders. Methods are
+    ordered by overall mean across dimensions (high to low), matching the Cleveland
+    overview. Each panel auto-zooms its y-axis around the observed mean±SEM range.
     """
     methods_sorted = filter_methods_for_turn_chart(
         _methods_sorted_by_overall_mean(dimension_stats),
@@ -1800,7 +1804,9 @@ def fig_faceted_dimension_by_turn(
         else:
             n_by_turn[turn_id] = int(turn_rows["n_conversations"].max())
 
-    x = np.arange(len(turn_ids))
+    x = np.arange(len(turn_ids), dtype=float)
+    n_methods = len(methods_sorted)
+    dodge_offsets = (np.arange(n_methods) - (n_methods - 1) / 2.0) * _TURN_CHART_DODGE
     tick_labels = [f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids]
     first_turn, last_turn = turn_ids[0], turn_ids[-1]
     n_cols = 2
@@ -1821,29 +1827,23 @@ def fig_faceted_dimension_by_turn(
         sub = df[df["dimension"] == dim]
         panel_lows: list[float] = []
         panel_highs: list[float] = []
-        for method in methods_sorted:
+        for method_i, method in enumerate(methods_sorted):
             method_rows = sub[sub["method"] == method].set_index("turn_id").reindex(turn_ids)
             means = method_rows["mean_score"].to_numpy(dtype=float)
             sems = method_rows["sem"].fillna(0.0).to_numpy(dtype=float)
-            color = method_color(method)
-            ax.plot(
-                x,
+            xd = x + dodge_offsets[method_i]
+            ax.errorbar(
+                xd,
                 means,
+                yerr=sems,
                 label=method_label(method),
-                color=color,
+                color=method_color(method),
                 marker="o",
                 markersize=3.5,
                 linewidth=1.4 if _is_turn_chart_static(method) else 1.2,
+                capsize=2.0,
+                elinewidth=0.8,
                 zorder=3,
-            )
-            ax.fill_between(
-                x,
-                means - sems,
-                means + sems,
-                color=color,
-                alpha=0.18,
-                linewidth=0,
-                zorder=2,
             )
             valid = ~np.isnan(means)
             if valid.any():
@@ -1906,7 +1906,7 @@ def fig_faceted_dimension_by_turn(
     fig.suptitle(title, fontsize=12)
     fig.supxlabel("Turn index (n = conversations with that turn)", fontsize=9)
     fig.supylabel(
-        "Mean score  ·  ribbons = ±1 SEM across conversations",
+        "Mean score  ·  dodged error bars = ±1 SEM across conversations",
         fontsize=9,
     )
     fig.tight_layout(rect=[0, 0, 0.82, 1])
@@ -2378,7 +2378,8 @@ _INTERPRETATION = {
         "Two figures split generated and template persona methods; both include Static "
         "(and Static Only when present). Misleading Static is omitted. Each panel is one "
         "rubric dimension. Lines show that dimension's mean score at each absolute turn "
-        "index; shaded ribbons are ±1 SEM across conversations that include that turn. "
+        "index; capped error bars are ±1 SEM across conversations that include that turn, "
+        "with a small per-method x-offset (dodge) so overlapping series stay readable. "
         "X-tick labels show the turn-level cohort n. Later turns draw only from longer "
         "conversations. Panel annotations name the turn-1 and last-turn leaders (ties "
         "break by overall mean order). Methods are ordered by overall mean across "
