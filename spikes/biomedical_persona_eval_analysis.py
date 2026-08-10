@@ -1865,11 +1865,11 @@ def fig_faceted_dimension_by_turn(
         if leader_bits:
             ax.text(
                 0.02,
-                0.98,
+                0.02,
                 "\n".join(leader_bits),
                 transform=ax.transAxes,
                 ha="left",
-                va="top",
+                va="bottom",
                 fontsize=6.5,
                 color="#333",
                 linespacing=1.25,
