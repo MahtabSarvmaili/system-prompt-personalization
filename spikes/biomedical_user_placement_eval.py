@@ -1,0 +1,865 @@
+"""Compare personalized prompts in the system vs user message channel.
+
+Reuses cached system prompts and history from
+``spikes/results/biomedical_eval/conversations/``. For each personalized
+method (everything except ``static`` and ``misleading_static``):
+
+  - system prompt = the cached ``static`` prompt
+  - user prompt   = cached personalized system-prompt text prepended (no label)
+                    to the usual RAG user prompt
+
+Does not regenerate ``static`` answers. Generation and evaluation are
+separable so only one model server needs to be up at a time.
+
+Outputs are isolated under
+``spikes/results/biomedical_eval_user_placement/`` and never overwrite the
+main biomedical eval caches.
+
+Examples:
+
+    # Generate user-placement answers (generation model on :8080):
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --generate-only
+
+    # Judge those answers (judge model on :8080):
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --evaluate-only
+
+    # Print score deltas vs existing system-placement evaluations:
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --compare
+
+    # Subset / override conversations:
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --conversation-indices 45,187 --generate-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+_src_path = str(Path(__file__).resolve().parents[1] / "src")
+if _src_path not in sys.path:
+    sys.path.insert(0, _src_path)
+
+from generation.vllm_generator import VllmGenerator, _is_context_length_error
+
+try:
+    from spikes.answer_similarity import attach_judge_rankings, score_generated_answers
+    from spikes.biomedical_persona_eval import (
+        DEFAULT_INPUT,
+        DEFAULT_MODEL,
+        DEFAULT_MODEL_BASE_URL,
+        TEMPERATURE,
+        _build_evaluation_turns,
+        _build_rag_query_prompt,
+        _compact_structured_persona,
+        compute_method_average_scores,
+        format_emg_evidence,
+        format_jsonl_persona_as_user_profile,
+        format_mem0g_evidence,
+        load_conversations,
+    )
+    from spikes.rubric_judge import rubric_judge_answers
+except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
+    from answer_similarity import attach_judge_rankings, score_generated_answers  # type: ignore
+    from biomedical_persona_eval import (  # type: ignore
+        DEFAULT_INPUT,
+        DEFAULT_MODEL,
+        DEFAULT_MODEL_BASE_URL,
+        TEMPERATURE,
+        _build_evaluation_turns,
+        _build_rag_query_prompt,
+        _compact_structured_persona,
+        compute_method_average_scores,
+        format_emg_evidence,
+        format_jsonl_persona_as_user_profile,
+        format_mem0g_evidence,
+        load_conversations,
+    )
+    from rubric_judge import rubric_judge_answers  # type: ignore
+
+logger = logging.getLogger(__name__)
+
+# Match the judge used for existing system-placement rubric caches so absolute
+# scores are comparable. Both gen and judge default to :8080 (only one runs
+# at a time via --generate-only / --evaluate-only).
+DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.6-35B-A3B"
+DEFAULT_JUDGE_BASE_URL = DEFAULT_MODEL_BASE_URL
+
+SOURCE_RESULTS_DIR = Path("spikes/results/biomedical_eval")
+SOURCE_CONVERSATIONS_DIR = SOURCE_RESULTS_DIR / "conversations"
+SOURCE_EVALUATIONS_DIR = SOURCE_RESULTS_DIR / "evaluations"
+
+RESULTS_DIR = Path("spikes/results/biomedical_eval_user_placement")
+CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
+EVALUATIONS_DIR = RESULTS_DIR / "evaluations"
+
+DEFAULT_CONVERSATION_INDICES = [45, 37, 187, 117, 170]
+
+PERSONALIZED_METHODS = [
+    "structured_persona_and_history",
+    "structured_persona_and_history_template",
+    "freeform_persona_and_history",
+    "freeform_persona_and_history_template",
+    "emg_persona_and_history",
+    "emg_persona_and_history_template",
+    "mem0g_persona_and_history",
+    "mem0g_persona_and_history_template",
+]
+
+EXCLUDED_METHODS = frozenset({"static", "misleading_static"})
+
+
+# ---------------------------------------------------------------------------
+# Paths / IO
+# ---------------------------------------------------------------------------
+
+
+def _slug_model(model: str) -> str:
+    return model.replace("/", "_").replace(":", "_")
+
+
+def _source_conversation_cache_path(conversation_index: int, model: str, think: bool) -> Path:
+    model_slug = _slug_model(model)
+    think_suffix = "_think" if think else ""
+    return (
+        SOURCE_CONVERSATIONS_DIR
+        / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
+    )
+
+
+def _source_evaluation_cache_path(
+    conversation_index: int,
+    model: str,
+    judge_model: str,
+    *,
+    think: bool = False,
+    judge_think: bool = False,
+) -> Path:
+    model_slug = _slug_model(model)
+    judge_slug = _slug_model(judge_model)
+    think_suffix = "_think" if think else ""
+    judge_think_suffix = "_judgethink" if judge_think else ""
+    return (
+        SOURCE_EVALUATIONS_DIR
+        / (
+            f"conv_{conversation_index}_{model_slug}{think_suffix}"
+            f"_{judge_slug}{judge_think_suffix}_rubric-only.json"
+        )
+    )
+
+
+def _user_conversation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
+    model_slug = _slug_model(run_config["model"])
+    think_suffix = "_think" if run_config.get("think") else ""
+    return CONVERSATIONS_DIR / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
+
+
+def _user_evaluation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
+    model_slug = _slug_model(run_config["model"])
+    judge_slug = _slug_model(run_config["judge_model"])
+    think_suffix = "_think" if run_config.get("think") else ""
+    judge_think_suffix = "_judgethink" if run_config.get("judge_think") else ""
+    judge_mode = run_config.get("judge_mode", "rubric-only")
+    return (
+        EVALUATIONS_DIR
+        / (
+            f"conv_{conversation_index}_{model_slug}{think_suffix}"
+            f"_{judge_slug}{judge_think_suffix}_{judge_mode}.json"
+        )
+    )
+
+
+def _load_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        with path.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        logger.warning("Failed to load %s", path, exc_info=True)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# Generation
+# ---------------------------------------------------------------------------
+
+
+def _prepend_personalization(personalization: str, rag_prompt: str) -> str:
+    """Prepend cached personalization text to the RAG user prompt (no label)."""
+    return f"{personalization}\n\n{rag_prompt}"
+
+
+def generate_user_placement_answers(
+    history: list[dict[str, Any]],
+    personalization_prompts: dict[str, str],
+    static_system_prompt: str,
+    generator: VllmGenerator,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Generate answers with personalization in the user message.
+
+    Returns ``(generated_answers, skipped_methods)``. Methods that hit a
+    context-length error are skipped so the rest of the conversation can
+    still complete.
+    """
+    generated: dict[str, list[str]] = {}
+    skipped: list[str] = []
+
+    for name, personalization in personalization_prompts.items():
+        answers: list[str] = []
+        prior_history: list[dict[str, Any]] = []
+        try:
+            for turn in history:
+                rag_prompt = _build_rag_query_prompt(
+                    turn["query"],
+                    turn.get("contexts", []),
+                    prior_history,
+                )
+                user_prompt = _prepend_personalization(personalization, rag_prompt)
+                answer = generator.generate(
+                    user_prompt,
+                    system_prompt=static_system_prompt,
+                )
+                answers.append(answer)
+                prior_history.append({"query": turn["query"], "response": answer})
+        except Exception as exc:
+            if not _is_context_length_error(exc):
+                raise
+            logger.warning(
+                "  Method %s hit context length limit; skipping. Error: %s",
+                name,
+                exc,
+            )
+            skipped.append(name)
+            continue
+        generated[name] = answers
+        logger.info("  Generated %s (%d turns)", name, len(answers))
+
+    return generated, skipped
+
+
+def run_generate_conversation(
+    conversation_index: int,
+    generator: VllmGenerator,
+    run_config: dict[str, Any],
+    *,
+    force_regenerate: bool = False,
+) -> dict[str, Any]:
+    """Build/reuse the user-placement generation cache for one conversation."""
+    out_path = _user_conversation_cache_path(conversation_index, run_config)
+    if out_path.exists() and not force_regenerate:
+        cached = _load_json(out_path)
+        if cached is not None and "generated_answers" in cached:
+            logger.info(
+                "Conversation index=%d: loading cached user-placement generation from %s",
+                conversation_index,
+                out_path,
+            )
+            return cached
+
+    source_path = _source_conversation_cache_path(
+        conversation_index,
+        run_config["model"],
+        bool(run_config.get("think")),
+    )
+    source = _load_json(source_path)
+    if source is None:
+        raise FileNotFoundError(
+            f"Source generation cache missing for conversation index={conversation_index}: "
+            f"{source_path}. Run biomedical_persona_eval.py generation first."
+        )
+
+    history = source["history"]
+    system_prompts = source["system_prompts"]
+    static_prompt = system_prompts.get("static")
+    if not static_prompt:
+        raise ValueError(
+            f"Source cache {source_path} has no 'static' system prompt."
+        )
+
+    personalization_prompts = {
+        name: system_prompts[name]
+        for name in PERSONALIZED_METHODS
+        if name in system_prompts
+    }
+    missing = [n for n in PERSONALIZED_METHODS if n not in system_prompts]
+    if missing:
+        logger.warning(
+            "Conversation index=%d: source cache missing methods %s; continuing without them.",
+            conversation_index,
+            missing,
+        )
+
+    logger.info(
+        "Conversation index=%d id=%s: generating user-placement answers "
+        "(%d methods × %d turns)...",
+        conversation_index,
+        source.get("conversation_id", "?"),
+        len(personalization_prompts),
+        len(history),
+    )
+    generated_answers, skipped = generate_user_placement_answers(
+        history,
+        personalization_prompts,
+        static_prompt,
+        generator,
+    )
+    if skipped:
+        logger.warning(
+            "Conversation index=%d: skipped methods due to context length: %s",
+            conversation_index,
+            skipped,
+        )
+    if not generated_answers:
+        raise RuntimeError(
+            f"Conversation index={conversation_index}: all personalized methods "
+            "were skipped due to context length errors."
+        )
+
+    payload = {
+        "placement": "user",
+        "conversation_index": conversation_index,
+        "conversation_id": source.get("conversation_id"),
+        "source_cache": str(source_path),
+        "history": history,
+        "structured_persona": source.get("structured_persona", {}),
+        "freeform_persona": source.get("freeform_persona", ""),
+        "emg_persona": source.get("emg_persona", {}),
+        "mem0g_persona": source.get("mem0g_persona", {}),
+        "static_system_prompt": static_prompt,
+        "personalization_prompts": {
+            name: personalization_prompts[name] for name in generated_answers
+        },
+        # For the judge API: every candidate used the same static system prompt.
+        "system_prompts": {name: static_prompt for name in generated_answers},
+        "generated_answers": generated_answers,
+        "reference_answers": source["reference_answers"],
+        "trimmed_turns": source.get("trimmed_turns", 0),
+        "skipped_methods": skipped,
+        "config": {
+            "model": run_config["model"],
+            "base_url": run_config["base_url"],
+            "think": run_config.get("think", False),
+            "temperature": run_config.get("temperature", TEMPERATURE),
+            "placement": "user",
+        },
+    }
+    _save_json(out_path, payload)
+    logger.info("  User-placement generation cached to %s", out_path)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+
+
+def _judge_user_profile(conversation: dict[str, Any]) -> str | None:
+    jsonl_persona = conversation.get("metadata", {}).get("persona")
+    if isinstance(jsonl_persona, dict) and jsonl_persona:
+        return format_jsonl_persona_as_user_profile(jsonl_persona)
+    return None
+
+
+def build_user_placement_result(
+    conversation: dict[str, Any],
+    gen_data: dict[str, Any],
+    turn_similarities: list[dict[str, Any]],
+    judge_rankings: list[dict[str, Any]],
+    run_config: dict[str, Any],
+) -> dict[str, Any]:
+    history = gen_data["history"]
+    context_counts = {
+        turn["turn_id"]: len(turn.get("contexts", [])) for turn in history
+    }
+    emg_persona = gen_data.get("emg_persona", {})
+    mem0g_persona = gen_data.get("mem0g_persona", {})
+
+    return {
+        "config": {
+            **run_config,
+            "conversation_index": gen_data["conversation_index"],
+            "placement": "user",
+        },
+        "conversation": {
+            "id": gen_data.get("conversation_id") or conversation.get("conversation_id"),
+            "trimmed_turns": gen_data.get("trimmed_turns", 0),
+            "turns": [
+                {
+                    "turn_id": turn["turn_id"],
+                    "query": turn["query"],
+                    "context_count": context_counts.get(turn["turn_id"], 0),
+                    "reference_response": turn.get("response", ""),
+                    "exact_answer": turn.get("exact_answer"),
+                }
+                for turn in history
+            ],
+        },
+        "personas": {
+            "structured": _compact_structured_persona(
+                gen_data.get("structured_persona", {})
+            ),
+            "freeform": gen_data.get("freeform_persona", ""),
+            "emg": emg_persona,
+            "mem0g": mem0g_persona,
+            "emg_evidence": format_emg_evidence(emg_persona),
+            "mem0g_evidence": format_mem0g_evidence(mem0g_persona),
+        },
+        "static_system_prompt": gen_data.get("static_system_prompt", ""),
+        "personalization_prompts": gen_data.get("personalization_prompts", {}),
+        "system_prompts": gen_data.get("system_prompts", {}),
+        "skipped_methods": gen_data.get("skipped_methods", []),
+        "evaluation": {
+            "method_averages": compute_method_average_scores(turn_similarities),
+            "turns": _build_evaluation_turns(turn_similarities, judge_rankings),
+        },
+    }
+
+
+def run_evaluate_conversation(
+    conversation: dict[str, Any],
+    conversation_index: int,
+    judge: VllmGenerator,
+    run_config: dict[str, Any],
+    *,
+    force_reevaluate: bool = False,
+) -> dict[str, Any]:
+    """Judge cached user-placement answers for one conversation."""
+    eval_path = _user_evaluation_cache_path(conversation_index, run_config)
+    if eval_path.exists() and not force_reevaluate:
+        cached = _load_json(eval_path)
+        if cached is not None and "evaluation" in cached:
+            logger.info(
+                "Conversation index=%d: loading cached user-placement evaluation from %s",
+                conversation_index,
+                eval_path,
+            )
+            return cached
+
+    gen_path = _user_conversation_cache_path(conversation_index, run_config)
+    gen_data = _load_json(gen_path)
+    if gen_data is None or "generated_answers" not in gen_data:
+        raise FileNotFoundError(
+            f"--evaluate-only requires cached user-placement generation for "
+            f"conversation index={conversation_index} at {gen_path}. "
+            f"Run with --generate-only first."
+        )
+
+    generated_answers = gen_data["generated_answers"]
+    reference_answers = gen_data["reference_answers"]
+    history = gen_data["history"]
+    system_prompts = gen_data.get("system_prompts") or {
+        name: gen_data.get("static_system_prompt", "") for name in generated_answers
+    }
+
+    turn_similarities = score_generated_answers(
+        reference_answers,
+        generated_answers,
+        None,
+        metric="none",
+    )
+
+    logger.info(
+        "Conversation index=%d: running rubric judge "
+        "(%d candidates × ~9 LLM calls × %d turns)...",
+        conversation_index,
+        len(generated_answers),
+        len(history),
+    )
+    judge_rankings = rubric_judge_answers(
+        reference_answers,
+        generated_answers,
+        system_prompts,
+        history,
+        judge,
+        user_profile=_judge_user_profile(conversation),
+    )
+    if judge_rankings:
+        turn_similarities = attach_judge_rankings(turn_similarities, judge_rankings)
+
+    result = build_user_placement_result(
+        conversation,
+        gen_data,
+        turn_similarities,
+        judge_rankings,
+        run_config,
+    )
+    _save_json(eval_path, result)
+    logger.info("  User-placement evaluation cached to %s", eval_path)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Comparison vs system-placement baselines
+# ---------------------------------------------------------------------------
+
+
+def _method_scores_from_eval(eval_data: dict[str, Any]) -> dict[str, float]:
+    averages = eval_data.get("evaluation", {}).get("method_averages", {})
+    out: dict[str, float] = {}
+    for name, entry in averages.items():
+        score = entry.get("score") if isinstance(entry, dict) else None
+        if isinstance(score, (int, float)):
+            out[name] = float(score)
+    return out
+
+
+def _dimension_means_from_eval(
+    eval_data: dict[str, Any],
+) -> dict[str, dict[str, float]]:
+    dims: dict[str, dict[str, list[float]]] = {}
+    for turn in eval_data.get("evaluation", {}).get("turns", []):
+        for name, cand in turn.get("candidates", {}).items():
+            for dim, val in (cand.get("dimension_scores") or {}).items():
+                score = val.get("score") if isinstance(val, dict) else val
+                if isinstance(score, (int, float)):
+                    dims.setdefault(name, {}).setdefault(dim, []).append(float(score))
+    return {
+        name: {dim: sum(vals) / len(vals) for dim, vals in dim_map.items()}
+        for name, dim_map in dims.items()
+    }
+
+
+def compare_conversation(
+    conversation_index: int,
+    run_config: dict[str, Any],
+) -> None:
+    """Print composite and key-dimension deltas: user_placement − system_placement."""
+    user_path = _user_evaluation_cache_path(conversation_index, run_config)
+    system_path = _source_evaluation_cache_path(
+        conversation_index,
+        run_config["model"],
+        run_config["judge_model"],
+        think=bool(run_config.get("think")),
+        judge_think=bool(run_config.get("judge_think")),
+    )
+    user_data = _load_json(user_path)
+    system_data = _load_json(system_path)
+    if user_data is None:
+        print(f"conv {conversation_index}: missing user-placement eval at {user_path}")
+        return
+    if system_data is None:
+        print(
+            f"conv {conversation_index}: missing system-placement eval at {system_path}"
+        )
+        return
+
+    user_scores = _method_scores_from_eval(user_data)
+    system_scores = _method_scores_from_eval(system_data)
+    user_dims = _dimension_means_from_eval(user_data)
+    system_dims = _dimension_means_from_eval(system_data)
+    skipped = user_data.get("skipped_methods") or []
+
+    n_turns = len(user_data.get("conversation", {}).get("turns", []))
+    print(
+        f"\n=== conv {conversation_index} "
+        f"({user_data.get('conversation', {}).get('id', '?')}, "
+        f"{n_turns} turns) — Δ = user_placement − system_placement ==="
+    )
+    if skipped:
+        print(f"  skipped (context length): {', '.join(skipped)}")
+
+    header = (
+        f"{'method':45s} {'sys':>7s} {'user':>7s} {'Δ':>7s} "
+        f"{'Δpref':>7s} {'Δexprt':>7s}"
+    )
+    print(header)
+    print("-" * len(header))
+
+    shared = sorted(set(user_scores) & set(system_scores) - EXCLUDED_METHODS)
+    deltas: list[float] = []
+    for name in shared:
+        sys_s = system_scores[name]
+        usr_s = user_scores[name]
+        delta = usr_s - sys_s
+        deltas.append(delta)
+        pref_s = system_dims.get(name, {}).get("preference_alignment")
+        pref_u = user_dims.get(name, {}).get("preference_alignment")
+        exp_s = system_dims.get(name, {}).get("expertise_calibration")
+        exp_u = user_dims.get(name, {}).get("expertise_calibration")
+        d_pref = (
+            f"{pref_u - pref_s:+.3f}"
+            if isinstance(pref_s, float) and isinstance(pref_u, float)
+            else "   n/a"
+        )
+        d_exp = (
+            f"{exp_u - exp_s:+.3f}"
+            if isinstance(exp_s, float) and isinstance(exp_u, float)
+            else "   n/a"
+        )
+        print(
+            f"{name:45s} {sys_s:7.3f} {usr_s:7.3f} {delta:+7.3f} "
+            f"{d_pref:>7s} {d_exp:>7s}"
+        )
+
+    if deltas:
+        print(
+            f"{'MEAN (shared methods)':45s} {'':>7s} {'':>7s} "
+            f"{sum(deltas) / len(deltas):+7.3f}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _parse_indices(raw: str) -> list[int]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("conversation index list is empty")
+    indices: list[int] = []
+    for part in parts:
+        try:
+            indices.append(int(part))
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid conversation index {part!r}; expected integers"
+            ) from exc
+    return indices
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Regenerate biomedical persona answers with personalization moved "
+            "into the user prompt (static system prompt), then rubric-judge "
+            "and compare against existing system-placement evaluations."
+        ),
+    )
+    parser.add_argument(
+        "--conversation-indices",
+        type=_parse_indices,
+        default=None,
+        metavar="IDX,IDX,...",
+        help=(
+            "Comma-separated conversation indices to run "
+            f"(default: {','.join(map(str, DEFAULT_CONVERSATION_INDICES))})."
+        ),
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Generation model (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_MODEL_BASE_URL,
+        help=f"Generation vLLM base URL (default: {DEFAULT_MODEL_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--think",
+        action="store_true",
+        default=False,
+        help="Enable chain-of-thought for the generation model.",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default=DEFAULT_JUDGE_MODEL,
+        help=(
+            f"Judge model (default: {DEFAULT_JUDGE_MODEL}; matches existing "
+            "system-placement rubric caches)."
+        ),
+    )
+    parser.add_argument(
+        "--judge-base-url",
+        default=DEFAULT_JUDGE_BASE_URL,
+        help=f"Judge vLLM base URL (default: {DEFAULT_JUDGE_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--judge-think",
+        action="store_true",
+        default=None,
+        help="Enable chain-of-thought for the judge. Defaults to --think when unset.",
+    )
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
+        "--generate-only",
+        action="store_true",
+        default=False,
+        help="Only generate and cache user-placement answers (no judge).",
+    )
+    mode_group.add_argument(
+        "--evaluate-only",
+        action="store_true",
+        default=False,
+        help="Only rubric-judge cached user-placement answers.",
+    )
+    mode_group.add_argument(
+        "--compare",
+        action="store_true",
+        default=False,
+        help=(
+            "Only print user−system score deltas from existing evaluation "
+            "caches (no LLM calls)."
+        ),
+    )
+    parser.add_argument(
+        "--force-regenerate",
+        action="store_true",
+        default=False,
+        help="Ignore existing user-placement generation caches and regenerate.",
+    )
+    parser.add_argument(
+        "--force-reevaluate",
+        action="store_true",
+        default=False,
+        help="Ignore existing user-placement evaluation caches and re-judge.",
+    )
+    return parser
+
+
+def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
+    judge_think = args.think if args.judge_think is None else args.judge_think
+    if args.generate_only:
+        mode = "generate_only"
+    elif args.evaluate_only:
+        mode = "evaluate_only"
+    else:
+        mode = "compare"
+    return {
+        "input": str(DEFAULT_INPUT),
+        "model": args.model,
+        "base_url": args.base_url,
+        "think": args.think,
+        "judge_model": args.judge_model,
+        "judge_base_url": args.judge_base_url,
+        "judge_think": judge_think,
+        "temperature": TEMPERATURE,
+        "mode": mode,
+        "judge_mode": "rubric-only",
+        "placement": "user",
+        "conversation_indices": (
+            args.conversation_indices or list(DEFAULT_CONVERSATION_INDICES)
+        ),
+    }
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    run_config = _build_run_config(args)
+    mode = run_config["mode"]
+    indices: list[int] = list(run_config["conversation_indices"])
+
+    if mode == "compare":
+        for idx in indices:
+            compare_conversation(idx, run_config)
+        return
+
+    conversations = load_conversations(Path(run_config["input"]))
+    last = len(conversations) - 1
+    for idx in indices:
+        if idx < 0 or idx > last:
+            raise SystemExit(
+                f"Conversation index {idx} out of range (valid: 0..{last})."
+            )
+
+    generator: VllmGenerator | None = None
+    if mode == "generate_only":
+        generator = VllmGenerator(
+            args.model,
+            base_url=args.base_url,
+            think=args.think or None,
+            temperature=TEMPERATURE,
+        )
+
+    judge: VllmGenerator | None = None
+    if mode == "evaluate_only":
+        needs_judge = args.force_reevaluate or any(
+            _load_json(_user_evaluation_cache_path(idx, run_config)) is None
+            for idx in indices
+        )
+        if needs_judge:
+            judge = VllmGenerator(
+                run_config["judge_model"],
+                base_url=run_config["judge_base_url"],
+                think=run_config["judge_think"] or None,
+                temperature=TEMPERATURE,
+            )
+
+    for conversation_index in indices:
+        conversation = conversations[conversation_index]
+        try:
+            if mode == "generate_only":
+                assert generator is not None
+                gen_data = run_generate_conversation(
+                    conversation_index,
+                    generator,
+                    run_config,
+                    force_regenerate=args.force_regenerate,
+                )
+                print(
+                    f"Generation cached: "
+                    f"{_user_conversation_cache_path(conversation_index, run_config)} "
+                    f"({len(gen_data.get('generated_answers', {}))} methods, "
+                    f"skipped={gen_data.get('skipped_methods', [])})",
+                    flush=True,
+                )
+
+            if mode == "evaluate_only":
+                if judge is None:
+                    # All selected conversations already had eval caches.
+                    eval_path = _user_evaluation_cache_path(
+                        conversation_index, run_config
+                    )
+                    cached = _load_json(eval_path)
+                    if cached is None:
+                        raise RuntimeError(
+                            f"No judge client and no evaluation cache at {eval_path}"
+                        )
+                    result = cached
+                    logger.info(
+                        "Conversation index=%d: using cached evaluation (judge not needed).",
+                        conversation_index,
+                    )
+                else:
+                    result = run_evaluate_conversation(
+                        conversation,
+                        conversation_index,
+                        judge,
+                        run_config,
+                        force_reevaluate=args.force_reevaluate,
+                    )
+                eval_path = _user_evaluation_cache_path(conversation_index, run_config)
+                print(f"Evaluation cached: {eval_path}", flush=True)
+                averages = result.get("evaluation", {}).get("method_averages", {})
+                if averages:
+                    print("  method averages (composite):", flush=True)
+                    for name in sorted(averages):
+                        score = averages[name].get("score")
+                        if isinstance(score, (int, float)):
+                            print(f"    {name}: {score:.4f}", flush=True)
+
+        except Exception:
+            logger.exception(
+                "Conversation index=%d failed; skipping to next.",
+                conversation_index,
+            )
+            continue
+
+    if mode == "evaluate_only":
+        print("\n---- Comparison vs system-placement (where both caches exist) ----")
+        for idx in indices:
+            compare_conversation(idx, run_config)
+
+
+if __name__ == "__main__":
+    main()
