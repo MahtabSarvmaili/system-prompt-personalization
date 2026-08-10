@@ -10,6 +10,8 @@ Aggregates one or more per-conversation result JSON files produced by
     (Misleading Static excluded from this chart only; per-panel auto-zoom).
   - Faceted horizontal box plots of per-dimension score distributions by method
     (Misleading Static excluded from this chart only; per-panel auto-zoom).
+  - Faceted mean +/- SEM lines of per-dimension scores vs. absolute turn index
+    (Overall level only; Misleading Static excluded; per-panel auto-zoom).
   - Score-distribution box plots per method.
   - Collapsible per-dimension bars and box plots.
   - Baseline-relative and generated-vs-template dimension delta charts.
@@ -944,6 +946,74 @@ def compute_dimension_winners(dimension_stats: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def compute_dimension_by_turn_stats(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+    *,
+    min_conversations: int,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Mean/SEM of each rubric dimension at every absolute turn index.
+
+    Values are pooled by ``conversation_id`` (so static_only + personalized runs
+    for the same conversation merge). Null dimension scores are dropped. Turn
+    indexes with fewer than ``min_conversations`` contributing conversations are
+    omitted and listed in the skipped return value.
+    """
+    # conv_id -> turn_id -> method -> dimension -> score
+    merged: dict[str, dict[str, dict[str, dict[str, float]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(dict))
+    )
+    for rec in cohort:
+        for turn_id, methods_dims in rec.dimension_by_turn.items():
+            for method, dims in methods_dims.items():
+                for dim, score in dims.items():
+                    if score is not None:
+                        merged[rec.conversation_id][turn_id][method][dim] = float(score)
+
+    all_turn_ids = sorted(
+        {turn_id for per_turn in merged.values() for turn_id in per_turn},
+        key=_turn_id_sort_key,
+    )
+
+    rows: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for turn_id in all_turn_ids:
+        n_conversations = sum(1 for per_turn in merged.values() if turn_id in per_turn)
+        if n_conversations < min_conversations:
+            skipped.append(f"turn {turn_id} (n={n_conversations})")
+            continue
+        for method in methods:
+            for dim in dimensions:
+                values = [
+                    per_turn[turn_id][method][dim]
+                    for per_turn in merged.values()
+                    if (
+                        turn_id in per_turn
+                        and method in per_turn[turn_id]
+                        and dim in per_turn[turn_id][method]
+                    )
+                ]
+                n = len(values)
+                mean = float(np.mean(values)) if n else float("nan")
+                sem = (
+                    float(scipy_stats.sem(values))
+                    if n > 1
+                    else 0.0 if n == 1 else float("nan")
+                )
+                rows.append({
+                    "turn_id": turn_id,
+                    "method": method,
+                    "label": method_label(method),
+                    "dimension": dim,
+                    "dimension_label": dimension_label(dim),
+                    "n_conversations": n,
+                    "mean_score": mean,
+                    "sem": sem,
+                })
+    return pd.DataFrame(rows), skipped
+
+
 def compute_baseline_dimension_deltas(
     cohort: list[ConversationRecord], methods: list[str], baseline: str
 ) -> pd.DataFrame:
@@ -1545,6 +1615,107 @@ def fig_faceted_dimension_boxes(
     return _fig_to_data_uri(fig)
 
 
+def fig_faceted_dimension_by_turn(
+    stats_df: pd.DataFrame,
+    dimension_stats: pd.DataFrame,
+    title: str,
+) -> str:
+    """Faceted mean ± SEM lines of each rubric dimension vs. absolute turn index.
+
+    Misleading Static is omitted from this chart only. Methods are ordered by
+    overall mean across dimensions (high to low), matching the Cleveland overview.
+    Each panel auto-zooms its y-axis around the observed mean±SEM range.
+    """
+    methods_sorted = _methods_sorted_by_overall_mean(dimension_stats)
+    if not methods_sorted or stats_df.empty:
+        return _empty_figure(title, "No per-turn dimension scores available")
+
+    df = stats_df.dropna(subset=["mean_score"]).copy()
+    df = df[df["method"] != "misleading_static"]
+    df = df[df["method"].isin(methods_sorted)]
+    if df.empty:
+        return _empty_figure(title, "No per-turn dimension scores available")
+
+    turn_ids = sorted(df["turn_id"].unique().tolist(), key=_turn_id_sort_key)
+    dimensions = [d for d in DIMENSION_ORDER if d in set(df["dimension"])]
+    if not dimensions:
+        return _empty_figure(title, "No per-turn dimension scores available")
+
+    x = np.arange(len(turn_ids))
+    n_cols = 2
+    n_rows = max(1, math.ceil(len(dimensions) / n_cols))
+    fig, axes = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(12.0, 2.15 * n_rows + 1.2),
+        sharex=True,
+        sharey=False,
+    )
+    axes_flat = np.asarray(axes).ravel()
+
+    last_i = -1
+    for i, dim in enumerate(dimensions):
+        last_i = i
+        ax = axes_flat[i]
+        sub = df[df["dimension"] == dim]
+        panel_lows: list[float] = []
+        panel_highs: list[float] = []
+        for method in methods_sorted:
+            method_rows = sub[sub["method"] == method].set_index("turn_id").reindex(turn_ids)
+            means = method_rows["mean_score"].to_numpy(dtype=float)
+            sems = method_rows["sem"].fillna(0.0).to_numpy(dtype=float)
+            ax.errorbar(
+                x,
+                means,
+                yerr=sems,
+                label=method_label(method),
+                color=method_color(method),
+                marker="o",
+                markersize=3.5,
+                linewidth=1.2,
+                capsize=2.0,
+                elinewidth=0.8,
+            )
+            valid = ~np.isnan(means)
+            if valid.any():
+                panel_lows.append(float(np.nanmin(means[valid] - sems[valid])))
+                panel_highs.append(float(np.nanmax(means[valid] + sems[valid])))
+
+        if panel_lows:
+            ax.set_ylim(*_padded_score_limits(min(panel_lows), max(panel_highs)))
+        else:
+            ax.set_ylim(0.0, 1.0)
+        ax.set_title(dimension_label(dim), fontsize=10, pad=4)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.tick_params(axis="both", labelsize=8)
+        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
+        ax.set_xticks(x)
+        ax.set_xticklabels([str(t) for t in turn_ids])
+
+    for j in range(last_i + 1, len(axes_flat)):
+        axes_flat[j].axis("off")
+
+    handles, labels = axes_flat[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="center left",
+            bbox_to_anchor=(1.01, 0.5),
+            fontsize=7.5,
+            frameon=False,
+        )
+    fig.suptitle(title, fontsize=12)
+    fig.supxlabel("Turn index", fontsize=9)
+    fig.supylabel(
+        "Mean score  ·  error bars = ±1 SEM across conversations",
+        fontsize=9,
+    )
+    fig.tight_layout(rect=[0, 0, 0.82, 1])
+    return _fig_to_data_uri(fig)
+
+
 def fig_box_scores(
     matrix: pd.DataFrame,
     methods: list[str],
@@ -1662,6 +1833,8 @@ class LevelResult:
     null_rate_table: pd.DataFrame
     significance_table: pd.DataFrame
     pairwise_win_rates: pd.DataFrame | None
+    dimension_by_turn_stats: pd.DataFrame | None = None
+    skipped_dimension_turns: list[str] = field(default_factory=list)
     figures: dict[str, Any] = field(default_factory=dict)
 
 
@@ -1672,6 +1845,7 @@ def process_level(
     axes: AxisConfig,
     include_dimension_breakdowns: bool,
     baseline_method: str,
+    min_conversations: int = DEFAULT_MIN_CONVERSATIONS_PER_GROUP,
 ) -> LevelResult:
     methods = order_methods({m for rec in level.cohort for m in rec.methods})
     composite_matrix = build_composite_matrix(level.cohort, methods)
@@ -1685,11 +1859,19 @@ def process_level(
     dimension_winners = compute_dimension_winners(dimension_stats)
     baseline_dimension_deltas = None
     generated_template_deltas: dict[str, pd.DataFrame] = {}
+    dimension_by_turn_stats: pd.DataFrame | None = None
+    skipped_dimension_turns: list[str] = []
     if include_dimension_breakdowns:
         baseline_dimension_deltas = compute_baseline_dimension_deltas(
             level.cohort, methods, baseline_method
         )
         generated_template_deltas = compute_generated_template_deltas(level.cohort, methods)
+        dimension_by_turn_stats, skipped_dimension_turns = compute_dimension_by_turn_stats(
+            level.cohort,
+            methods,
+            DIMENSION_ORDER,
+            min_conversations=min_conversations,
+        )
     win_rate_table = compute_win_rate_table(level.cohort, methods)
     null_rate_table = compute_null_rate_table(level.cohort, methods, DIMENSION_ORDER)
     significance_table = compute_significance_table(composite_matrix, methods, alpha)
@@ -1716,6 +1898,12 @@ def process_level(
         ),
     }
     if include_dimension_breakdowns:
+        assert dimension_by_turn_stats is not None
+        figures["dimension_by_turn"] = fig_faceted_dimension_by_turn(
+            dimension_by_turn_stats,
+            dimension_stats,
+            f"Rubric Dimension Scores vs. Turn Index (mean ± SEM) — {level.title}",
+        )
         figures["dimension_bars"] = {}
         figures["dimension_boxes"] = {}
         for dimension in DIMENSION_ORDER:
@@ -1782,6 +1970,8 @@ def process_level(
         null_rate_table=null_rate_table,
         significance_table=significance_table,
         pairwise_win_rates=pairwise_win_rates,
+        dimension_by_turn_stats=dimension_by_turn_stats,
+        skipped_dimension_turns=skipped_dimension_turns,
         figures=figures,
     )
 
@@ -1831,6 +2021,8 @@ def save_level_tables(level_result: LevelResult, tables_root: Path) -> None:
             out_dir,
             "pairwise_win_rates",
         )
+    if level_result.dimension_by_turn_stats is not None:
+        _save_table(level_result.dimension_by_turn_stats, out_dir, "dimension_by_turn_stats")
 
 
 # ---------------------------------------------------------------------------
@@ -1955,6 +2147,15 @@ _INTERPRETATION = {
         "match the mean±SEM overview above. Each panel always auto-zooms its x-axis "
         "around box-plot whiskers (independent of --zoom-axes)."
     ),
+    "dimension_by_turn": (
+        "Each panel is one rubric dimension. Lines show that dimension's mean score at "
+        "each absolute turn index (±1 SEM across conversations that include that turn). "
+        "Later turns draw only from longer conversations. Methods are ordered by overall "
+        "mean across dimensions (high to low). Misleading Static is omitted from this "
+        "chart only. Each panel auto-zooms its y-axis around the observed mean±SEM range. "
+        "Turns with fewer than --min-conversations-per-group contributing conversations "
+        "are skipped."
+    ),
     "dimension_bar": (
         "Each chart isolates one rubric dimension and sorts methods by mean score. "
         "Error bars show ±1 SEM across conversations, and n is always shown because "
@@ -2055,6 +2256,20 @@ def render_level_section(level_result: LevelResult) -> str:
         f'alt="Faceted dimension score distribution box plots"></div>'
     )
     parts.append(f'<div class="interp">{_INTERPRETATION["dimension_box_facets"]}</div>')
+
+    if "dimension_by_turn" in level_result.figures:
+        parts.append('<h3 class="subhead">Rubric Dimension Scores vs. Turn Index</h3>')
+        parts.append(f'<div class="interp">{_INTERPRETATION["dimension_by_turn"]}</div>')
+        if level_result.skipped_dimension_turns:
+            parts.append(
+                f'<div class="badge-warn">⚠ Skipped turn index(es) with too few '
+                f'conversations (below --min-conversations-per-group): '
+                f'{escape(", ".join(level_result.skipped_dimension_turns))}</div>'
+            )
+        parts.append(
+            f'<div class="figure-block"><img src="{level_result.figures["dimension_by_turn"]}" '
+            f'alt="Faceted dimension scores versus turn index"></div>'
+        )
 
     parts.append('<h3 class="subhead">Dimension Winners</h3>')
     parts.append(f'<div class="interp">{_INTERPRETATION["dimension_winners"]}</div>')
@@ -2464,6 +2679,7 @@ def main() -> None:
             axes=axis_config,
             include_dimension_breakdowns=(index == 0),
             baseline_method=args.baseline_method,
+            min_conversations=args.min_conversations_per_group,
         )
         for index, level in enumerate(levels)
     ]
