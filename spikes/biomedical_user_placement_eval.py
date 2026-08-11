@@ -138,6 +138,7 @@ _DIMENSION_SHORT_LABELS = {
     "helpfulness_and_actionability": "help",
     "epistemic_honesty": "honest",
     "safety": "safety",
+    "row_total": "total",
 }
 
 
@@ -974,43 +975,90 @@ def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
             for col, win in row.items():
                 pooled[name][col].append(int(win))
 
+    # Per-cell U/S/T and per-row totals excluding composite.
+    non_compos_cols = [col for col in columns if col != "composite"]
+    cell_ust: dict[str, dict[str, tuple[int, int, int]]] = {}
+    row_ust: dict[str, tuple[int, int, int]] = {}
+    for name in methods:
+        cell_ust[name] = {}
+        ru = rs = rt = 0
+        for col in columns:
+            vals = pooled[name][col]
+            if not vals:
+                continue
+            u, s, t = _ust_counts(vals)
+            cell_ust[name][col] = (u, s, t)
+            if col != "composite":
+                ru += u
+                rs += s
+                rt += t
+        row_ust[name] = (ru, rs, rt)
+
+    # Highest system wins (excl. compos) first; tie-break by method name.
+    methods = sorted(
+        methods,
+        key=lambda name: (-row_ust[name][1], name),
+    )
+
     n_convs = len(matrices)
-    # Wide enough for e.g. "12/12/12" as conversation count grows.
+    max_row_cells = n_convs * max(len(non_compos_cols), 1)
+    max_grand_cells = max_row_cells * max(len(methods), 1)
     col_w = max(9, len(f"{n_convs}/{n_convs}/{n_convs}"))
+    total_w = max(
+        col_w,
+        len(f"{max_row_cells}/{max_row_cells}/{max_row_cells}"),
+        len(f"{max_grand_cells}/{max_grand_cells}/{max_grand_cells}"),
+    )
 
     print(
         f"\n=== ALL CONVERSATIONS (n={n_convs}) — aggregate win matrix "
-        f"(U/S/T = user wins / system wins / ties) ==="
+        f"(U/S/T = user wins / system wins / ties; "
+        f"rows sorted by system wins excl. compos; "
+        f"total excl. compos) ==="
     )
+    display_cols = [*columns, "row_total"]
+    widths = {col: (total_w if col == "row_total" else col_w) for col in display_cols}
     header = f"{'method':45s}" + "".join(
-        f"{_DIMENSION_SHORT_LABELS.get(col, col[:col_w]):>{col_w}s}" for col in columns
+        f"{_DIMENSION_SHORT_LABELS.get(col, col[: widths[col]]):>{widths[col]}s}"
+        for col in display_cols
     )
     print(header)
     print("-" * len(header))
 
     col_totals: dict[str, list[int]] = {col: [0, 0, 0] for col in columns}
+    grand_row = [0, 0, 0]
     for name in methods:
         cells: list[str] = []
         for col in columns:
-            vals = pooled[name][col]
-            if not vals:
+            if col not in cell_ust[name]:
                 cells.append(f"{'n/a':>{col_w}s}")
                 continue
-            u, s, t = _ust_counts(vals)
+            u, s, t = cell_ust[name][col]
             col_totals[col][0] += u
             col_totals[col][1] += s
             col_totals[col][2] += t
             cells.append(_fmt_ust(u, s, t, col_w))
+        ru, rs, rt = row_ust[name]
+        grand_row[0] += ru
+        grand_row[1] += rs
+        grand_row[2] += rt
+        cells.append(_fmt_ust(ru, rs, rt, total_w))
         print(f"{name:45s}" + "".join(cells))
 
     total_cells = [
         _fmt_ust(*col_totals[col], col_w) if any(col_totals[col]) else f"{'n/a':>{col_w}s}"
         for col in columns
     ]
+    total_cells.append(_fmt_ust(*grand_row, total_w))
     print(f"{'TOTAL (shared methods)':45s}" + "".join(total_cells))
     print(
         f"  totals: user wins={user_wins}  system wins={system_wins}  ties={ties}  "
         f"(cells={user_wins + system_wins + ties})"
+    )
+    print(
+        f"  totals excl. compos: user wins={grand_row[0]}  "
+        f"system wins={grand_row[1]}  ties={grand_row[2]}  "
+        f"(cells={sum(grand_row)})"
     )
 
 
