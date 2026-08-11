@@ -23,10 +23,11 @@ Aggregates one or more per-conversation result JSON files produced by
   - Per-turn ranking / win-rate tables.
   - Judge data-quality diagnostics (null-score and parse-error rates).
   - A pairwise-judge win-rate heat map, when pairwise judge data is present.
-  - Total per-conversation query length (approximate tiktoken counts summed
-    across a conversation's turns): mean/min/max across conversations, both
-    per conversation-length in the run metadata summary and inline in each
-    aggregation-level section.
+  - Total tokens consumed per conversation per method (approximate tiktoken
+    counts: that method's system prompt + every turn's query + that method's
+    generated response, summed across turns): n/mean/min/max across
+    conversations, both per conversation-length in the run metadata summary
+    and inline (per method) in each aggregation-level section.
 
 Core summaries are computed at four kinds of aggregation: overall, per
 conversation-length subset, per source dataset (BioASQ / MASH-QA), and per
@@ -108,21 +109,21 @@ DEFAULT_ALPHA = 0.05
 DEFAULT_MIN_CONVERSATIONS_PER_GROUP = 2
 _CONFIG_IGNORE_KEYS = frozenset({"conversation_index"})
 
-# Query token counts are approximate: they use a fixed tiktoken encoding rather
-# than the tokenizer of whichever generation model actually processed the
-# query, since the latter varies across runs/models.
-_QUERY_TOKEN_ENCODING_NAME = "cl100k_base"
-_query_token_encoding: tiktoken.Encoding | None = None
+# Token counts are approximate: they use a fixed tiktoken encoding rather than
+# the tokenizer of whichever generation model actually processed the request,
+# since the latter varies across runs/models.
+_TOKEN_ENCODING_NAME = "cl100k_base"
+_token_encoding: tiktoken.Encoding | None = None
 
 
-def _count_query_tokens(text: str) -> int:
+def _count_tokens(text: str) -> int:
     """Approximate token count for *text* using a fixed tiktoken encoding."""
-    global _query_token_encoding
+    global _token_encoding
     if not text:
         return 0
-    if _query_token_encoding is None:
-        _query_token_encoding = tiktoken.get_encoding(_QUERY_TOKEN_ENCODING_NAME)
-    return len(_query_token_encoding.encode(text))
+    if _token_encoding is None:
+        _token_encoding = tiktoken.get_encoding(_TOKEN_ENCODING_NAME)
+    return len(_token_encoding.encode(text))
 
 CANONICAL_METHOD_ORDER: list[str] = [
     "static",
@@ -277,8 +278,10 @@ class ConversationRecord:
     trimmed_turns: int
     methods: list[str]
     turn_ids: list[str]
-    # turn_id -> approximate token count of that turn's user query text
-    query_tokens_by_turn: dict[str, int]
+    # turn_id -> method -> approximate total token count for that turn under
+    # that method (that method's system prompt + the turn's query + that
+    # method's generated response for the turn)
+    token_totals_by_turn: dict[str, dict[str, int]]
     composite_scores: dict[str, list[float]]
     ranks: dict[str, list[int]]
     # turn_id -> method -> value (used to build per-turn aggregation levels)
@@ -415,9 +418,12 @@ def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | 
     if not turns:
         return None
 
+    system_prompts = data.get("system_prompts", {}) or {}
+    system_prompt_tokens = {name: _count_tokens(str(prompt or "")) for name, prompt in system_prompts.items()}
+
     methods: list[str] = []
     turn_ids: list[str] = []
-    query_tokens_by_turn: dict[str, int] = {}
+    token_totals_by_turn: dict[str, dict[str, int]] = {}
     composite: dict[str, list[float]] = defaultdict(list)
     ranks: dict[str, list[int]] = defaultdict(list)
     composite_by_turn: dict[str, dict[str, float]] = {}
@@ -430,7 +436,8 @@ def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | 
     for turn in turns:
         turn_id = str(turn.get("turn_id", len(turn_ids) + 1))
         turn_ids.append(turn_id)
-        query_tokens_by_turn[turn_id] = _count_query_tokens(str(turn.get("query") or ""))
+        query_tokens = _count_tokens(str(turn.get("query") or ""))
+        token_totals_by_turn[turn_id] = {}
         composite_by_turn[turn_id] = {}
         ranks_by_turn[turn_id] = {}
         dimension_by_turn[turn_id] = defaultdict(dict)
@@ -439,6 +446,10 @@ def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | 
         for name, cand in candidates.items():
             if name not in methods:
                 methods.append(name)
+            answer_tokens = _count_tokens(str(cand.get("answer") or ""))
+            token_totals_by_turn[turn_id][name] = (
+                system_prompt_tokens.get(name, 0) + query_tokens + answer_tokens
+            )
             score = cand.get("score")
             if isinstance(score, (int, float)):
                 score_f = float(score)
@@ -477,7 +488,7 @@ def parse_result_file(path: Path, data: dict[str, Any]) -> ConversationRecord | 
         trimmed_turns=int(conversation.get("trimmed_turns", 0) or 0),
         methods=methods,
         turn_ids=turn_ids,
-        query_tokens_by_turn=query_tokens_by_turn,
+        token_totals_by_turn=token_totals_by_turn,
         composite_scores=dict(composite),
         ranks=dict(ranks),
         composite_by_turn=composite_by_turn,
@@ -595,7 +606,7 @@ def relabel_static_only_records(records: list[ConversationRecord]) -> list[Conve
                 rec.ranks_by_turn.pop(tid, None)
                 rec.dimension_by_turn.pop(tid, None)
                 rec.dimension_parse_errors_by_turn.pop(tid, None)
-                rec.query_tokens_by_turn.pop(tid, None)
+                rec.token_totals_by_turn.pop(tid, None)
             for scores in rec.composite_scores.values():
                 del scores[target_n:]
             for rk in rec.ranks.values():
@@ -616,7 +627,7 @@ def relabel_static_only_records(records: list[ConversationRecord]) -> list[Conve
         rec.ranks[new_key] = rec.ranks.pop("static")
         rec.dimension_scores[new_key] = rec.dimension_scores.pop("static")
         rec.dimension_parse_errors[new_key] = rec.dimension_parse_errors.pop("static")
-        for turn_map in (rec.composite_by_turn, rec.ranks_by_turn):
+        for turn_map in (rec.composite_by_turn, rec.ranks_by_turn, rec.token_totals_by_turn):
             for per_method in turn_map.values():
                 if "static" in per_method:
                     per_method[new_key] = per_method.pop("static")
@@ -659,6 +670,7 @@ def relabel_static_only_records(records: list[ConversationRecord]) -> list[Conve
                     rec.ranks_by_turn,
                     rec.dimension_by_turn,
                     rec.dimension_parse_errors_by_turn,
+                    rec.token_totals_by_turn,
                 ):
                     for per_method in turn_map.values():
                         per_method.pop(new_key, None)
@@ -731,9 +743,7 @@ def slice_record_to_turn(rec: ConversationRecord, turn_id: str) -> ConversationR
         trimmed_turns=rec.trimmed_turns,
         methods=methods_at,
         turn_ids=[turn_id],
-        query_tokens_by_turn={turn_id: rec.query_tokens_by_turn[turn_id]}
-        if turn_id in rec.query_tokens_by_turn
-        else {},
+        token_totals_by_turn={turn_id: dict(rec.token_totals_by_turn.get(turn_id, {}))},
         composite_scores=composite_scores,
         ranks=ranks,
         composite_by_turn={turn_id: dict(composite_at)},
@@ -880,28 +890,41 @@ def compute_composite_stats(matrix: pd.DataFrame, methods: list[str]) -> pd.Data
     return pd.DataFrame(rows).sort_values("mean_score", ascending=False, na_position="last").reset_index(drop=True)
 
 
-def compute_query_token_stats(cohort: list[ConversationRecord]) -> dict[str, float] | None:
-    """Per-conversation total query token counts, aggregated across *cohort*.
+def compute_conversation_token_stats(
+    cohort: list[ConversationRecord], methods: list[str]
+) -> pd.DataFrame:
+    """Per-method total-token stats (system prompt + queries + responses), per conversation.
 
-    Each conversation's query token counts (one per evaluated turn) are first
-    summed into a single per-conversation total; mean/min/max are then taken
-    over those per-conversation totals (approximate, tiktoken cl100k_base).
-    Returns None if no query text was found.
+    For each conversation and method, sums that method's per-turn token total
+    (that method's system prompt + the turn's query + that method's generated
+    response, for every evaluated turn) into one per-conversation total. Then,
+    per method, computes n/mean/min/max across all conversations in *cohort*
+    that have data for that method. Token counts are approximate (tiktoken
+    cl100k_base). Methods differ because each has its own system prompt and
+    generated responses, so they are never pooled together.
     """
-    totals = [
-        sum(rec.query_tokens_by_turn.values())
-        for rec in cohort
-        if rec.query_tokens_by_turn
-    ]
-    if not totals:
-        return None
-    arr = np.array(totals, dtype=float)
-    return {
-        "n_conversations": int(arr.size),
-        "mean_tokens": float(np.mean(arr)),
-        "min_tokens": float(np.min(arr)),
-        "max_tokens": float(np.max(arr)),
-    }
+    rows = []
+    for method in methods:
+        totals = [
+            sum(turn_map.get(method, 0) for turn_map in rec.token_totals_by_turn.values())
+            for rec in cohort
+            if method in rec.methods
+        ]
+        if not totals:
+            continue
+        arr = np.array(totals, dtype=float)
+        rows.append({
+            "method": method,
+            "label": method_label(method),
+            "n_conversations": len(totals),
+            "mean_tokens": float(np.mean(arr)),
+            "min_tokens": float(np.min(arr)),
+            "max_tokens": float(np.max(arr)),
+        })
+    return pd.DataFrame(
+        rows,
+        columns=["method", "label", "n_conversations", "mean_tokens", "min_tokens", "max_tokens"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2093,7 +2116,7 @@ class LevelResult:
     null_rate_table: pd.DataFrame
     significance_table: pd.DataFrame
     pairwise_win_rates: pd.DataFrame | None
-    query_token_stats: dict[str, float] | None = None
+    conversation_token_stats: pd.DataFrame = field(default_factory=pd.DataFrame)
     dimension_by_turn_stats: pd.DataFrame | None = None
     skipped_dimension_turns: list[str] = field(default_factory=list)
     dimension_by_turn_early_late_deltas: dict[str, pd.DataFrame] = field(default_factory=dict)
@@ -2146,7 +2169,7 @@ def process_level(
     null_rate_table = compute_null_rate_table(level.cohort, methods, DIMENSION_ORDER)
     significance_table = compute_significance_table(composite_matrix, methods, alpha)
     pairwise_win_rates = aggregate_pairwise_win_rates(level.cohort, methods)
-    query_token_stats = compute_query_token_stats(level.cohort)
+    conversation_token_stats = compute_conversation_token_stats(level.cohort, methods)
 
     figures = {
         "bar": fig_bar_composite(
@@ -2254,7 +2277,7 @@ def process_level(
         null_rate_table=null_rate_table,
         significance_table=significance_table,
         pairwise_win_rates=pairwise_win_rates,
-        query_token_stats=query_token_stats,
+        conversation_token_stats=conversation_token_stats,
         dimension_by_turn_stats=dimension_by_turn_stats,
         skipped_dimension_turns=skipped_dimension_turns,
         dimension_by_turn_early_late_deltas=dimension_by_turn_early_late_deltas,
@@ -2300,8 +2323,8 @@ def save_level_tables(level_result: LevelResult, tables_root: Path) -> None:
         )
     _save_table(level_result.win_rate_table, out_dir, "win_rate_table")
     _save_table(level_result.null_rate_table, out_dir, "judge_data_quality")
-    if level_result.query_token_stats is not None:
-        _save_table(pd.DataFrame([level_result.query_token_stats]), out_dir, "query_token_stats")
+    if not level_result.conversation_token_stats.empty:
+        _save_table(level_result.conversation_token_stats, out_dir, "conversation_token_stats")
     _save_table(level_result.significance_table, out_dir, "significance_tests")
     if level_result.pairwise_win_rates is not None:
         _save_table(
@@ -2538,14 +2561,22 @@ def render_level_section(level_result: LevelResult) -> str:
     parts: list[str] = [f'<section class="level" id="{escape(lvl.key)}">']
     parts.append(f"<h2>{escape(lvl.title)}</h2>")
     parts.append(f"<p>{escape(lvl.description)}</p>")
-    if level_result.query_token_stats:
-        qts = level_result.query_token_stats
+    if not level_result.conversation_token_stats.empty:
         parts.append(
-            '<p class="query-token-note">Total query length per conversation (approx. tokens, '
-            f'tiktoken {escape(_QUERY_TOKEN_ENCODING_NAME)}, n={int(qts["n_conversations"])} '
-            f'conversations): mean {qts["mean_tokens"]:.1f}, '
-            f'range {qts["min_tokens"]:.0f}\u2013{qts["max_tokens"]:.0f}.</p>'
+            '<h3 class="subhead">Total Tokens per Conversation by Method</h3>'
+            f'<div class="interp">Approximate total tokens (tiktoken {escape(_TOKEN_ENCODING_NAME)}) '
+            "consumed per conversation under each method — that method's system prompt "
+            "plus every evaluated turn's query and generated response, summed across "
+            "turns.</div>"
         )
+        parts.append('<div class="table-scroll">')
+        parts.append(
+            _df_to_html(
+                level_result.conversation_token_stats.drop(columns=["method"]),
+                float_cols=["mean_tokens", "min_tokens", "max_tokens"],
+            )
+        )
+        parts.append("</div>")
 
     parts.append('<h3 class="subhead">Average Performance by Method</h3>')
     parts.append(f'<div class="figure-block"><img src="{level_result.figures["bar"]}" alt="Bar chart"></div>')
@@ -2772,21 +2803,27 @@ def render_metadata_section(metadata: dict[str, Any]) -> str:
         )
     html = ['<div class="metadata-grid">'] + cards + ["</div>"]
 
-    if metadata["query_token_stats_by_length"]:
-        rows_html = "\n".join(
-            f"<tr><td>{escape(str(row['length']))}</td><td>{row['n_conversations']}</td>"
-            f"<td>{row['mean_tokens']:.1f}</td><td>{row['min_tokens']:.0f}</td>"
-            f"<td>{row['max_tokens']:.0f}</td></tr>"
-            for row in metadata["query_token_stats_by_length"]
-        )
+    if metadata["conversation_token_stats_by_length"]:
         html.append(
-            '<h3 class="subhead">Total Query Length per Conversation, by Conversation Length '
+            '<h3 class="subhead">Total Tokens per Conversation by Method, by Conversation Length '
             "(approx. tokens)</h3>"
-            '<div class="table-scroll"><table class="data-table">'
-            "<thead><tr><th>Conversation length</th><th>n conversations</th>"
-            "<th>Mean total tokens</th><th>Min total tokens</th><th>Max total tokens</th></tr></thead>"
-            f"<tbody>{rows_html}</tbody></table></div>"
+            '<div class="interp">System prompt + queries + generated responses, summed across '
+            "a conversation's turns, per method.</div>"
         )
+        for length_title, rows in metadata["conversation_token_stats_by_length"].items():
+            rows_html = "\n".join(
+                f"<tr><td>{escape(str(row['label']))}</td><td>{row['n_conversations']}</td>"
+                f"<td>{row['mean_tokens']:.1f}</td><td>{row['min_tokens']:.0f}</td>"
+                f"<td>{row['max_tokens']:.0f}</td></tr>"
+                for row in rows
+            )
+            html.append(
+                f'<h4 class="subhead">{escape(str(length_title))}</h4>'
+                '<div class="table-scroll"><table class="data-table">'
+                "<thead><tr><th>Method</th><th>n conversations</th>"
+                "<th>Mean total tokens</th><th>Min total tokens</th><th>Max total tokens</th></tr></thead>"
+                f"<tbody>{rows_html}</tbody></table></div>"
+            )
 
     if metadata["static_only_methods"]:
         labels = ", ".join(method_label(m) for m in metadata["static_only_methods"])
@@ -2892,18 +2929,21 @@ def build_metadata(
     judge_modes = sorted({c.get("judge_mode", "?") for c in configs})
     static_only_methods = sorted(m for m in methods if is_static_only_method(m))
 
-    query_token_stats_by_length: list[dict[str, Any]] = []
+    conversation_token_stats_by_length: dict[str, list[dict[str, Any]]] = {}
     for lr in level_results or []:
-        if not lr.level.key.startswith("length_") or lr.query_token_stats is None:
+        if not lr.level.key.startswith("length_") or lr.conversation_token_stats.empty:
             continue
-        qts = lr.query_token_stats
-        query_token_stats_by_length.append({
-            "length": lr.level.title,
-            "n_conversations": int(qts["n_conversations"]),
-            "mean_tokens": qts["mean_tokens"],
-            "min_tokens": qts["min_tokens"],
-            "max_tokens": qts["max_tokens"],
-        })
+        conversation_token_stats_by_length[lr.level.title] = [
+            {
+                "method": row["method"],
+                "label": row["label"],
+                "n_conversations": int(row["n_conversations"]),
+                "mean_tokens": row["mean_tokens"],
+                "min_tokens": row["min_tokens"],
+                "max_tokens": row["max_tokens"],
+            }
+            for row in lr.conversation_token_stats.to_dict("records")
+        ]
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -2928,7 +2968,7 @@ def build_metadata(
         "mixed_config_warning": mixed_warning,
         "skipped_groups": skipped_groups,
         "static_only_methods": static_only_methods,
-        "query_token_stats_by_length": query_token_stats_by_length,
+        "conversation_token_stats_by_length": conversation_token_stats_by_length,
         "source_files": [str(p) for p in files],
     }
 
