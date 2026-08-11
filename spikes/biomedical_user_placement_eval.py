@@ -25,9 +25,13 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --evaluate-only
 
-    # Print score deltas vs existing system-placement evaluations:
+    # Print composite score deltas vs existing system-placement evaluations:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --compare
+
+    # Print per-rubric-dimension deltas (same caches, no LLM calls):
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --compare-dimensions
 
     # Subset / override conversations:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
@@ -65,7 +69,7 @@ try:
         format_mem0g_evidence,
         load_conversations,
     )
-    from spikes.rubric_judge import rubric_judge_answers
+    from spikes.rubric_judge import _DIMENSIONS, rubric_judge_answers
 except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
     from answer_similarity import attach_judge_rankings, score_generated_answers  # type: ignore
     from biomedical_persona_eval import (  # type: ignore
@@ -82,7 +86,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         format_mem0g_evidence,
         load_conversations,
     )
-    from rubric_judge import rubric_judge_answers  # type: ignore
+    from rubric_judge import _DIMENSIONS, rubric_judge_answers  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -536,11 +540,11 @@ def _dimension_means_from_eval(
     }
 
 
-def compare_conversation(
+def _load_compare_pair(
     conversation_index: int,
     run_config: dict[str, Any],
-) -> None:
-    """Print composite and key-dimension deltas: user_placement − system_placement."""
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Load user- and system-placement eval caches, or print a skip reason."""
     user_path = _user_evaluation_cache_path(conversation_index, run_config)
     system_path = _source_evaluation_cache_path(
         conversation_index,
@@ -553,12 +557,47 @@ def compare_conversation(
     system_data = _load_json(system_path)
     if user_data is None:
         print(f"conv {conversation_index}: missing user-placement eval at {user_path}")
-        return
+        return None
     if system_data is None:
         print(
             f"conv {conversation_index}: missing system-placement eval at {system_path}"
         )
+        return None
+    return user_data, system_data
+
+
+def _shared_methods(
+    user_data: dict[str, Any],
+    system_data: dict[str, Any],
+) -> list[str]:
+    user_scores = _method_scores_from_eval(user_data)
+    system_scores = _method_scores_from_eval(system_data)
+    return sorted(set(user_scores) & set(system_scores) - EXCLUDED_METHODS)
+
+
+def _ordered_dimensions(
+    user_dims: dict[str, dict[str, float]],
+    system_dims: dict[str, dict[str, float]],
+) -> list[str]:
+    """Return rubric dimensions in canonical order, then any extras."""
+    known = list(_DIMENSIONS.keys())
+    present: set[str] = set()
+    for dim_map in (*user_dims.values(), *system_dims.values()):
+        present.update(dim_map)
+    ordered = [d for d in known if d in present]
+    extras = sorted(present - set(ordered))
+    return ordered + extras
+
+
+def compare_conversation(
+    conversation_index: int,
+    run_config: dict[str, Any],
+) -> None:
+    """Print composite and key-dimension deltas: user_placement − system_placement."""
+    pair = _load_compare_pair(conversation_index, run_config)
+    if pair is None:
         return
+    user_data, system_data = pair
 
     user_scores = _method_scores_from_eval(user_data)
     system_scores = _method_scores_from_eval(system_data)
@@ -582,7 +621,7 @@ def compare_conversation(
     print(header)
     print("-" * len(header))
 
-    shared = sorted(set(user_scores) & set(system_scores) - EXCLUDED_METHODS)
+    shared = _shared_methods(user_data, system_data)
     deltas: list[float] = []
     for name in shared:
         sys_s = system_scores[name]
@@ -613,6 +652,102 @@ def compare_conversation(
             f"{'MEAN (shared methods)':45s} {'':>7s} {'':>7s} "
             f"{sum(deltas) / len(deltas):+7.3f}"
         )
+
+
+def compare_conversation_dimensions(
+    conversation_index: int,
+    run_config: dict[str, Any],
+) -> None:
+    """Print per-rubric-dimension deltas: user_placement − system_placement."""
+    pair = _load_compare_pair(conversation_index, run_config)
+    if pair is None:
+        return
+    user_data, system_data = pair
+
+    user_dims = _dimension_means_from_eval(user_data)
+    system_dims = _dimension_means_from_eval(system_data)
+    skipped = user_data.get("skipped_methods") or []
+    shared = _shared_methods(user_data, system_data)
+    dimensions = _ordered_dimensions(user_dims, system_dims)
+
+    n_turns = len(user_data.get("conversation", {}).get("turns", []))
+    print(
+        f"\n=== conv {conversation_index} "
+        f"({user_data.get('conversation', {}).get('id', '?')}, "
+        f"{n_turns} turns) — per-dimension Δ = user − system ==="
+    )
+    if skipped:
+        print(f"  skipped (context length): {', '.join(skipped)}")
+    if not shared:
+        print("  no shared personalized methods to compare")
+        return
+    if not dimensions:
+        print("  no dimension scores found in evaluation caches")
+        return
+
+    for dim in dimensions:
+        label = _DIMENSIONS.get(dim, {}).get("label", dim)
+        print(f"\n-- {label} ({dim}) --")
+        header = f"{'method':45s} {'sys':>7s} {'user':>7s} {'Δ':>7s}"
+        print(header)
+        print("-" * len(header))
+        dim_deltas: list[float] = []
+        for name in shared:
+            sys_s = system_dims.get(name, {}).get(dim)
+            usr_s = user_dims.get(name, {}).get(dim)
+            if not isinstance(sys_s, float) or not isinstance(usr_s, float):
+                print(f"{name:45s} {'n/a':>7s} {'n/a':>7s} {'n/a':>7s}")
+                continue
+            delta = usr_s - sys_s
+            dim_deltas.append(delta)
+            print(f"{name:45s} {sys_s:7.3f} {usr_s:7.3f} {delta:+7.3f}")
+        if dim_deltas:
+            print(
+                f"{'MEAN (shared methods)':45s} {'':>7s} {'':>7s} "
+                f"{sum(dim_deltas) / len(dim_deltas):+7.3f}"
+            )
+
+    # Compact Δ-only matrix for scanning across dimensions.
+    short = {
+        "factual_precision": "fact",
+        "completeness": "comp",
+        "relevance": "rel",
+        "context_grounding": "ground",
+        "clarity_and_coherence": "clear",
+        "expertise_calibration": "expert",
+        "preference_alignment": "pref",
+        "helpfulness_and_actionability": "help",
+        "epistemic_honesty": "honest",
+        "safety": "safety",
+    }
+    print("\n-- Δ matrix (user − system) --")
+    col_w = 7
+    header = f"{'method':45s}" + "".join(
+        f"{short.get(dim, dim[:col_w]):>{col_w}s}" for dim in dimensions
+    )
+    print(header)
+    print("-" * len(header))
+    mean_by_dim: dict[str, list[float]] = {dim: [] for dim in dimensions}
+    for name in shared:
+        cells: list[str] = []
+        for dim in dimensions:
+            sys_s = system_dims.get(name, {}).get(dim)
+            usr_s = user_dims.get(name, {}).get(dim)
+            if not isinstance(sys_s, float) or not isinstance(usr_s, float):
+                cells.append(f"{'n/a':>{col_w}s}")
+                continue
+            delta = usr_s - sys_s
+            mean_by_dim[dim].append(delta)
+            cells.append(f"{delta:+{col_w}.3f}")
+        print(f"{name:45s}" + "".join(cells))
+    mean_cells: list[str] = []
+    for dim in dimensions:
+        vals = mean_by_dim[dim]
+        if not vals:
+            mean_cells.append(f"{'n/a':>{col_w}s}")
+        else:
+            mean_cells.append(f"{sum(vals) / len(vals):+{col_w}.3f}")
+    print(f"{'MEAN (shared methods)':45s}" + "".join(mean_cells))
 
 
 # ---------------------------------------------------------------------------
@@ -706,8 +841,18 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Only print user−system score deltas from existing evaluation "
-            "caches (no LLM calls)."
+            "Only print composite user−system score deltas from existing "
+            "evaluation caches (no LLM calls). Also shows Δpref / Δexpertise."
+        ),
+    )
+    mode_group.add_argument(
+        "--compare-dimensions",
+        action="store_true",
+        default=False,
+        help=(
+            "Only print per-rubric-dimension user−system deltas from existing "
+            "evaluation caches (no LLM calls). One table per dimension plus a "
+            "compact Δ matrix."
         ),
     )
     parser.add_argument(
@@ -731,6 +876,8 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         mode = "generate_only"
     elif args.evaluate_only:
         mode = "evaluate_only"
+    elif args.compare_dimensions:
+        mode = "compare_dimensions"
     else:
         mode = "compare"
     return {
@@ -762,6 +909,11 @@ def main() -> None:
     if mode == "compare":
         for idx in indices:
             compare_conversation(idx, run_config)
+        return
+
+    if mode == "compare_dimensions":
+        for idx in indices:
+            compare_conversation_dimensions(idx, run_config)
         return
 
     conversations = load_conversations(Path(run_config["input"]))
