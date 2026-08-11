@@ -33,6 +33,10 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --compare-dimensions
 
+    # Print win matrix (+1 / -1 / 0) per conversation:
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --compare-wins
+
     # Subset / override conversations:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --conversation-indices 45,187 --generate-only
@@ -104,7 +108,7 @@ RESULTS_DIR = Path("spikes/results/biomedical_eval_user_placement")
 CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
 EVALUATIONS_DIR = RESULTS_DIR / "evaluations"
 
-DEFAULT_CONVERSATION_INDICES = [45, 37, 187, 117, 170]
+DEFAULT_CONVERSATION_INDICES = [45, 37, 95, 187, 117, 170]
 
 PERSONALIZED_METHODS = [
     "structured_persona_and_history",
@@ -118,6 +122,23 @@ PERSONALIZED_METHODS = [
 ]
 
 EXCLUDED_METHODS = frozenset({"static", "misleading_static"})
+
+# Absolute deltas below this threshold count as ties in --compare-wins.
+WIN_TIE_EPSILON = 0.001
+
+_DIMENSION_SHORT_LABELS = {
+    "composite": "compos",
+    "factual_precision": "fact",
+    "completeness": "comp",
+    "relevance": "rel",
+    "context_grounding": "ground",
+    "clarity_and_coherence": "clear",
+    "expertise_calibration": "expert",
+    "preference_alignment": "pref",
+    "helpfulness_and_actionability": "help",
+    "epistemic_honesty": "honest",
+    "safety": "safety",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -708,22 +729,10 @@ def compare_conversation_dimensions(
             )
 
     # Compact Δ-only matrix for scanning across dimensions.
-    short = {
-        "factual_precision": "fact",
-        "completeness": "comp",
-        "relevance": "rel",
-        "context_grounding": "ground",
-        "clarity_and_coherence": "clear",
-        "expertise_calibration": "expert",
-        "preference_alignment": "pref",
-        "helpfulness_and_actionability": "help",
-        "epistemic_honesty": "honest",
-        "safety": "safety",
-    }
     print("\n-- Δ matrix (user − system) --")
     col_w = 7
     header = f"{'method':45s}" + "".join(
-        f"{short.get(dim, dim[:col_w]):>{col_w}s}" for dim in dimensions
+        f"{_DIMENSION_SHORT_LABELS.get(dim, dim[:col_w]):>{col_w}s}" for dim in dimensions
     )
     print(header)
     print("-" * len(header))
@@ -748,6 +757,98 @@ def compare_conversation_dimensions(
         else:
             mean_cells.append(f"{sum(vals) / len(vals):+{col_w}.3f}")
     print(f"{'MEAN (shared methods)':45s}" + "".join(mean_cells))
+
+
+def _delta_to_win(delta: float, *, epsilon: float = WIN_TIE_EPSILON) -> int:
+    """Map a user−system delta to +1 (user win), -1 (system win), or 0 (tie)."""
+    if abs(delta) < epsilon:
+        return 0
+    return 1 if delta > 0 else -1
+
+
+def compare_conversation_wins(
+    conversation_index: int,
+    run_config: dict[str, Any],
+) -> None:
+    """Print a win matrix (+1 / -1 / 0) over composite + rubric dimensions."""
+    pair = _load_compare_pair(conversation_index, run_config)
+    if pair is None:
+        return
+    user_data, system_data = pair
+
+    user_scores = _method_scores_from_eval(user_data)
+    system_scores = _method_scores_from_eval(system_data)
+    user_dims = _dimension_means_from_eval(user_data)
+    system_dims = _dimension_means_from_eval(system_data)
+    skipped = user_data.get("skipped_methods") or []
+    shared = _shared_methods(user_data, system_data)
+    dimensions = _ordered_dimensions(user_dims, system_dims)
+    columns = ["composite", *dimensions]
+
+    n_turns = len(user_data.get("conversation", {}).get("turns", []))
+    print(
+        f"\n=== conv {conversation_index} "
+        f"({user_data.get('conversation', {}).get('id', '?')}, "
+        f"{n_turns} turns) — win matrix "
+        f"(+1 user / -1 system / 0 tie, |Δ| < {WIN_TIE_EPSILON} => tie) ==="
+    )
+    if skipped:
+        print(f"  skipped (context length): {', '.join(skipped)}")
+    if not shared:
+        print("  no shared personalized methods to compare")
+        return
+    if not columns:
+        print("  no scores found in evaluation caches")
+        return
+
+    col_w = 7
+    header = f"{'method':45s}" + "".join(
+        f"{_DIMENSION_SHORT_LABELS.get(col, col[:col_w]):>{col_w}s}" for col in columns
+    )
+    print(header)
+    print("-" * len(header))
+
+    user_wins = 0
+    system_wins = 0
+    ties = 0
+    wins_by_col: dict[str, list[int]] = {col: [] for col in columns}
+
+    for name in shared:
+        cells: list[str] = []
+        for col in columns:
+            if col == "composite":
+                sys_s = system_scores.get(name)
+                usr_s = user_scores.get(name)
+            else:
+                sys_s = system_dims.get(name, {}).get(col)
+                usr_s = user_dims.get(name, {}).get(col)
+            if not isinstance(sys_s, float) or not isinstance(usr_s, float):
+                cells.append(f"{'n/a':>{col_w}s}")
+                continue
+            win = _delta_to_win(usr_s - sys_s)
+            if win > 0:
+                user_wins += 1
+            elif win < 0:
+                system_wins += 1
+            else:
+                ties += 1
+            wins_by_col[col].append(win)
+            cells.append(f"{win:+{col_w}d}")
+        print(f"{name:45s}" + "".join(cells))
+
+    mean_cells: list[str] = []
+    for col in columns:
+        vals = wins_by_col[col]
+        if not vals:
+            mean_cells.append(f"{'n/a':>{col_w}s}")
+        else:
+            mean_cells.append(f"{sum(vals) / len(vals):+{col_w}.3f}")
+    print(f"{'MEAN (shared methods)':45s}" + "".join(mean_cells))
+
+    print(
+        f"  totals: user wins={user_wins}  system wins={system_wins}  ties={ties}  "
+        f"(cells={user_wins + system_wins + ties})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -855,6 +956,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "compact Δ matrix."
         ),
     )
+    mode_group.add_argument(
+        "--compare-wins",
+        action="store_true",
+        default=False,
+        help=(
+            "Only print a per-conversation win matrix over composite + rubric "
+            "dimensions (+1 user win, -1 system win, 0 tie when |Δ| < 0.001). "
+            "Prints total user/system/tie cell counts below each table."
+        ),
+    )
     parser.add_argument(
         "--force-regenerate",
         action="store_true",
@@ -878,6 +989,8 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         mode = "evaluate_only"
     elif args.compare_dimensions:
         mode = "compare_dimensions"
+    elif args.compare_wins:
+        mode = "compare_wins"
     else:
         mode = "compare"
     return {
@@ -914,6 +1027,11 @@ def main() -> None:
     if mode == "compare_dimensions":
         for idx in indices:
             compare_conversation_dimensions(idx, run_config)
+        return
+
+    if mode == "compare_wins":
+        for idx in indices:
+            compare_conversation_wins(idx, run_config)
         return
 
     conversations = load_conversations(Path(run_config["input"]))
