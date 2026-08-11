@@ -33,7 +33,7 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --compare-dimensions
 
-    # Print win matrix (+1 / -1 / 0) per conversation:
+    # Print win matrix (U/S/T) per conversation:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --compare-wins
 
@@ -766,55 +766,28 @@ def _delta_to_win(delta: float, *, epsilon: float = WIN_TIE_EPSILON) -> int:
     return 1 if delta > 0 else -1
 
 
-def compare_conversation_wins(
-    conversation_index: int,
-    run_config: dict[str, Any],
-) -> None:
-    """Print a win matrix (+1 / -1 / 0) over composite + rubric dimensions."""
-    pair = _load_compare_pair(conversation_index, run_config)
-    if pair is None:
-        return
-    user_data, system_data = pair
-
+def _compute_win_matrix(
+    user_data: dict[str, Any],
+    system_data: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build win-matrix data for one conversation, or None if nothing to compare."""
     user_scores = _method_scores_from_eval(user_data)
     system_scores = _method_scores_from_eval(system_data)
     user_dims = _dimension_means_from_eval(user_data)
     system_dims = _dimension_means_from_eval(system_data)
-    skipped = user_data.get("skipped_methods") or []
     shared = _shared_methods(user_data, system_data)
     dimensions = _ordered_dimensions(user_dims, system_dims)
     columns = ["composite", *dimensions]
+    if not shared or not columns:
+        return None
 
-    n_turns = len(user_data.get("conversation", {}).get("turns", []))
-    print(
-        f"\n=== conv {conversation_index} "
-        f"({user_data.get('conversation', {}).get('id', '?')}, "
-        f"{n_turns} turns) — win matrix "
-        f"(+1 user / -1 system / 0 tie, |Δ| < {WIN_TIE_EPSILON} => tie) ==="
-    )
-    if skipped:
-        print(f"  skipped (context length): {', '.join(skipped)}")
-    if not shared:
-        print("  no shared personalized methods to compare")
-        return
-    if not columns:
-        print("  no scores found in evaluation caches")
-        return
-
-    col_w = 7
-    header = f"{'method':45s}" + "".join(
-        f"{_DIMENSION_SHORT_LABELS.get(col, col[:col_w]):>{col_w}s}" for col in columns
-    )
-    print(header)
-    print("-" * len(header))
-
+    wins: dict[str, dict[str, int]] = {}
     user_wins = 0
     system_wins = 0
     ties = 0
-    wins_by_col: dict[str, list[int]] = {col: [] for col in columns}
 
     for name in shared:
-        cells: list[str] = []
+        row: dict[str, int] = {}
         for col in columns:
             if col == "composite":
                 sys_s = system_scores.get(name)
@@ -823,28 +796,218 @@ def compare_conversation_wins(
                 sys_s = system_dims.get(name, {}).get(col)
                 usr_s = user_dims.get(name, {}).get(col)
             if not isinstance(sys_s, float) or not isinstance(usr_s, float):
-                cells.append(f"{'n/a':>{col_w}s}")
                 continue
             win = _delta_to_win(usr_s - sys_s)
+            row[col] = win
             if win > 0:
                 user_wins += 1
             elif win < 0:
                 system_wins += 1
             else:
                 ties += 1
+        if row:
+            wins[name] = row
+
+    if not wins:
+        return None
+
+    return {
+        "columns": columns,
+        "methods": shared,
+        "wins": wins,
+        "user_wins": user_wins,
+        "system_wins": system_wins,
+        "ties": ties,
+        "skipped_methods": list(user_data.get("skipped_methods") or []),
+        "conversation_id": user_data.get("conversation", {}).get("id", "?"),
+        "n_turns": len(user_data.get("conversation", {}).get("turns", [])),
+    }
+
+
+def _win_letter(win: int) -> str:
+    """Map a win code to U (user), S (system), or T (tie)."""
+    if win > 0:
+        return "U"
+    if win < 0:
+        return "S"
+    return "T"
+
+
+def _ust_counts(vals: list[int]) -> tuple[int, int, int]:
+    """Count user wins / system wins / ties from win codes."""
+    u = sum(1 for v in vals if v > 0)
+    s = sum(1 for v in vals if v < 0)
+    t = sum(1 for v in vals if v == 0)
+    return u, s, t
+
+
+def _fmt_ust(u: int, s: int, t: int, width: int) -> str:
+    return f"{u}/{s}/{t}".rjust(width)
+
+
+def _print_win_matrix_table(
+    *,
+    title: str,
+    columns: list[str],
+    methods: list[str],
+    cell_values: dict[str, dict[str, float]],
+    user_wins: int,
+    system_wins: int,
+    ties: int,
+    skipped_methods: list[str] | None = None,
+) -> None:
+    """Print one win matrix with U/S/T cells, a U/S/T total row, and totals line."""
+    print(f"\n{title}")
+    if skipped_methods:
+        print(f"  skipped (context length): {', '.join(skipped_methods)}")
+    if not methods or not columns:
+        print("  no shared personalized methods to compare")
+        return
+
+    # Wide enough for letter cells and for TOTAL U/S/T across methods.
+    n_methods = len(methods)
+    col_w = max(7, len(f"{n_methods}/{n_methods}/{n_methods}"))
+    header = f"{'method':45s}" + "".join(
+        f"{_DIMENSION_SHORT_LABELS.get(col, col[:col_w]):>{col_w}s}" for col in columns
+    )
+    print(header)
+    print("-" * len(header))
+
+    wins_by_col: dict[str, list[int]] = {col: [] for col in columns}
+    for name in methods:
+        cells: list[str] = []
+        row = cell_values.get(name, {})
+        for col in columns:
+            if col not in row:
+                cells.append(f"{'n/a':>{col_w}s}")
+                continue
+            win = int(row[col])
             wins_by_col[col].append(win)
-            cells.append(f"{win:+{col_w}d}")
+            cells.append(f"{_win_letter(win):>{col_w}s}")
         print(f"{name:45s}" + "".join(cells))
 
-    mean_cells: list[str] = []
+    total_cells: list[str] = []
     for col in columns:
         vals = wins_by_col[col]
         if not vals:
-            mean_cells.append(f"{'n/a':>{col_w}s}")
+            total_cells.append(f"{'n/a':>{col_w}s}")
         else:
-            mean_cells.append(f"{sum(vals) / len(vals):+{col_w}.3f}")
-    print(f"{'MEAN (shared methods)':45s}" + "".join(mean_cells))
+            total_cells.append(_fmt_ust(*_ust_counts(vals), col_w))
+    print(f"{'TOTAL (shared methods)':45s}" + "".join(total_cells))
 
+    print(
+        f"  totals: user wins={user_wins}  system wins={system_wins}  ties={ties}  "
+        f"(cells={user_wins + system_wins + ties})"
+    )
+
+
+def compare_conversation_wins(
+    conversation_index: int,
+    run_config: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Print a win matrix for one conversation; return matrix data for aggregation."""
+    pair = _load_compare_pair(conversation_index, run_config)
+    if pair is None:
+        return None
+    user_data, system_data = pair
+
+    matrix = _compute_win_matrix(user_data, system_data)
+    title = (
+        f"=== conv {conversation_index} "
+        f"({user_data.get('conversation', {}).get('id', '?')}, "
+        f"{len(user_data.get('conversation', {}).get('turns', []))} turns) — win matrix "
+        f"(U=user / S=system / T=tie, |Δ| < {WIN_TIE_EPSILON} => T) ==="
+    )
+    if matrix is None:
+        print(f"\n{title}")
+        skipped = user_data.get("skipped_methods") or []
+        if skipped:
+            print(f"  skipped (context length): {', '.join(skipped)}")
+        print("  no shared personalized methods to compare")
+        return None
+
+    _print_win_matrix_table(
+        title=title,
+        columns=matrix["columns"],
+        methods=matrix["methods"],
+        cell_values=matrix["wins"],
+        user_wins=matrix["user_wins"],
+        system_wins=matrix["system_wins"],
+        ties=matrix["ties"],
+        skipped_methods=matrix["skipped_methods"],
+    )
+    return matrix
+
+
+def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
+    """Print pooled U/S/T win counts and totals across all compared conversations."""
+    if not matrices:
+        print("\n=== ALL CONVERSATIONS — no win matrices to aggregate ===")
+        return
+
+    # Preserve first-seen column/method order, then append any extras.
+    columns: list[str] = []
+    methods: list[str] = []
+    seen_cols: set[str] = set()
+    seen_methods: set[str] = set()
+    for matrix in matrices:
+        for col in matrix["columns"]:
+            if col not in seen_cols:
+                seen_cols.add(col)
+                columns.append(col)
+        for name in matrix["methods"]:
+            if name not in seen_methods:
+                seen_methods.add(name)
+                methods.append(name)
+
+    pooled: dict[str, dict[str, list[int]]] = {
+        name: {col: [] for col in columns} for name in methods
+    }
+    user_wins = 0
+    system_wins = 0
+    ties = 0
+    for matrix in matrices:
+        user_wins += matrix["user_wins"]
+        system_wins += matrix["system_wins"]
+        ties += matrix["ties"]
+        for name, row in matrix["wins"].items():
+            for col, win in row.items():
+                pooled[name][col].append(int(win))
+
+    n_convs = len(matrices)
+    # Wide enough for e.g. "12/12/12" as conversation count grows.
+    col_w = max(9, len(f"{n_convs}/{n_convs}/{n_convs}"))
+
+    print(
+        f"\n=== ALL CONVERSATIONS (n={n_convs}) — aggregate win matrix "
+        f"(U/S/T = user wins / system wins / ties) ==="
+    )
+    header = f"{'method':45s}" + "".join(
+        f"{_DIMENSION_SHORT_LABELS.get(col, col[:col_w]):>{col_w}s}" for col in columns
+    )
+    print(header)
+    print("-" * len(header))
+
+    col_totals: dict[str, list[int]] = {col: [0, 0, 0] for col in columns}
+    for name in methods:
+        cells: list[str] = []
+        for col in columns:
+            vals = pooled[name][col]
+            if not vals:
+                cells.append(f"{'n/a':>{col_w}s}")
+                continue
+            u, s, t = _ust_counts(vals)
+            col_totals[col][0] += u
+            col_totals[col][1] += s
+            col_totals[col][2] += t
+            cells.append(_fmt_ust(u, s, t, col_w))
+        print(f"{name:45s}" + "".join(cells))
+
+    total_cells = [
+        _fmt_ust(*col_totals[col], col_w) if any(col_totals[col]) else f"{'n/a':>{col_w}s}"
+        for col in columns
+    ]
+    print(f"{'TOTAL (shared methods)':45s}" + "".join(total_cells))
     print(
         f"  totals: user wins={user_wins}  system wins={system_wins}  ties={ties}  "
         f"(cells={user_wins + system_wins + ties})"
@@ -961,9 +1124,10 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Only print a per-conversation win matrix over composite + rubric "
-            "dimensions (+1 user win, -1 system win, 0 tie when |Δ| < 0.001). "
-            "Prints total user/system/tie cell counts below each table."
+            "Print a per-conversation win matrix over composite + rubric "
+            "dimensions (U=user, S=system, T=tie when |Δ| < 0.001), "
+            "then an aggregate U/S/T count matrix and total user/system/tie "
+            "counts across all compared conversations."
         ),
     )
     parser.add_argument(
@@ -1030,8 +1194,12 @@ def main() -> None:
         return
 
     if mode == "compare_wins":
+        matrices: list[dict[str, Any]] = []
         for idx in indices:
-            compare_conversation_wins(idx, run_config)
+            matrix = compare_conversation_wins(idx, run_config)
+            if matrix is not None:
+                matrices.append(matrix)
+        print_aggregate_wins(matrices)
         return
 
     conversations = load_conversations(Path(run_config["input"]))
