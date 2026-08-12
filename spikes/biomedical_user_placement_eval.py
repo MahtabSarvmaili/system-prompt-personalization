@@ -40,6 +40,10 @@ Examples:
     # Subset / override conversations:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --conversation-indices 45,187 --generate-only
+
+    # All N-turn conversations that already have a source generation cache:
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --num-turns 4 --generate-only
 """
 
 from __future__ import annotations
@@ -72,6 +76,7 @@ try:
         format_jsonl_persona_as_user_profile,
         format_mem0g_evidence,
         load_conversations,
+        select_conversations_by_turn_count,
     )
     from spikes.rubric_judge import _DIMENSIONS, rubric_judge_answers
 except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
@@ -89,6 +94,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         format_jsonl_persona_as_user_profile,
         format_mem0g_evidence,
         load_conversations,
+        select_conversations_by_turn_count,
     )
     from rubric_judge import _DIMENSIONS, rubric_judge_answers  # type: ignore
 
@@ -1082,6 +1088,55 @@ def _parse_indices(raw: str) -> list[int]:
     return indices
 
 
+def select_cached_indices_by_turn_count(
+    conversations: list[dict[str, Any]],
+    num_turns: int,
+    model: str,
+    think: bool,
+) -> list[int]:
+    """Return indices with exactly *num_turns* QA turns and a source gen cache.
+
+    Matches are taken in dataset order. Conversations that match the turn
+    count but lack a source generation cache for *model* / *think* are
+    skipped (logged). Raises if none remain.
+    """
+    matches = select_conversations_by_turn_count(conversations, num_turns, None)
+    indices: list[int] = []
+    skipped_no_cache = 0
+    for idx, _conv in matches:
+        if _source_conversation_cache_path(idx, model, think).exists():
+            indices.append(idx)
+        else:
+            skipped_no_cache += 1
+
+    if skipped_no_cache:
+        logger.info(
+            "Skipped %d conversation(s) with --num-turns %d but no source "
+            "generation cache for model=%s think=%s under %s",
+            skipped_no_cache,
+            num_turns,
+            model,
+            think,
+            SOURCE_CONVERSATIONS_DIR,
+        )
+
+    if not indices:
+        raise ValueError(
+            f"No conversations with --num-turns {num_turns} have a source "
+            f"generation cache for model={model!r} think={think} under "
+            f"{SOURCE_CONVERSATIONS_DIR}. Run biomedical_persona_eval.py "
+            "generation first."
+        )
+
+    logger.info(
+        "Selected %d conversation(s) with --num-turns %d and source cache: %s",
+        len(indices),
+        num_turns,
+        indices,
+    )
+    return indices
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1090,14 +1145,27 @@ def _build_parser() -> argparse.ArgumentParser:
             "and compare against existing system-placement evaluations."
         ),
     )
-    parser.add_argument(
+    selection_group = parser.add_mutually_exclusive_group()
+    selection_group.add_argument(
         "--conversation-indices",
         type=_parse_indices,
         default=None,
         metavar="IDX,IDX,...",
         help=(
             "Comma-separated conversation indices to run "
-            f"(default: {','.join(map(str, DEFAULT_CONVERSATION_INDICES))})."
+            f"(default: {','.join(map(str, DEFAULT_CONVERSATION_INDICES))}). "
+            "Mutually exclusive with --num-turns."
+        ),
+    )
+    selection_group.add_argument(
+        "--num-turns",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Run all conversations with exactly N extracted QA turns that "
+            "already have a source generation cache for --model/--think "
+            "(dataset order). Mutually exclusive with --conversation-indices."
         ),
     )
     parser.add_argument(
@@ -1217,8 +1285,11 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "mode": mode,
         "judge_mode": "rubric-only",
         "placement": "user",
+        "num_turns": args.num_turns,
         "conversation_indices": (
-            args.conversation_indices or list(DEFAULT_CONVERSATION_INDICES)
+            list(args.conversation_indices)
+            if args.conversation_indices is not None
+            else list(DEFAULT_CONVERSATION_INDICES)
         ),
     }
 
@@ -1229,7 +1300,22 @@ def main() -> None:
 
     run_config = _build_run_config(args)
     mode = run_config["mode"]
-    indices: list[int] = list(run_config["conversation_indices"])
+
+    conversations: list[dict[str, Any]] | None = None
+    if args.num_turns is not None:
+        conversations = load_conversations(Path(run_config["input"]))
+        try:
+            indices = select_cached_indices_by_turn_count(
+                conversations,
+                args.num_turns,
+                run_config["model"],
+                bool(run_config.get("think")),
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        run_config["conversation_indices"] = indices
+    else:
+        indices = list(run_config["conversation_indices"])
 
     if mode == "compare":
         for idx in indices:
@@ -1250,7 +1336,8 @@ def main() -> None:
         print_aggregate_wins(matrices)
         return
 
-    conversations = load_conversations(Path(run_config["input"]))
+    if conversations is None:
+        conversations = load_conversations(Path(run_config["input"]))
     last = len(conversations) - 1
     for idx in indices:
         if idx < 0 or idx > last:
