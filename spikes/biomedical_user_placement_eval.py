@@ -44,6 +44,10 @@ Examples:
     # All N-turn conversations that already have a source generation cache:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --num-turns 4 --generate-only
+
+    # Every conversation with matching source eval + generation caches:
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --all-cached-evaluations --generate-only
 """
 
 from __future__ import annotations
@@ -1137,6 +1141,78 @@ def select_cached_indices_by_turn_count(
     return indices
 
 
+def select_indices_from_cached_evaluations(
+    model: str,
+    judge_model: str,
+    *,
+    think: bool = False,
+    judge_think: bool = False,
+) -> list[int]:
+    """Return sorted indices with matching source eval and generation caches.
+
+    Scans ``SOURCE_EVALUATIONS_DIR`` for rubric-only evaluation caches that
+    match *model* / *judge_model* / think flags. Indices whose matching source
+    generation cache is missing are skipped (logged). Raises if none remain.
+    """
+    model_slug = _slug_model(model)
+    judge_slug = _slug_model(judge_model)
+    think_suffix = "_think" if think else ""
+    judge_think_suffix = "_judgethink" if judge_think else ""
+    name_suffix = (
+        f"_{model_slug}{think_suffix}"
+        f"_{judge_slug}{judge_think_suffix}_rubric-only.json"
+    )
+    prefix = "conv_"
+
+    candidates: list[int] = []
+    if SOURCE_EVALUATIONS_DIR.is_dir():
+        for path in SOURCE_EVALUATIONS_DIR.iterdir():
+            name = path.name
+            if not (path.is_file() and name.startswith(prefix) and name.endswith(name_suffix)):
+                continue
+            mid = name[len(prefix) : -len(name_suffix)]
+            # Filename is conv_{idx}{name_suffix}; idx must be the whole mid.
+            if not mid.isdigit():
+                continue
+            candidates.append(int(mid))
+
+    candidates = sorted(set(candidates))
+    indices: list[int] = []
+    skipped_no_gen = 0
+    for idx in candidates:
+        if _source_conversation_cache_path(idx, model, think).exists():
+            indices.append(idx)
+        else:
+            skipped_no_gen += 1
+
+    if skipped_no_gen:
+        logger.info(
+            "Skipped %d conversation(s) with a matching source evaluation "
+            "cache but no source generation cache for model=%s think=%s "
+            "under %s",
+            skipped_no_gen,
+            model,
+            think,
+            SOURCE_CONVERSATIONS_DIR,
+        )
+
+    if not indices:
+        raise ValueError(
+            "No conversations have both a matching source evaluation cache "
+            f"under {SOURCE_EVALUATIONS_DIR} and a source generation cache "
+            f"under {SOURCE_CONVERSATIONS_DIR} for model={model!r} "
+            f"judge_model={judge_model!r} think={think} "
+            f"judge_think={judge_think}."
+        )
+
+    logger.info(
+        "Selected %d conversation(s) with --all-cached-evaluations: %s",
+        len(indices),
+        indices,
+    )
+    return indices
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1154,7 +1230,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Comma-separated conversation indices to run "
             f"(default: {','.join(map(str, DEFAULT_CONVERSATION_INDICES))}). "
-            "Mutually exclusive with --num-turns."
+            "Mutually exclusive with --num-turns and --all-cached-evaluations."
         ),
     )
     selection_group.add_argument(
@@ -1165,7 +1241,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Run all conversations with exactly N extracted QA turns that "
             "already have a source generation cache for --model/--think "
-            "(dataset order). Mutually exclusive with --conversation-indices."
+            "(dataset order). Mutually exclusive with --conversation-indices "
+            "and --all-cached-evaluations."
+        ),
+    )
+    selection_group.add_argument(
+        "--all-cached-evaluations",
+        action="store_true",
+        default=False,
+        help=(
+            "Run every conversation that has a matching source rubric-only "
+            "evaluation cache (for --model/--judge-model/--think/"
+            "--judge-think) and a matching source generation cache. Indices "
+            "are sorted ascending. Mutually exclusive with "
+            "--conversation-indices and --num-turns."
         ),
     )
     parser.add_argument(
@@ -1286,6 +1375,7 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "judge_mode": "rubric-only",
         "placement": "user",
         "num_turns": args.num_turns,
+        "all_cached_evaluations": bool(args.all_cached_evaluations),
         "conversation_indices": (
             list(args.conversation_indices)
             if args.conversation_indices is not None
@@ -1302,7 +1392,18 @@ def main() -> None:
     mode = run_config["mode"]
 
     conversations: list[dict[str, Any]] | None = None
-    if args.num_turns is not None:
+    if args.all_cached_evaluations:
+        try:
+            indices = select_indices_from_cached_evaluations(
+                run_config["model"],
+                run_config["judge_model"],
+                think=bool(run_config.get("think")),
+                judge_think=bool(run_config.get("judge_think")),
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        run_config["conversation_indices"] = indices
+    elif args.num_turns is not None:
         conversations = load_conversations(Path(run_config["input"]))
         try:
             indices = select_cached_indices_by_turn_count(
