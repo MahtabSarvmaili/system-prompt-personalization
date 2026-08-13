@@ -65,6 +65,13 @@ Examples:
     # Only run conversations with exactly 4 QA turns, capped at 5 of them:
     PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
         --num-turns 4 --num-conversations 5
+
+    # Re-generate with a different model on the same conversation set and
+    # per-conversation trimmed_turns as an existing Hermes-4-14B cache:
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval.py \\
+        --match-conversations-from NousResearch/Hermes-4-14B \\
+        --model Qwen/Qwen3.5-4B \\
+        --generate-only
 """
 
 from __future__ import annotations
@@ -255,6 +262,137 @@ def select_conversations_by_turn_count(
         matches = matches[:num_conversations]
 
     return matches
+
+
+def list_cached_conversation_indices(
+    model: str,
+    *,
+    think: bool = False,
+    static_only: bool = False,
+) -> list[int]:
+    """Return sorted conversation indices that have a generation cache for *model*.
+
+    Filenames follow ``_conversation_cache_path``: ``conv_{index}_{slug}.json``
+    with optional ``_think`` / ``_static`` suffixes. The index is parsed as the
+    digit span between ``conv_`` and the exact config suffix so model slugs that
+    contain underscores cannot shift the match.
+    """
+    suffix = (
+        f"_{_slug_model(model)}"
+        f"{'_think' if think else ''}"
+        f"{'_static' if static_only else ''}.json"
+    )
+    prefix = "conv_"
+    indices: list[int] = []
+    if not CONVERSATIONS_DIR.is_dir():
+        return indices
+    for path in CONVERSATIONS_DIR.iterdir():
+        name = path.name
+        if not (path.is_file() and name.startswith(prefix) and name.endswith(suffix)):
+            continue
+        mid = name[len(prefix) : -len(suffix)]
+        if mid.isdigit():
+            indices.append(int(mid))
+    return sorted(set(indices))
+
+
+def select_conversations_matching_source(
+    conversations: list[dict[str, Any]],
+    source_model: str,
+    *,
+    think: bool,
+    static_only: bool,
+    start: int | None,
+    end: int | None,
+    num_turns: int | None,
+    num_conversations: int | None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Return (index, conversation) pairs that have a *source_model* generation cache.
+
+    Optional *start*/*end* (inclusive) and *num_turns* filters are applied as
+    intersections with the cached set. *num_conversations* caps the result in
+    cache-index order after those filters.
+    """
+    if not conversations:
+        raise ValueError("No conversations found in the input file.")
+
+    indices = list_cached_conversation_indices(
+        source_model, think=think, static_only=static_only
+    )
+    if not indices:
+        think_note = " with --think" if think else ""
+        static_note = " with --static-only" if static_only else ""
+        raise ValueError(
+            f"No generation caches for --match-conversations-from {source_model!r}"
+            f"{think_note}{static_note} under {CONVERSATIONS_DIR}."
+        )
+
+    if start is not None or end is not None:
+        lo = 0 if start is None else start
+        hi = lo if end is None else end
+        if hi < lo:
+            raise ValueError(
+                f"--conversation-end {hi} is less than --conversation-start {lo}."
+            )
+        indices = [i for i in indices if lo <= i <= hi]
+        if not indices:
+            raise ValueError(
+                f"No --match-conversations-from {source_model!r} caches in index "
+                f"range {lo}..{hi} under {CONVERSATIONS_DIR}."
+            )
+
+    last = len(conversations) - 1
+    selected: list[tuple[int, dict[str, Any]]] = []
+    skipped_oob = 0
+    for i in indices:
+        if i < 0 or i > last:
+            skipped_oob += 1
+            continue
+        selected.append((i, conversations[i]))
+    if skipped_oob:
+        logger.warning(
+            "Skipped %d cached conversation index(es) outside the dataset "
+            "(valid 0-based indices: 0..%d).",
+            skipped_oob,
+            last,
+        )
+    if not selected:
+        raise ValueError(
+            f"Every --match-conversations-from {source_model!r} cache index is "
+            f"outside the dataset (valid 0-based indices: 0..{last})."
+        )
+
+    if num_turns is not None:
+        selected = [
+            (i, conv)
+            for i, conv in selected
+            if len(to_extractor_history(conv)) == num_turns
+        ]
+        if not selected:
+            raise ValueError(
+                f"No --match-conversations-from {source_model!r} caches have "
+                f"--num-turns {num_turns}."
+            )
+
+    if num_conversations is not None:
+        if num_conversations > len(selected):
+            logger.warning(
+                "--num-conversations %d exceeds the %d conversation(s) matching "
+                "--match-conversations-from %s; proceeding with all %d available.",
+                num_conversations,
+                len(selected),
+                source_model,
+                len(selected),
+            )
+        selected = selected[:num_conversations]
+
+    logger.info(
+        "Selected %d conversation(s) from --match-conversations-from %s: %s",
+        len(selected),
+        source_model,
+        [i for i, _ in selected],
+    )
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +845,29 @@ def _conversation_cache_path(conversation_index: int, run_config: dict[str, Any]
         CONVERSATIONS_DIR
         / f"conv_{conversation_index}_{model_slug}{think_suffix}{static_suffix}.json"
     )
+
+
+def _load_matched_source_cache(
+    conversation_index: int,
+    source_model: str,
+    run_config: dict[str, Any],
+) -> dict[str, Any]:
+    """Load the generation cache for *source_model* at *conversation_index*."""
+    source_path = _conversation_cache_path(
+        conversation_index,
+        {**run_config, "model": source_model},
+    )
+    if not source_path.exists():
+        raise FileNotFoundError(
+            f"--match-conversations-from {source_model} requires a generation "
+            f"cache for conversation index={conversation_index} at {source_path}."
+        )
+    data = _load_conversation_cache(source_path)
+    if data is None:
+        raise ValueError(
+            f"Source conversation cache at {source_path} could not be loaded."
+        )
+    return data
 
 
 def _load_conversation_cache(path: Path) -> dict[str, Any] | None:
@@ -1217,6 +1378,7 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
         "pairwise_swap": not args.no_pairwise_swap,
         "static_only": args.static_only,
         "no_conversation_trim": args.no_conversation_trim,
+        "match_conversations_from": args.match_conversations_from,
     }
 
 
@@ -1247,6 +1409,12 @@ def run_conversation(
     The generation steps are skipped when a cache file already exists for this
     (conversation_index, model, think) combination, allowing re-evaluation with
     a different judge model without regenerating all answers.
+
+    When ``run_config["match_conversations_from"]`` is set, a cache miss still
+    regenerates personas, system prompts, and answers with the current model,
+    but history length is pinned to the source cache's ``trimmed_turns`` (the
+    source ``history`` list is reused when present). Further trimming is
+    disabled; a context-length error skips the conversation.
 
     Evaluation is skipped when an evaluation cache file already exists for this
     conversation and judge configuration, unless ``force_reevaluate`` is set or
@@ -1311,8 +1479,38 @@ def run_conversation(
             conversation_id,
         )
 
+        source_model = run_config.get("match_conversations_from")
+        history_override: list[dict[str, Any]] | None = None
+        lock_trim = False
+        trimmed_turns = 0
+        if source_model:
+            source_data = _load_matched_source_cache(
+                conversation_index, source_model, run_config
+            )
+            trimmed_turns = int(source_data.get("trimmed_turns", 0) or 0)
+            lock_trim = True
+            source_history = source_data.get("history")
+            if isinstance(source_history, list) and source_history:
+                history_override = source_history
+            source_id = source_data.get("conversation_id")
+            if source_id and conversation_id not in {"?", source_id}:
+                logger.warning(
+                    "Conversation index=%d: source cache id=%s differs from "
+                    "dataset id=%s; using source history anyway.",
+                    conversation_index,
+                    source_id,
+                    conversation_id,
+                )
+            logger.info(
+                "Conversation index=%d id=%s: pinning trimmed_turns=%d from %s",
+                conversation_index,
+                conversation_id,
+                trimmed_turns,
+                source_model,
+            )
+
         full_history = to_extractor_history(conversation)
-        if not full_history:
+        if history_override is None and not full_history:
             raise ValueError(
                 f"Conversation index={conversation_index} (id={conversation_id}) "
                 "produced no extractable turns."
@@ -1320,19 +1518,38 @@ def run_conversation(
 
         static_only = bool(run_config.get("static_only"))
         no_conversation_trim = bool(run_config.get("no_conversation_trim"))
-        trimmed_turns = 0
         while True:
-            if not no_conversation_trim and trimmed_turns >= len(full_history):
-                raise RuntimeError(
-                    f"Conversation index={conversation_index} (id={conversation_id}) "
-                    "context length exceeded even after trimming all turns."
+            if history_override is not None:
+                history = history_override
+            else:
+                if lock_trim and trimmed_turns > len(full_history):
+                    raise ValueError(
+                        f"Conversation index={conversation_index} "
+                        f"(id={conversation_id}): pinned trimmed_turns="
+                        f"{trimmed_turns} exceeds the {len(full_history)} "
+                        "extractable turn(s)."
+                    )
+                if (
+                    not lock_trim
+                    and not no_conversation_trim
+                    and trimmed_turns >= len(full_history)
+                ):
+                    raise RuntimeError(
+                        f"Conversation index={conversation_index} "
+                        f"(id={conversation_id}) context length exceeded even "
+                        "after trimming all turns."
+                    )
+                history = (
+                    full_history
+                    if (no_conversation_trim and not lock_trim)
+                    else full_history[: len(full_history) - trimmed_turns]
                 )
-
-            history = (
-                full_history
-                if no_conversation_trim
-                else full_history[: len(full_history) - trimmed_turns]
-            )
+                if not history:
+                    raise ValueError(
+                        f"Conversation index={conversation_index} "
+                        f"(id={conversation_id}): pinned trimmed_turns="
+                        f"{trimmed_turns} leaves no turns to generate."
+                    )
 
             try:
                 if static_only:
@@ -1383,11 +1600,17 @@ def run_conversation(
             except Exception as exc:
                 if not _is_context_length_error(exc):
                     raise
-                if no_conversation_trim:
+                if no_conversation_trim or lock_trim:
+                    pin_note = (
+                        f" with trimmed_turns={trimmed_turns} pinned from "
+                        f"--match-conversations-from {source_model}"
+                        if lock_trim
+                        else " with --no-conversation-trim"
+                    )
                     raise ConversationContextLengthSkipped(
                         f"Conversation index={conversation_index} "
-                        f"(id={conversation_id}): context length exceeded "
-                        "with --no-conversation-trim."
+                        f"(id={conversation_id}): context length exceeded"
+                        f"{pin_note}."
                     ) from exc
                 trimmed_turns += 1
                 logger.warning(
@@ -1566,7 +1789,9 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="INDEX",
         help=(
             "0-based index of the conversation to evaluate (default: 0). "
-            "When --conversation-end is not set, only this conversation is run."
+            "When --conversation-end is not set, only this conversation is run. "
+            "With --match-conversations-from, this is an optional filter: omit "
+            "both this flag and --conversation-end to run every matching cache."
         ),
     )
     parser.add_argument(
@@ -1587,10 +1812,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Only run conversations with exactly N extracted QA turns (i.e. "
-            "len(to_extractor_history(conversation)) == N). When set, this "
-            "replaces --conversation-start/--conversation-end-based selection "
-            "and cannot be combined with --conversation-end. Combine with "
-            "--num-conversations to cap how many matching conversations run."
+            "len(to_extractor_history(conversation)) == N). When set without "
+            "--match-conversations-from, this replaces "
+            "--conversation-start/--conversation-end-based selection and cannot "
+            "be combined with --conversation-end. With --match-conversations-from, "
+            "it intersects the cached set. Combine with --num-conversations to "
+            "cap how many matching conversations run."
         ),
     )
     parser.add_argument(
@@ -1600,9 +1827,10 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Limit the number of conversations to run to the first N (in "
-            "dataset order). Most useful with --num-turns. If N exceeds the "
-            "number of available/matching conversations, a warning is printed "
-            "and all available conversations are run instead."
+            "dataset / cache-index order). Most useful with --num-turns or "
+            "--match-conversations-from. If N exceeds the number of "
+            "available/matching conversations, a warning is printed and all "
+            "available conversations are run instead."
         ),
     )
     parser.add_argument(
@@ -1685,13 +1913,31 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--match-conversations-from",
+        default=None,
+        metavar="MODEL",
+        help=(
+            "Reuse the conversation set and per-conversation trimmed_turns from "
+            "an existing generation cache for MODEL (same --think / --static-only "
+            "suffixes). Personas, system prompts, and answers are still generated "
+            "with --model; only which conversations run and how many turns they "
+            "keep are copied. Further automatic trimming is disabled: a "
+            "context-length error skips that conversation. Intersects with "
+            "--conversation-start/--conversation-end and --num-turns when those "
+            "are also given. MODEL must differ from --model. Delete any existing "
+            "generation cache for --model if it was produced without this pin."
+        ),
+    )
+    parser.add_argument(
         "--no-conversation-trim",
         action="store_true",
         default=False,
         help=(
             "Disable automatic turn trimming when generation hits a context "
             "length error. Conversations that exceed the model context window "
-            "are skipped instead of retried with fewer turns."
+            "are skipped instead of retried with fewer turns. "
+            "--match-conversations-from already pins trim and skips on further "
+            "context-length errors; this flag does not override that pin."
         ),
     )
     mode_group = parser.add_mutually_exclusive_group()
@@ -1759,6 +2005,12 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _argv_has_option(option: str) -> bool:
+    """Return True if *option* was explicitly passed on the command line."""
+    prefix = option + "="
+    return any(arg == option or arg.startswith(prefix) for arg in sys.argv[1:])
+
+
 def main() -> None:
     args = _build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -1766,20 +2018,56 @@ def main() -> None:
     dump_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.dump_judge_queries else None
     load_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.load_judge_responses else None
 
-    if args.num_turns is not None and args.conversation_end is not None:
+    if (
+        args.num_turns is not None
+        and args.conversation_end is not None
+        and not args.match_conversations_from
+    ):
         raise SystemExit(
             "--num-turns cannot be combined with --conversation-end; "
             "--num-turns selects conversations by QA-turn count instead of "
             "by index range."
         )
-    if args.num_conversations is not None and args.num_turns is None:
-        raise SystemExit("--num-conversations requires --num-turns to be set.")
+    if (
+        args.num_conversations is not None
+        and args.num_turns is None
+        and not args.match_conversations_from
+    ):
+        raise SystemExit(
+            "--num-conversations requires --num-turns or "
+            "--match-conversations-from to be set."
+        )
+    if args.match_conversations_from and args.match_conversations_from == args.model:
+        raise SystemExit(
+            "--match-conversations-from must name a different model than --model "
+            "(the source cache would otherwise be reused as the generation cache)."
+        )
 
     run_config = _build_run_config(args)
     mode = run_config["mode"]
 
     conversations = load_conversations(DEFAULT_INPUT)
-    if args.num_turns is not None:
+    if args.match_conversations_from:
+        start_filter = (
+            args.conversation_start
+            if _argv_has_option("--conversation-start")
+            else None
+        )
+        end_filter = args.conversation_end
+        if end_filter is not None and start_filter is None:
+            start_filter = 0
+        selected = select_conversations_matching_source(
+            conversations,
+            args.match_conversations_from,
+            think=args.think,
+            static_only=args.static_only,
+            start=start_filter,
+            end=end_filter,
+            num_turns=args.num_turns,
+            num_conversations=args.num_conversations,
+        )
+        multi_conversation = len(selected) > 1
+    elif args.num_turns is not None:
         selected = select_conversations_by_turn_count(
             conversations, args.num_turns, args.num_conversations
         )
