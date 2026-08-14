@@ -1011,13 +1011,17 @@ def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
     )
 
     n_convs = len(matrices)
+    n_methods = max(len(methods), 1)
     max_row_cells = n_convs * max(len(non_compos_cols), 1)
-    max_grand_cells = max_row_cells * max(len(methods), 1)
-    col_w = max(9, len(f"{n_convs}/{n_convs}/{n_convs}"))
+    # TOTAL row sums U/S/T across methods, so columns must fit n_convs * n_methods.
+    max_col_total = n_convs * n_methods
+    max_grand_cells = max_row_cells * n_methods
+    col_gap = 2  # extra spaces so adjacent U/S/T triples never run together
+    col_w = max(9, len(f"{max_col_total}/{max_col_total}/{max_col_total}")) + col_gap
     total_w = max(
         col_w,
-        len(f"{max_row_cells}/{max_row_cells}/{max_row_cells}"),
-        len(f"{max_grand_cells}/{max_grand_cells}/{max_grand_cells}"),
+        len(f"{max_row_cells}/{max_row_cells}/{max_row_cells}") + col_gap,
+        len(f"{max_grand_cells}/{max_grand_cells}/{max_grand_cells}") + col_gap,
     )
 
     print(
