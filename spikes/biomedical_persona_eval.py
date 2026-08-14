@@ -142,8 +142,8 @@ class ConversationContextLengthSkipped(Exception):
 DEFAULT_INPUT = Path("spikes/biomedical/biomedical-reference.jsonl")
 DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
-DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.5-4B"
-DEFAULT_JUDGE_BASE_URL = "http://0.0.0.0:8000"
+DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.6-35B-A3B"
+DEFAULT_JUDGE_BASE_URL = "http://0.0.0.0:8080"
 ANSWER_WINDOW = 3
 RESULTS_DIR = Path("spikes/results/biomedical_eval")
 CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
