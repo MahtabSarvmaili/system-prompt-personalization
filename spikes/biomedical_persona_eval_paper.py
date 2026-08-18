@@ -123,6 +123,75 @@ def paper_model_slug(model: str) -> str:
     """Filesystem-safe slug for a generation-model label."""
     return short_model_label(model).replace("/", "_").replace(" ", "_")
 
+
+def paper_model_group_label(label: str) -> str:
+    """Compact header for side-by-side model groups (Hermes / Gemma / fallback)."""
+    lower = label.lower()
+    if "hermes" in lower:
+        return "Hermes"
+    if "gemma" in lower:
+        return "Gemma"
+    return short_model_label(label)
+
+
+def paper_method_html_label(name: str) -> str:
+    """HTML subscript form of a paper method label (e.g. Struc<sub>T</sub>)."""
+    math = PAPER_METHOD_MATH.get(name)
+    if math is None:
+        return escape(method_label(name))
+    if "_{" not in math:
+        return escape(math)
+    inner = math.strip("$")
+    base, rest = inner.split("_{", 1)
+    return f"{escape(base)}<sub>{escape(rest.rstrip('}'))}</sub>"
+
+
+def paper_method_plain_abbrev(name: str) -> str:
+    """Plain-text abbreviation for CSV headers (Struc_T, Free_G, …)."""
+    math = PAPER_METHOD_MATH.get(name, method_label(name))
+    return math.replace("$", "").replace("{", "").replace("}", "")
+
+
+def paper_method_latex_label(name: str) -> str:
+    """LaTeX math header for a paper method (already valid math mode)."""
+    return PAPER_METHOD_MATH.get(name, method_label(name).replace("_", r"\_"))
+
+
+def _latex_escape_text(text: str) -> str:
+    """Escape a short caption/label fragment for LaTeX text mode."""
+    return (
+        text.replace("\\", r"\textbackslash{}")
+        .replace("&", r"\&")
+        .replace("%", r"\%")
+        .replace("$", r"\$")
+        .replace("#", r"\#")
+        .replace("_", r"\_")
+        .replace("{", r"\{")
+        .replace("}", r"\}")
+        .replace("~", r"\textasciitilde{}")
+        .replace("^", r"\textasciicircum{}")
+    )
+
+
+def _format_mean_pm_sem(
+    mean: float,
+    sem: float,
+    *,
+    latex: bool = False,
+    bold: bool = False,
+) -> str:
+    """Format a mean ± SEM cell to 3 decimal places."""
+    if pd.isna(mean) or pd.isna(sem):
+        return "---" if latex else "—"
+    if latex:
+        text = f"{mean:.3f} $\\pm$ {sem:.3f}"
+    else:
+        text = f"{mean:.3f} ± {sem:.3f}"
+    if bold and latex and text != "---":
+        return rf"\textbf{{{text}}}"
+    return text
+
+
 _PAPER_INTERPRETATION = {
     "selection": (
         "Spotlight methods are frozen once, then reused in every main-text figure. "
@@ -173,6 +242,14 @@ _PAPER_INTERPRETATION = {
         "Absolute RQ1 / RQ2 scalar means at each turn, including Static. This shows "
         "whether overall quality drifts as conversations lengthen; the Δ figure "
         "isolates the personalization effect. Later turns draw only from longer conversations."
+    ),
+    "rq3_scores_table": (
+        "Same unbalanced cohort as the absolute-score figure: each turn’s n is the "
+        "number of conversations that include that turn. Cells are conversation-pooled "
+        "mean ± SEM of the RQ1 profile-adherence scalar and the RQ2 quality scalar. "
+        "Generation models are grouped side-by-side; bold is the highest mean within "
+        "that model on that turn (RQ1 and RQ2 separately), with ties all bolded. "
+        "Copy-paste LaTeX is <code>tables/paper/rq3_spotlight_scores_by_turn.tex</code>."
     ),
     "gen_template": (
         "Generated vs. template for the family whose spotlight winner had the largest "
@@ -1532,6 +1609,277 @@ def build_paper_report(
     )
 
 
+_RQ3_SCORE_TABLE_BLOCKS: tuple[tuple[str, str, str], ...] = (
+    ("RQ1", "RQ1: Profile adherence", "rq1_score_by_turn"),
+    ("RQ2", "RQ2: Response quality", "rq2_score_by_turn"),
+)
+
+
+def _score_by_turn_ids(df: pd.DataFrame) -> list[str]:
+    if df.empty or "turn_id" not in df.columns:
+        return []
+    return [
+        str(tid)
+        for tid in sorted(df["turn_id"].unique().tolist(), key=lambda t: _turn_id_sort_key(str(t)))
+    ]
+
+
+def _score_by_turn_lookup(
+    df: pd.DataFrame,
+    turn_id: str,
+    method: str,
+) -> tuple[float, float, int] | None:
+    """Return (mean, sem, n_turn_cohort) for one turn × method, or None if missing."""
+    if df.empty:
+        return None
+    sub = df[(df["turn_id"].astype(str) == str(turn_id)) & (df["method"] == method)]
+    if sub.empty:
+        return None
+    row = sub.iloc[0]
+    n = row["n_turn_cohort"] if "n_turn_cohort" in sub.columns else row.get("n_conversations")
+    return float(row["mean_score"]), float(row["sem"]), int(n) if pd.notna(n) else 0
+
+
+def _best_mean_mask(means: list[float]) -> list[bool]:
+    """True for every finite mean that equals the within-group maximum (raw values)."""
+    finite = [m for m in means if not math.isnan(m)]
+    if not finite:
+        return [False] * len(means)
+    best = max(finite)
+    return [(not math.isnan(m)) and m == best for m in means]
+
+
+def _union_turn_ids(frames: list[pd.DataFrame]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for df in frames:
+        for tid in _score_by_turn_ids(df):
+            if tid not in seen:
+                seen.add(tid)
+                ordered.append(tid)
+    return sorted(ordered, key=_turn_id_sort_key)
+
+
+def _rq3_scalar_frame(result: PaperModelResult, scalar: str) -> pd.DataFrame:
+    return result.rq1_score_by_turn if scalar == "RQ1" else result.rq2_score_by_turn
+
+
+def _rq3_model_cells(
+    df: pd.DataFrame,
+    turn_id: str,
+    methods: list[str],
+) -> tuple[int | None, list[tuple[float, float] | None], list[bool]]:
+    looked_list: list[tuple[float, float] | None] = []
+    means: list[float] = []
+    n_val: int | None = None
+    for method in methods:
+        looked = _score_by_turn_lookup(df, turn_id, method)
+        if looked is None:
+            looked_list.append(None)
+            means.append(float("nan"))
+            continue
+        mean, sem, n = looked
+        looked_list.append((mean, sem))
+        means.append(mean)
+        if n_val is None:
+            n_val = n
+    return n_val, looked_list, _best_mean_mask(means)
+
+
+def _rq3_column_prefix(result: PaperModelResult, method: str) -> str:
+    return f"{paper_model_slug(result.label)}_{paper_method_plain_abbrev(method)}"
+
+
+def build_rq3_spotlight_score_table(
+    results: list[PaperModelResult],
+    methods: list[str],
+) -> pd.DataFrame:
+    """Wide side-by-side table of spotlight RQ1/RQ2 means ± SEM by turn.
+
+    Bold flags are within-model, within-block maxima on the raw mean (ties all True).
+    """
+    if not methods or not results:
+        return pd.DataFrame()
+    rows: list[dict[str, Any]] = []
+    for scalar, _heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
+        turn_ids = _union_turn_ids([_rq3_scalar_frame(r, scalar) for r in results])
+        for tid in turn_ids:
+            row: dict[str, Any] = {"scalar": scalar, "turn_id": tid, "n": pd.NA}
+            for result in results:
+                n_val, looked_list, bold_mask = _rq3_model_cells(
+                    _rq3_scalar_frame(result, scalar), tid, methods
+                )
+                if n_val is not None and pd.isna(row["n"]):
+                    row["n"] = n_val
+                for method, looked, bold in zip(methods, looked_list, bold_mask, strict=True):
+                    prefix = _rq3_column_prefix(result, method)
+                    if looked is None:
+                        row[f"{prefix}_mean"] = float("nan")
+                        row[f"{prefix}_sem"] = float("nan")
+                        row[prefix] = "—"
+                        row[f"{prefix}_bold"] = False
+                        continue
+                    mean, sem = looked
+                    row[f"{prefix}_mean"] = mean
+                    row[f"{prefix}_sem"] = sem
+                    row[prefix] = _format_mean_pm_sem(mean, sem)
+                    row[f"{prefix}_bold"] = bool(bold)
+            rows.append(row)
+    if not rows:
+        return pd.DataFrame()
+    columns = ["scalar", "turn_id", "n"]
+    for result in results:
+        for method in methods:
+            prefix = _rq3_column_prefix(result, method)
+            columns.extend([prefix, f"{prefix}_mean", f"{prefix}_sem", f"{prefix}_bold"])
+    return pd.DataFrame(rows)[columns]
+
+
+def _rq3_cmidrules(n_methods: int, n_models: int) -> str:
+    parts: list[str] = []
+    start = 2
+    for _ in range(n_models):
+        end = start + n_methods - 1
+        parts.append(rf"\cmidrule(lr){{{start}-{end}}}")
+        start = end + 1
+    return " ".join(parts)
+
+
+def render_rq3_spotlight_scores_latex(
+    results: list[PaperModelResult],
+    methods: list[str],
+) -> str:
+    """One booktabs table: models side-by-side, RQ1 then RQ2, within-model best bolded."""
+    if not methods or not results:
+        return ""
+    n_methods = len(methods)
+    n_models = len(results)
+    n_cols = 1 + n_methods * n_models
+    colspec = "l" + "c" * (n_cols - 1)
+    model_names = ", ".join(_latex_escape_text(r.label) for r in results)
+    caption = (
+        "RQ3 scalar means $\\pm$ SEM by turn. Columns are grouped by generation model "
+        f"({model_names}). Bold marks the highest conversation-pooled mean within that "
+        "model on that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is the "
+        "number of conversations that include that turn (unbalanced cohort; later turns "
+        "are longer conversations)."
+    )
+    group_headers = [" "] + [
+        rf"\multicolumn{{{n_methods}}}{{c}}{{{_latex_escape_text(paper_model_group_label(r.label))}}}"
+        for r in results
+    ]
+    method_headers = ["Turn ($n$)"] + [
+        paper_method_latex_label(m) for _ in results for m in methods
+    ]
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\footnotesize",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{tab:rq3-scores-by-turn}",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(group_headers) + r" \\",
+        _rq3_cmidrules(n_methods, n_models),
+        " & ".join(method_headers) + r" \\",
+    ]
+    for scalar, heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
+        turn_ids = _union_turn_ids([_rq3_scalar_frame(r, scalar) for r in results])
+        if not turn_ids:
+            continue
+        lines.append(r"\midrule")
+        lines.append(rf"\multicolumn{{{n_cols}}}{{l}}{{\textit{{{heading}}}}} \\")
+        for tid in turn_ids:
+            n_val: int | None = None
+            cells: list[str] = []
+            for result in results:
+                found_n, looked_list, bold_mask = _rq3_model_cells(
+                    _rq3_scalar_frame(result, scalar), tid, methods
+                )
+                if n_val is None and found_n is not None:
+                    n_val = found_n
+                for looked, bold in zip(looked_list, bold_mask, strict=True):
+                    if looked is None:
+                        cells.append("---")
+                        continue
+                    mean, sem = looked
+                    cells.append(_format_mean_pm_sem(mean, sem, latex=True, bold=bold))
+            turn_cell = f"{tid} (n={n_val})" if n_val is not None else str(tid)
+            lines.append(" & ".join([turn_cell, *cells]) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_rq3_spotlight_scores_html(
+    results: list[PaperModelResult],
+    methods: list[str],
+) -> str:
+    """HTML twin of the combined side-by-side RQ3 spotlight table."""
+    if not methods or not results:
+        return ""
+    if all(_rq3_scalar_frame(r, s).empty for r in results for s, _h, _a in _RQ3_SCORE_TABLE_BLOCKS):
+        return ""
+    n_methods = len(methods)
+    n_cols = 1 + n_methods * len(results)
+    parts: list[str] = [
+        '<h3 class="subhead">RQ3 scores by turn</h3>',
+        '<div class="table-scroll">',
+        '<table class="data-table">',
+        "<thead>",
+        "<tr>",
+        '<th rowspan="2">Turn (n)</th>',
+    ]
+    for result in results:
+        parts.append(
+            f'<th colspan="{n_methods}">{escape(paper_model_group_label(result.label))}</th>'
+        )
+    parts.append("</tr><tr>")
+    for _ in results:
+        for method in methods:
+            parts.append(f"<th>{paper_method_html_label(method)}</th>")
+    parts.append("</tr></thead><tbody>")
+    for scalar, heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
+        turn_ids = _union_turn_ids([_rq3_scalar_frame(r, scalar) for r in results])
+        if not turn_ids:
+            continue
+        parts.append(
+            f'<tr><th colspan="{n_cols}" style="text-align:left;position:static;">'
+            f"{escape(heading)}</th></tr>"
+        )
+        for tid in turn_ids:
+            n_val: int | None = None
+            cell_html: list[str] = []
+            for result in results:
+                found_n, looked_list, bold_mask = _rq3_model_cells(
+                    _rq3_scalar_frame(result, scalar), tid, methods
+                )
+                if n_val is None and found_n is not None:
+                    n_val = found_n
+                for looked, bold in zip(looked_list, bold_mask, strict=True):
+                    if looked is None:
+                        cell_html.append("<td>—</td>")
+                        continue
+                    mean, sem = looked
+                    text = escape(_format_mean_pm_sem(mean, sem))
+                    cell_html.append(
+                        f"<td><strong>{text}</strong></td>" if bold else f"<td>{text}</td>"
+                    )
+            turn_cell = f"{tid} (n={n_val})" if n_val is not None else tid
+            parts.append("<tr>")
+            parts.append(f"<td>{escape(turn_cell)}</td>")
+            parts.extend(cell_html)
+            parts.append("</tr>")
+    parts.append("</tbody></table></div>")
+    return "\n".join(parts)
+
+
 def _save_table(df: pd.DataFrame, out_dir: Path, name: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_dir / f"{name}.csv", index=False)
@@ -1541,6 +1889,7 @@ def _save_table(df: pd.DataFrame, out_dir: Path, name: str) -> None:
 def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     out_dir = tables_root / "paper"
     _save_table(report.selection.justification, out_dir, "spotlight_selection")
+    spotlight = [m for m in report.selection.spotlight if m]
     for result in report.model_results:
         model_dir = out_dir / result.label.replace("/", "_")
         _save_table(result.rq1_dimension_stats, model_dir, "rq1_dimension_stats")
@@ -1558,6 +1907,16 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _save_table(result.rq2_score_by_turn, model_dir, "rq2_score_by_turn")
         _save_table(result.rq1_early_late, model_dir, "rq1_early_late_delta")
         _save_table(result.rq2_early_late, model_dir, "rq2_early_late_delta")
+    wide = build_rq3_spotlight_score_table(report.model_results, spotlight)
+    _save_table(wide, out_dir, "rq3_spotlight_scores_by_turn")
+    tex = render_rq3_spotlight_scores_latex(report.model_results, spotlight)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "rq3_spotlight_scores_by_turn.tex").write_text(
+        "% Auto-generated by spikes/biomedical_persona_eval_paper.py\n"
+        + tex.lstrip()
+        + ("" if tex.endswith("\n") else "\n"),
+        encoding="utf-8",
+    )
 
 
 def _inventory_table(result: PaperModelResult, vs_static: pd.DataFrame, stats: pd.DataFrame) -> pd.DataFrame:
@@ -1719,6 +2078,11 @@ def render_paper_html(report: PaperReport) -> str:
         )
     _figure("rq3_delta", "Δ vs. Static by turn", "rq3_delta", "RQ3 delta by turn")
     _figure("rq3_scores", "Absolute scores by turn", "rq3_scores", "RQ3 scores by turn")
+    parts.append('<div class="interp">' + _PAPER_INTERPRETATION["rq3_scores_table"] + "</div>")
+    spotlight = [m for m in report.selection.spotlight if m]
+    html_table = render_rq3_spotlight_scores_html(report.model_results, spotlight)
+    if html_table:
+        parts.append(html_table)
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Early → late change in Δ — {escape(result.label)}</h3>')
         parts.append(
@@ -1788,7 +2152,7 @@ def render_paper_html(report: PaperReport) -> str:
 
 
 def write_paper_report(report: PaperReport, output_dir: Path) -> Path:
-    """Write paper.html, PNG figures (already saved during build), and CSV/JSON tables."""
+    """Write paper.html, PNG figures (already saved during build), and CSV/JSON/LaTeX tables."""
     save_paper_tables(report, output_dir / "tables")
     report_path = output_dir / "paper.html"
     report_path.write_text(render_paper_html(report), encoding="utf-8")
