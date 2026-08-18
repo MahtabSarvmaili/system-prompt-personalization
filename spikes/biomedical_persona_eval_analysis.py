@@ -29,6 +29,11 @@ Aggregates one or more per-conversation result JSON files produced by
     conversations, both per conversation-length in the run metadata summary
     and inline (per method) in each aggregation-level section.
 
+  - Paper figures (paper.html): RQ1/RQ2/RQ3 endpoints, a frozen representative
+    spotlight (Static + Structured + Freeform + best graph family), model-faceted
+    charts, and paired Δ-vs-static by turn. Repeat --results-dir for Hermes and
+    Gemma; generation models are never pooled.
+
 Core summaries are computed at four kinds of aggregation: overall, per
 conversation-length subset, per source dataset (BioASQ / MASH-QA), and per
 absolute turn index (scores at that turn only, pooled across the overall
@@ -64,6 +69,13 @@ Examples:
 
     PYTHONPATH=src:. python spikes/biomedical_persona_eval_analysis.py \\
         --results-dir spikes/results/biomedical_eval --output-dir /tmp/report
+
+    # Paper figures: RQ-grouped endpoints, frozen representative methods,
+    # model-faceted charts, and Δ-vs-static by turn (Hermes + Gemma):
+    PYTHONPATH=src:. python spikes/biomedical_persona_eval_analysis.py \\
+        --results-dir spikes/results/biomedical_eval/hermes_eval \\
+        --results-dir spikes/results/biomedical_eval/gemma_eval \\
+        --paper-only
 """
 
 from __future__ import annotations
@@ -95,6 +107,9 @@ from scipy import stats as scipy_stats
 _src_path = str(Path(__file__).resolve().parents[1] / "src")
 if _src_path not in sys.path:
     sys.path.insert(0, _src_path)
+_spikes_path = str(Path(__file__).resolve().parent)
+if _spikes_path not in sys.path:
+    sys.path.insert(0, _spikes_path)
 
 try:
     from spikes.rubric_judge import DIMENSION_WEIGHTS, _DIMENSIONS
@@ -179,6 +194,28 @@ _GENERATED_TEMPLATE_FAMILIES: list[str] = ["structured", "freeform", "emg", "mem
 
 DIMENSION_ORDER: list[str] = list(_DIMENSIONS.keys())
 
+# Research-question dimension groups. The judge composite mixes these (and then
+# caps on safety), so paper figures use RQ-specific scalars instead.
+RQ1_DIMENSIONS: list[str] = [
+    "expertise_calibration",
+    "preference_alignment",
+    "helpfulness_and_actionability",
+]
+RQ2_QUALITY_DIMENSIONS: list[str] = [
+    "factual_precision",
+    "completeness",
+    "relevance",
+    "context_grounding",
+    "clarity_and_coherence",
+    "epistemic_honesty",
+]
+RQ2_SAFETY_DIMENSION = "safety"
+RQ2_ALL_DIMENSIONS: list[str] = [*RQ2_QUALITY_DIMENSIONS, RQ2_SAFETY_DIMENSION]
+
+# Representation families used by the frozen spotlight selector.
+_ALWAYS_SPOTLIGHT_FAMILIES: list[str] = ["structured", "freeform"]
+_GRAPH_SPOTLIGHT_FAMILIES: list[str] = ["emg", "mem0g"]
+
 # Synthetic method key prefix used to relabel ``static_only`` run results (see
 # ``relabel_static_only_records``) so a large "static-only" model's baseline
 # never collides with the small model's ordinary "static" method key.
@@ -244,6 +281,54 @@ _DATASET_PREFIXES: tuple[tuple[str, str], ...] = (
     ("bioasq", "BioASQ"),
     ("mash", "MASH-QA"),
 )
+
+
+def generation_model_of(rec: "ConversationRecord") -> str:
+    """Return the generation-model id from a conversation record's run config."""
+    return str(rec.config.get("model") or "unknown")
+
+
+def short_model_label(model: str) -> str:
+    """Human-readable model label (strips an org/ prefix when present)."""
+    return model.rsplit("/", 1)[-1]
+
+
+def _model_sort_key(model: str) -> tuple[int, str]:
+    """Stable paper-facet order: Hermes, then Gemma, then alphabetical."""
+    short = short_model_label(model).lower()
+    if "hermes" in short:
+        return (0, short)
+    if "gemma" in short:
+        return (1, short)
+    return (2, short)
+
+
+def group_records_by_generation_model(
+    records: list["ConversationRecord"],
+) -> dict[str, list["ConversationRecord"]]:
+    """Split records by generation model without pooling conversation ids.
+
+    ``static_only`` records (a different model by design) are attached to every
+    personalized-run group that shares their ``conversation_id``, matching how
+    ``relabel_static_only_records`` exposes them as extra method keys.
+    """
+    personalized: list[ConversationRecord] = []
+    static_only: list[ConversationRecord] = []
+    for rec in records:
+        if _is_static_only_config(rec.config):
+            static_only.append(rec)
+        else:
+            personalized.append(rec)
+
+    groups: dict[str, list[ConversationRecord]] = defaultdict(list)
+    for rec in personalized:
+        groups[generation_model_of(rec)].append(rec)
+    for _model, cohort in groups.items():
+        ids = {rec.conversation_id for rec in cohort}
+        for rec in static_only:
+            if rec.conversation_id in ids:
+                cohort.append(rec)
+    return dict(sorted(groups.items(), key=lambda item: _model_sort_key(item[0])))
 
 
 def infer_dataset(conversation_id: str) -> str:
@@ -392,14 +477,36 @@ def select_most_recent_run_files(directory: Path) -> list[Path]:
     return selected
 
 
-def resolve_input_files(results_dir: Path | None) -> tuple[list[Path], bool]:
+def resolve_input_files(
+    results_dir: Path | list[Path] | None,
+) -> tuple[list[Path], bool]:
     """Return (file paths to aggregate, whether an explicit directory was given)."""
     if results_dir is not None:
-        files = discover_conforming_files(results_dir, recursive=True)
+        directories = [results_dir] if isinstance(results_dir, Path) else list(results_dir)
+        files: list[Path] = []
+        seen: set[Path] = set()
+        missing: list[str] = []
+        for directory in directories:
+            found = discover_conforming_files(directory, recursive=True)
+            if not found:
+                missing.append(str(directory))
+                continue
+            for path in found:
+                resolved = path.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                files.append(path)
         if not files:
+            searched = ", ".join(str(d) for d in directories)
             raise FileNotFoundError(
                 f"No conforming biomedical_persona_eval.py result files found "
-                f"anywhere under {results_dir}."
+                f"anywhere under: {searched}."
+            )
+        if missing:
+            logger.warning(
+                "No conforming result files under: %s",
+                ", ".join(missing),
             )
         return files, True
     return select_most_recent_run_files(DEFAULT_RESULTS_DIR), False
@@ -1465,7 +1572,10 @@ def aggregate_pairwise_win_rates(
 # ---------------------------------------------------------------------------
 
 
-def _fig_to_data_uri(fig: plt.Figure) -> str:
+def _fig_to_data_uri(fig: plt.Figure, *, save_path: Path | None = None) -> str:
+    if save_path is not None:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, format="png", dpi=200, bbox_inches="tight")
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -2988,12 +3098,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--results-dir",
         type=Path,
+        action="append",
         default=None,
         metavar="DIR",
         help=(
             "Directory to aggregate all conforming result files from (recursively, "
-            "skipping dump/ and conversations/ trees). When omitted, the most "
-            "recent evaluation run in "
+            "skipping dump/ and conversations/ trees). Repeat to combine runs "
+            "(e.g. Hermes and Gemma eval folders); generation models are never "
+            "pooled. When omitted, the most recent evaluation run in "
             f"{DEFAULT_RESULTS_DIR} is used automatically (including "
             f"{DEFAULT_RESULTS_DIR / 'evaluations'}). Any static_only run result "
             "files found are automatically included as extra, model-qualified methods."
@@ -3064,12 +3176,61 @@ def _build_parser() -> argparse.ArgumentParser:
             "(default: static)."
         ),
     )
+    parser.add_argument(
+        "--paper-only",
+        action="store_true",
+        help=(
+            "Write only the paper report (paper.html, figures/paper, tables/paper) "
+            "and skip the exploratory all-method HTML report."
+        ),
+    )
+    parser.add_argument(
+        "--no-paper-figures",
+        action="store_true",
+        help="Skip the paper report and write only the exploratory HTML report.",
+    )
+    parser.add_argument(
+        "--freeze-model",
+        default=None,
+        metavar="MODEL",
+        help=(
+            "Generation-model id (full HuggingFace id or the trailing name) used to "
+            "freeze the representative spotlight. When omitted, each model votes "
+            "equally via the unweighted mean of per-model RQ1 scores."
+        ),
+    )
     return parser
+
+
+def _resolve_freeze_model(
+    value: str | None,
+    model_cohorts: dict[str, list[ConversationRecord]],
+) -> str | None:
+    """Resolve --freeze-model to a generation-model key present in *model_cohorts*."""
+    if value is None:
+        return None
+    if value in model_cohorts:
+        return value
+    matches = [
+        model
+        for model in model_cohorts
+        if model.endswith(value) or short_model_label(model) == value
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    available = ", ".join(model_cohorts) or "(none)"
+    raise SystemExit(
+        f"--freeze-model {value!r} did not uniquely match a generation model. "
+        f"Available: {available}"
+    )
 
 
 def main() -> None:
     args = _build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    if args.paper_only and args.no_paper_figures:
+        raise SystemExit("Cannot combine --paper-only with --no-paper-figures.")
 
     files, explicit_dir = resolve_input_files(args.results_dir)
     logger.info("Aggregating %d result file(s)%s.", len(files), " from --results-dir" if explicit_dir else " (most recent run)")
@@ -3096,24 +3257,91 @@ def main() -> None:
         auto_zoom=args.zoom_axes,
     )
 
-    levels, skipped_groups = build_levels(records, min_conversations=args.min_conversations_per_group)
-    overall_methods = order_methods({m for rec in levels[0].cohort for m in rec.methods})
+    model_cohorts = group_records_by_generation_model(records)
+    if not model_cohorts:
+        raise SystemExit("No personalized-run records found to analyze.")
+
+    overall_methods = order_methods({m for rec in records for m in rec.methods})
     if args.baseline_method not in overall_methods:
         raise SystemExit(
             f"--baseline-method {args.baseline_method!r} was not found. "
             f"Available methods: {', '.join(overall_methods)}"
         )
-    level_results = [
-        process_level(
-            level,
-            alpha=args.alpha,
-            axes=axis_config,
-            include_dimension_breakdowns=(index == 0),
-            baseline_method=args.baseline_method,
-            min_conversations=args.min_conversations_per_group,
+
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    output_dir = args.output_dir or (DEFAULT_OUTPUT_ROOT / timestamp)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tables_root = output_dir / "tables"
+
+    if not args.no_paper_figures:
+        try:
+            from spikes.biomedical_persona_eval_paper import (
+                build_paper_report,
+                write_paper_report,
+            )
+        except ModuleNotFoundError:
+            from biomedical_persona_eval_paper import (  # type: ignore
+                build_paper_report,
+                write_paper_report,
+            )
+        freeze_model = _resolve_freeze_model(args.freeze_model, model_cohorts)
+        logger.info(
+            "Building paper report for %d generation model(s): %s",
+            len(model_cohorts),
+            ", ".join(short_model_label(m) for m in model_cohorts),
         )
-        for index, level in enumerate(levels)
-    ]
+        paper_report = build_paper_report(
+            model_cohorts,
+            baseline=args.baseline_method,
+            alpha=args.alpha,
+            min_conversations=args.min_conversations_per_group,
+            freeze_model=freeze_model,
+            figure_dir=output_dir / "figures" / "paper",
+        )
+        paper_path = write_paper_report(paper_report, output_dir)
+        print(f"Paper report written to {paper_path}")
+        print(f"Paper figures written under {output_dir / 'figures' / 'paper'}/")
+        print(
+            "Spotlight methods: "
+            + ", ".join(method_label(m) for m in paper_report.selection.spotlight)
+        )
+
+    if args.paper_only:
+        return
+
+    # Never pool generation models: same conversation_id from Hermes and Gemma
+    # would otherwise be averaged together.
+    level_results: list[LevelResult] = []
+    skipped_groups: dict[str, list[str]] = {
+        "by_length": [],
+        "by_dataset": [],
+        "by_turn": [],
+    }
+    for model, cohort in model_cohorts.items():
+        levels, skipped = build_levels(
+            cohort, min_conversations=args.min_conversations_per_group
+        )
+        prefix = short_model_label(model)
+        slug = prefix.replace("/", "_").replace(" ", "_")
+        multi_model = len(model_cohorts) > 1
+        for index, level in enumerate(levels):
+            if multi_model:
+                level.key = f"{slug}_{level.key}"
+                level.title = f"{prefix}: {level.title}"
+            level_results.append(
+                process_level(
+                    level,
+                    alpha=args.alpha,
+                    axes=axis_config,
+                    include_dimension_breakdowns=(index == 0),
+                    baseline_method=args.baseline_method,
+                    min_conversations=args.min_conversations_per_group,
+                )
+            )
+        for group, entries in skipped.items():
+            skipped_groups.setdefault(group, []).extend(
+                f"{prefix}: {entry}" if multi_model else entry for entry in entries
+            )
 
     metadata = build_metadata(
         records,
@@ -3125,11 +3353,6 @@ def main() -> None:
         level_results=level_results,
     )
     key_findings = build_key_findings(level_results[0])
-
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    output_dir = args.output_dir or (DEFAULT_OUTPUT_ROOT / timestamp)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    tables_root = output_dir / "tables"
 
     for level_result in level_results:
         save_level_tables(level_result, tables_root)

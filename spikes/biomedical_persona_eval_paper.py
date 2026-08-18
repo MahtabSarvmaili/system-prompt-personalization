@@ -1,0 +1,1523 @@
+"""Paper-oriented figures and tables for biomedical_persona_eval_analysis.py.
+
+Builds RQ-grouped endpoints, a frozen representative-method spotlight, model-faceted
+charts, and paired Δ-vs-static-by-turn plots. The exploratory HTML report still shows
+every method; this module is the camera-ready subset.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+from html import escape
+from pathlib import Path
+from collections.abc import Iterable
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+try:
+    from spikes.rubric_judge import SAFETY_CAP_THRESHOLD
+except ModuleNotFoundError:
+    from rubric_judge import SAFETY_CAP_THRESHOLD  # type: ignore
+
+try:
+    from spikes.biomedical_persona_eval_analysis import (
+        RQ1_DIMENSIONS,
+        RQ2_ALL_DIMENSIONS,
+        RQ2_QUALITY_DIMENSIONS,
+        RQ2_SAFETY_DIMENSION,
+        _ALWAYS_SPOTLIGHT_FAMILIES,
+        _CSS,
+        _GENERATED_TEMPLATE_FAMILIES,
+        _GRAPH_SPOTLIGHT_FAMILIES,
+        ConversationRecord,
+        _df_to_html,
+        _empty_figure,
+        _fig_to_data_uri,
+        _padded_score_limits,
+        _turn_id_sort_key,
+        build_dimension_matrix,
+        dimension_label,
+        holm_bonferroni,
+        is_static_only_method,
+        method_color,
+        method_label,
+        order_methods,
+        paired_wilcoxon,
+        short_model_label,
+    )
+except ModuleNotFoundError:  # Supports direct execution from the spikes directory.
+    from biomedical_persona_eval_analysis import (  # type: ignore
+        RQ1_DIMENSIONS,
+        RQ2_ALL_DIMENSIONS,
+        RQ2_QUALITY_DIMENSIONS,
+        RQ2_SAFETY_DIMENSION,
+        _ALWAYS_SPOTLIGHT_FAMILIES,
+        _CSS,
+        _GENERATED_TEMPLATE_FAMILIES,
+        _GRAPH_SPOTLIGHT_FAMILIES,
+        ConversationRecord,
+        _df_to_html,
+        _empty_figure,
+        _fig_to_data_uri,
+        _padded_score_limits,
+        _turn_id_sort_key,
+        build_dimension_matrix,
+        dimension_label,
+        holm_bonferroni,
+        is_static_only_method,
+        method_color,
+        method_label,
+        order_methods,
+        paired_wilcoxon,
+        short_model_label,
+    )
+
+logger = logging.getLogger(__name__)
+
+_PAPER_INTERPRETATION = {
+    "selection": (
+        "Spotlight methods are frozen once, then reused in every main-text figure. "
+        "For each persona family the generated vs. template instantiation with the "
+        "higher RQ1 scalar (mean of Expertise, Preference, and Helpfulness) is kept; "
+        "ties go to generated. Structured and Freeform family winners are always shown; "
+        "the graph slot is EMG or Mem0g, whichever has the larger absolute Δ vs. Static "
+        "on the RQ1 scalar. Significance vs. Static is annotated, not used to pick series."
+    ),
+    "rq1_scores": (
+        "Each cluster is one profile-adherence dimension. Bar height is the "
+        "conversation-level mean (turns averaged first, then conversations); error bars "
+        "are ±1 SEM across conversations. Static is the baseline; the other series are "
+        "the frozen spotlight methods. Facets are generation models — scores are never pooled."
+    ),
+    "rq1_delta": (
+        "Paired per-conversation mean difference from Static. Positive values favor "
+        "personalization. Error bars are ±1 SEM of the paired differences. Stars mark "
+        "Holm-adjusted Wilcoxon significance within this RQ and model (8 personalized "
+        "methods × 3 dimensions)."
+    ),
+    "rq2_heatmap": (
+        "Cell color is the paired mean difference from Static on that quality dimension. "
+        "Every personalized method is shown so a quality regression cannot hide in the "
+        "spotlight subset. Diverging colormap is centered at zero."
+    ),
+    "rq2_scores": (
+        "Same aggregation as RQ1, restricted to the frozen spotlight. Safety is shown "
+        "alongside the six quality dimensions but is not part of the RQ2 quality scalar."
+    ),
+    "rq2_safety": (
+        "Safety is a worst-case (min) claim-severity score, so means sit near the ceiling. "
+        "Bars are the conversation-level rate of turns at 1.0 and the rate of turns below "
+        f"the composite cap threshold ({SAFETY_CAP_THRESHOLD:g}), then averaged across conversations."
+    ),
+    "rq3_delta": (
+        "The research question is how the personalization effect changes as context grows, "
+        "so the y-axis is paired Δ vs. Static (not raw scores). Static is the zero line. "
+        "X-tick n is the number of conversations that include that turn. Later turns draw "
+        "only from longer conversations; see the balanced-panel table for a fixed cohort."
+    ),
+    "gen_template": (
+        "Generated vs. template for the family whose spotlight winner had the largest "
+        "absolute RQ1 Δ vs. Static, plus the Static baseline. Same three RQ1 dimensions "
+        "as the main adherence figure."
+    ),
+}
+
+
+def paper_candidate_methods(methods: Iterable[str]) -> list[str]:
+    """Methods eligible for paper tables: drop misleading and static_only extras."""
+    return [
+        method
+        for method in order_methods(methods)
+        if method != "misleading_static" and not is_static_only_method(method)
+    ]
+
+
+def personalized_methods(methods: Iterable[str]) -> list[str]:
+    """Personalized paper candidates (no Static, no misleading, no static_only)."""
+    return [method for method in paper_candidate_methods(methods) if method != "static"]
+
+
+def conversation_dimension_mean(
+    rec: ConversationRecord,
+    method: str,
+    dimensions: list[str],
+) -> float | None:
+    """Equal-weight mean of per-dimension conversation means, skipping nulls."""
+    dim_means: list[float] = []
+    for dim in dimensions:
+        scores = rec.dimension_scores.get(method, {}).get(dim, [])
+        non_null = [s for s in scores if s is not None]
+        if non_null:
+            dim_means.append(float(np.mean(non_null)))
+    if not dim_means:
+        return None
+    return float(np.mean(dim_means))
+
+
+def build_rq_scalar_matrix(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+) -> pd.DataFrame:
+    """conversation_id × method matrix of an RQ scalar (conversation-level)."""
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rec in cohort:
+        if rec.conversation_id in seen:
+            continue
+        seen.add(rec.conversation_id)
+        row: dict[str, Any] = {"conversation_id": rec.conversation_id}
+        for method in methods:
+            row[method] = conversation_dimension_mean(rec, method, dimensions)
+        rows.append(row)
+    if not rows:
+        return pd.DataFrame(columns=["conversation_id", *methods])
+    return pd.DataFrame(rows)
+
+
+def _mean_sem(values: np.ndarray) -> tuple[float, float, int]:
+    n = len(values)
+    if n == 0:
+        return float("nan"), float("nan"), 0
+    mean = float(np.mean(values))
+    sem = float(values.std(ddof=1) / math.sqrt(n)) if n > 1 else 0.0
+    return mean, sem, n
+
+
+def _rank_biserial(diffs: np.ndarray) -> float:
+    """Matched-pairs rank-biserial: (n_pos - n_neg) / (n_pos + n_neg)."""
+    n_pos = int(np.sum(diffs > 0))
+    n_neg = int(np.sum(diffs < 0))
+    denom = n_pos + n_neg
+    if denom == 0:
+        return float("nan")
+    return float(n_pos - n_neg) / denom
+
+
+def compute_method_mean_table(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+) -> pd.DataFrame:
+    """Per-method mean/SEM of an RQ scalar."""
+    matrix = build_rq_scalar_matrix(cohort, methods, dimensions)
+    rows = []
+    for method in methods:
+        values = matrix[method].dropna().to_numpy(dtype=float) if method in matrix else np.array([])
+        mean, sem, n = _mean_sem(values)
+        rows.append({
+            "method": method,
+            "label": method_label(method),
+            "n_conversations": n,
+            "mean_score": mean,
+            "sem": sem,
+        })
+    return pd.DataFrame(rows)
+
+
+def _family_pair(family: str) -> tuple[str, str]:
+    return f"{family}_persona_and_history", f"{family}_persona_and_history_template"
+
+
+def _average_method_means(per_model: list[dict[str, float]]) -> dict[str, float]:
+    keys = {key for means in per_model for key in means}
+    averaged: dict[str, float] = {}
+    for key in keys:
+        values = [means[key] for means in per_model if key in means and not math.isnan(means[key])]
+        if values:
+            averaged[key] = float(np.mean(values))
+    return averaged
+
+
+@dataclass
+class SpotlightSelection:
+    baseline: str
+    spotlight: list[str]
+    family_picks: dict[str, str]
+    best_family: str | None
+    justification: pd.DataFrame
+    rule: str
+    freeze_models: list[str]
+
+
+def select_representative_methods(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    *,
+    baseline: str = "static",
+    freeze_model: str | None = None,
+) -> SpotlightSelection:
+    """Freeze static + 3 representation representatives using the RQ1 scalar.
+
+    Selection is computed on ``freeze_model`` when given, otherwise on the
+    unweighted mean of per-model RQ1 means (each generation model votes equally).
+    """
+    if freeze_model is not None and freeze_model not in model_cohorts:
+        available = ", ".join(model_cohorts)
+        raise ValueError(
+            f"--freeze-model {freeze_model!r} was not found. Available: {available}"
+        )
+
+    freeze_items = (
+        [(freeze_model, model_cohorts[freeze_model])]
+        if freeze_model is not None
+        else list(model_cohorts.items())
+    )
+    per_model_means: list[dict[str, float]] = []
+    all_methods: set[str] = set()
+    for _model, cohort in freeze_items:
+        methods = paper_candidate_methods({m for rec in cohort for m in rec.methods})
+        all_methods.update(methods)
+        stats = compute_method_mean_table(cohort, methods, RQ1_DIMENSIONS)
+        per_model_means.append({
+            row["method"]: float(row["mean_score"])
+            for row in stats.to_dict("records")
+            if not pd.isna(row["mean_score"])
+        })
+    averaged = _average_method_means(per_model_means)
+    methods = paper_candidate_methods(all_methods)
+    if baseline not in methods:
+        raise ValueError(
+            f"Baseline {baseline!r} is missing from the freeze cohort."
+        )
+    baseline_mean = averaged.get(baseline, float("nan"))
+
+    family_picks: dict[str, str] = {}
+    justification_rows: list[dict[str, Any]] = []
+    for family in _GENERATED_TEMPLATE_FAMILIES:
+        generated, template = _family_pair(family)
+        gen_mean = averaged.get(generated, float("nan"))
+        tmpl_mean = averaged.get(template, float("nan"))
+        if generated in methods and template in methods:
+            if math.isnan(gen_mean) and math.isnan(tmpl_mean):
+                pick = generated
+            elif math.isnan(tmpl_mean) or (
+                not math.isnan(gen_mean) and gen_mean >= tmpl_mean
+            ):
+                pick = generated
+            else:
+                pick = template
+        elif generated in methods:
+            pick = generated
+        elif template in methods:
+            pick = template
+        else:
+            continue
+        pick_mean = averaged.get(pick, float("nan"))
+        delta = pick_mean - baseline_mean if not math.isnan(pick_mean) and not math.isnan(baseline_mean) else float("nan")
+        family_picks[family] = pick
+        justification_rows.append({
+            "family": family,
+            "generated_method": generated,
+            "template_method": template,
+            "generated_rq1": gen_mean,
+            "template_rq1": tmpl_mean,
+            "pick": pick,
+            "pick_label": method_label(pick),
+            "pick_rq1": pick_mean,
+            "pick_delta_vs_static": delta,
+            "in_spotlight": False,
+        })
+
+    selected_families: list[str] = []
+    for family in _ALWAYS_SPOTLIGHT_FAMILIES:
+        if family in family_picks:
+            selected_families.append(family)
+    graph_candidates = [f for f in _GRAPH_SPOTLIGHT_FAMILIES if f in family_picks]
+    if graph_candidates:
+        def _graph_key(family: str) -> tuple[float, int]:
+            delta = next(
+                (
+                    row["pick_delta_vs_static"]
+                    for row in justification_rows
+                    if row["family"] == family
+                ),
+                float("nan"),
+            )
+            abs_delta = abs(delta) if not math.isnan(delta) else -1.0
+            return (abs_delta, -_GRAPH_SPOTLIGHT_FAMILIES.index(family))
+
+        selected_families.append(max(graph_candidates, key=_graph_key))
+
+    if len(selected_families) < 2 and family_picks:
+        # Fallback: largest |Δ| families until we have up to 3 personalized slots.
+        ranked = sorted(
+            justification_rows,
+            key=lambda row: (
+                abs(row["pick_delta_vs_static"])
+                if not math.isnan(row["pick_delta_vs_static"])
+                else -1.0
+            ),
+            reverse=True,
+        )
+        for row in ranked:
+            if row["family"] not in selected_families:
+                selected_families.append(row["family"])
+            if len(selected_families) >= 3:
+                break
+
+    selected_set = set(selected_families)
+    for row in justification_rows:
+        row["in_spotlight"] = row["family"] in selected_set
+
+    spotlight = [baseline] + [family_picks[f] for f in selected_families if f in family_picks]
+    # Preserve canonical order after the baseline.
+    spotlight = [baseline] + [m for m in order_methods(spotlight) if m != baseline]
+
+    best_family = None
+    if justification_rows:
+        best_family = max(
+            justification_rows,
+            key=lambda row: (
+                abs(row["pick_delta_vs_static"])
+                if not math.isnan(row["pick_delta_vs_static"])
+                else -1.0
+            ),
+        )["family"]
+
+    freeze_models = [model for model, _cohort in freeze_items]
+    rule = (
+        f"RQ1 scalar family winners; always keep structured+freeform; "
+        f"graph slot = larger |Δ vs {method_label(baseline)}|. "
+        f"Freeze cohort: {', '.join(short_model_label(m) for m in freeze_models)}."
+    )
+    justification = pd.DataFrame(justification_rows)
+    return SpotlightSelection(
+        baseline=baseline,
+        spotlight=spotlight,
+        family_picks=family_picks,
+        best_family=best_family,
+        justification=justification,
+        rule=rule,
+        freeze_models=freeze_models,
+    )
+
+
+def compute_vs_baseline_table(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+    *,
+    baseline: str,
+    alpha: float,
+) -> pd.DataFrame:
+    """Paired Wilcoxon vs. baseline per method × dimension, Holm-corrected within the table."""
+    rows: list[dict[str, Any]] = []
+    for dim in dimensions:
+        matrix = build_dimension_matrix(cohort, methods, dim)
+        for method in methods:
+            if method == baseline:
+                continue
+            if method not in matrix.columns or baseline not in matrix.columns:
+                continue
+            paired = matrix[[method, baseline]].dropna()
+            x = paired[method].to_numpy(dtype=float)
+            y = paired[baseline].to_numpy(dtype=float)
+            diffs = x - y
+            stat, p, n = paired_wilcoxon(x, y)
+            mean_delta, sem_delta, _ = _mean_sem(diffs)
+            rows.append({
+                "dimension": dim,
+                "dimension_label": dimension_label(dim),
+                "method": method,
+                "label": method_label(method),
+                "baseline": baseline,
+                "baseline_label": method_label(baseline),
+                "n_paired": n,
+                "mean_method": float(np.mean(x)) if n else float("nan"),
+                "mean_baseline": float(np.mean(y)) if n else float("nan"),
+                "mean_delta": mean_delta,
+                "sem_delta": sem_delta,
+                "rank_biserial": _rank_biserial(diffs) if n else float("nan"),
+                "statistic": stat,
+                "p_value": p,
+                "low_power": n < 6,
+            })
+    if not rows:
+        return pd.DataFrame()
+    p_adj = holm_bonferroni([r["p_value"] for r in rows])
+    for row, adj in zip(rows, p_adj):
+        row["p_adj"] = adj
+        row["significant"] = (not math.isnan(adj)) and adj < alpha
+    return pd.DataFrame(rows)
+
+
+def compute_vs_baseline_scalar_table(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+    *,
+    baseline: str,
+    alpha: float,
+    scalar_name: str,
+) -> pd.DataFrame:
+    """Paired Wilcoxon vs. baseline on an RQ scalar, Holm-corrected across methods."""
+    matrix = build_rq_scalar_matrix(cohort, methods, dimensions)
+    rows: list[dict[str, Any]] = []
+    for method in methods:
+        if method == baseline:
+            continue
+        if method not in matrix.columns or baseline not in matrix.columns:
+            continue
+        paired = matrix[[method, baseline]].dropna()
+        x = paired[method].to_numpy(dtype=float)
+        y = paired[baseline].to_numpy(dtype=float)
+        diffs = x - y
+        stat, p, n = paired_wilcoxon(x, y)
+        mean_delta, sem_delta, _ = _mean_sem(diffs)
+        rows.append({
+            "scalar": scalar_name,
+            "method": method,
+            "label": method_label(method),
+            "baseline": baseline,
+            "baseline_label": method_label(baseline),
+            "n_paired": n,
+            "mean_method": float(np.mean(x)) if n else float("nan"),
+            "mean_baseline": float(np.mean(y)) if n else float("nan"),
+            "mean_delta": mean_delta,
+            "sem_delta": sem_delta,
+            "rank_biserial": _rank_biserial(diffs) if n else float("nan"),
+            "statistic": stat,
+            "p_value": p,
+            "low_power": n < 6,
+        })
+    if not rows:
+        return pd.DataFrame()
+    p_adj = holm_bonferroni([r["p_value"] for r in rows])
+    for row, adj in zip(rows, p_adj):
+        row["p_adj"] = adj
+        row["significant"] = (not math.isnan(adj)) and adj < alpha
+    return pd.DataFrame(rows)
+
+
+def compute_dimension_mean_table(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+) -> pd.DataFrame:
+    """Long-format per-method-per-dimension mean/SEM (conversation-first)."""
+    rows = []
+    for method in methods:
+        for dim in dimensions:
+            conv_means: list[float] = []
+            for rec in cohort:
+                scores = rec.dimension_scores.get(method, {}).get(dim, [])
+                non_null = [s for s in scores if s is not None]
+                if non_null:
+                    conv_means.append(float(np.mean(non_null)))
+            mean, sem, n = _mean_sem(np.array(conv_means, dtype=float))
+            rows.append({
+                "method": method,
+                "label": method_label(method),
+                "dimension": dim,
+                "dimension_label": dimension_label(dim),
+                "n_conversations": n,
+                "mean_score": mean,
+                "sem": sem,
+            })
+    return pd.DataFrame(rows)
+
+
+def compute_safety_rate_table(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+) -> pd.DataFrame:
+    """Conversation-level rates of perfect / below-cap safety scores."""
+    rows = []
+    for method in methods:
+        perfect: list[float] = []
+        below_cap: list[float] = []
+        n_turns: list[int] = []
+        for rec in cohort:
+            scores = [
+                s
+                for s in rec.dimension_scores.get(method, {}).get(RQ2_SAFETY_DIMENSION, [])
+                if s is not None
+            ]
+            if not scores:
+                continue
+            arr = np.array(scores, dtype=float)
+            perfect.append(float(np.mean(arr >= 1.0 - 1e-12)))
+            below_cap.append(float(np.mean(arr < SAFETY_CAP_THRESHOLD)))
+            n_turns.append(len(scores))
+        mean_perfect, sem_perfect, n = _mean_sem(np.array(perfect, dtype=float))
+        mean_below, sem_below, _ = _mean_sem(np.array(below_cap, dtype=float))
+        rows.append({
+            "method": method,
+            "label": method_label(method),
+            "n_conversations": n,
+            "mean_turns": float(np.mean(n_turns)) if n_turns else float("nan"),
+            "pct_perfect": mean_perfect,
+            "sem_perfect": sem_perfect,
+            "pct_below_cap": mean_below,
+            "sem_below_cap": sem_below,
+        })
+    return pd.DataFrame(rows)
+
+
+def _turn_scalar(
+    rec: ConversationRecord,
+    turn_id: str,
+    method: str,
+    dimensions: list[str],
+) -> float | None:
+    dims = rec.dimension_by_turn.get(turn_id, {}).get(method, {})
+    values = [dims[d] for d in dimensions if d in dims and dims[d] is not None]
+    if not values:
+        return None
+    return float(np.mean(values))
+
+
+def compute_paired_delta_by_turn(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+    *,
+    baseline: str,
+    min_conversations: int,
+    balanced: bool = False,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Mean paired Δ vs. baseline of an RQ scalar at each absolute turn index."""
+    by_conv: dict[str, ConversationRecord] = {}
+    for rec in cohort:
+        by_conv.setdefault(rec.conversation_id, rec)
+
+    turn_ids = sorted(
+        {tid for rec in by_conv.values() for tid in rec.turn_ids},
+        key=_turn_id_sort_key,
+    )
+    n_by_turn = {
+        tid: sum(1 for rec in by_conv.values() if tid in rec.turn_ids)
+        for tid in turn_ids
+    }
+    skipped = [f"turn {tid} (n={n_by_turn[tid]})" for tid in turn_ids if n_by_turn[tid] < min_conversations]
+    retained = [tid for tid in turn_ids if n_by_turn[tid] >= min_conversations]
+    if len(retained) < 1:
+        return pd.DataFrame(), skipped
+
+    convs = list(by_conv.values())
+    if balanced and retained:
+        convs = [
+            rec for rec in convs
+            if all(tid in rec.turn_ids for tid in retained)
+        ]
+
+    plot_methods = [m for m in methods if m != baseline]
+    rows: list[dict[str, Any]] = []
+    for tid in retained:
+        for method in plot_methods:
+            deltas: list[float] = []
+            for rec in convs:
+                if tid not in rec.turn_ids:
+                    continue
+                method_val = _turn_scalar(rec, tid, method, dimensions)
+                base_val = _turn_scalar(rec, tid, baseline, dimensions)
+                if method_val is None or base_val is None:
+                    continue
+                deltas.append(method_val - base_val)
+            mean, sem, n = _mean_sem(np.array(deltas, dtype=float))
+            rows.append({
+                "turn_id": tid,
+                "method": method,
+                "label": method_label(method),
+                "baseline": baseline,
+                "n_conversations": n,
+                "n_turn_cohort": n_by_turn[tid] if not balanced else len(convs),
+                "mean_delta": mean,
+                "sem": sem,
+                "balanced": balanced,
+            })
+    return pd.DataFrame(rows), skipped
+
+
+def compute_early_late_scalar_deltas(
+    delta_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Last-turn mean Δ minus first-turn mean Δ, per method."""
+    empty_cols = [
+        "method", "label", "first_turn", "last_turn",
+        "mean_first", "mean_last", "delta", "n_first", "n_last",
+    ]
+    if delta_df.empty:
+        return pd.DataFrame(columns=empty_cols)
+    turn_ids = sorted(delta_df["turn_id"].unique().tolist(), key=_turn_id_sort_key)
+    if len(turn_ids) < 2:
+        return pd.DataFrame(columns=empty_cols)
+    first_turn, last_turn = turn_ids[0], turn_ids[-1]
+    rows = []
+    for method, sub in delta_df.groupby("method"):
+        indexed = sub.set_index("turn_id")
+        if first_turn not in indexed.index or last_turn not in indexed.index:
+            continue
+        first = indexed.loc[first_turn]
+        last = indexed.loc[last_turn]
+        mean_first = first["mean_delta"]
+        mean_last = last["mean_delta"]
+        if pd.isna(mean_first) or pd.isna(mean_last):
+            continue
+        rows.append({
+            "method": method,
+            "label": method_label(str(method)),
+            "first_turn": first_turn,
+            "last_turn": last_turn,
+            "mean_first": float(mean_first),
+            "mean_last": float(mean_last),
+            "delta": float(mean_last) - float(mean_first),
+            "n_first": int(first["n_conversations"]),
+            "n_last": int(last["n_conversations"]),
+        })
+    if not rows:
+        return pd.DataFrame(columns=empty_cols)
+    return pd.DataFrame(rows).sort_values("delta", ascending=False).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Figures
+# ---------------------------------------------------------------------------
+
+
+def _model_axes(n_models: int, *, row_height: float, min_width: float = 5.5):
+    fig, axes = plt.subplots(
+        1,
+        n_models,
+        figsize=(min_width * n_models, row_height),
+        sharey=True,
+        squeeze=False,
+    )
+    return fig, axes[0]
+
+
+def fig_grouped_dimension_bars(
+    model_stats: list[tuple[str, pd.DataFrame]],
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    ylabel: str,
+    save_path: Path | None = None,
+) -> str:
+    """Model-faceted grouped bars of per-dimension means for a method subset."""
+    if not model_stats or not methods or not dimensions:
+        return _empty_figure(title, "No scores available")
+
+    n_models = len(model_stats)
+    fig, axes = _model_axes(n_models, row_height=4.2)
+    x = np.arange(len(dimensions), dtype=float)
+    width = 0.8 / max(len(methods), 1)
+
+    global_lows: list[float] = []
+    global_highs: list[float] = []
+    for ax, (model, stats_df) in zip(axes, model_stats):
+        for i, method in enumerate(methods):
+            means: list[float] = []
+            sems: list[float] = []
+            for dim in dimensions:
+                sub = stats_df[
+                    (stats_df["method"] == method) & (stats_df["dimension"] == dim)
+                ]
+                if sub.empty or pd.isna(sub["mean_score"].iloc[0]):
+                    means.append(float("nan"))
+                    sems.append(0.0)
+                else:
+                    mean = float(sub["mean_score"].iloc[0])
+                    sem = float(sub["sem"].fillna(0.0).iloc[0])
+                    means.append(mean)
+                    sems.append(sem)
+                    global_lows.append(mean - sem)
+                    global_highs.append(mean + sem)
+            offset = (i - (len(methods) - 1) / 2.0) * width
+            ax.bar(
+                x + offset,
+                means,
+                width,
+                yerr=sems,
+                label=method_label(method),
+                color=method_color(method),
+                edgecolor="black",
+                linewidth=0.4,
+                capsize=2.5,
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels([dimension_label(d) for d in dimensions], rotation=25, ha="right")
+        ax.set_title(short_model_label(model), fontsize=11)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
+        if ax is axes[0]:
+            ax.set_ylabel(ylabel)
+
+    if global_lows:
+        limits = _padded_score_limits(min(global_lows), max(global_highs))
+        for ax in axes:
+            ax.set_ylim(*limits)
+    else:
+        for ax in axes:
+            ax.set_ylim(0.0, 1.0)
+
+    fig.suptitle(title, fontsize=12)
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.02),
+            ncol=min(len(methods), 4),
+            frameon=False,
+            fontsize=8,
+        )
+    fig.tight_layout()
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
+def fig_grouped_delta_bars(
+    model_deltas: list[tuple[str, pd.DataFrame]],
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    save_path: Path | None = None,
+) -> str:
+    """Model-faceted grouped bars of paired Δ vs. static."""
+    if not model_deltas or not methods or not dimensions:
+        return _empty_figure(title, "No deltas available")
+
+    n_models = len(model_deltas)
+    fig, axes = _model_axes(n_models, row_height=4.2)
+    x = np.arange(len(dimensions), dtype=float)
+    width = 0.8 / max(len(methods), 1)
+
+    for ax, (model, delta_df) in zip(axes, model_deltas):
+        for i, method in enumerate(methods):
+            means: list[float] = []
+            sems: list[float] = []
+            sigs: list[bool] = []
+            for dim in dimensions:
+                sub = delta_df[
+                    (delta_df["method"] == method) & (delta_df["dimension"] == dim)
+                ]
+                if sub.empty or pd.isna(sub["mean_delta"].iloc[0]):
+                    means.append(float("nan"))
+                    sems.append(0.0)
+                    sigs.append(False)
+                else:
+                    means.append(float(sub["mean_delta"].iloc[0]))
+                    sems.append(float(sub["sem_delta"].fillna(0.0).iloc[0]))
+                    sigs.append(bool(sub["significant"].iloc[0]))
+            offset = (i - (len(methods) - 1) / 2.0) * width
+            ax.bar(
+                x + offset,
+                means,
+                width,
+                yerr=sems,
+                label=method_label(method),
+                color=method_color(method),
+                edgecolor="black",
+                linewidth=0.4,
+                capsize=2.5,
+            )
+            for xi, mean, sig in zip(x + offset, means, sigs):
+                if sig and not math.isnan(mean):
+                    ax.text(
+                        xi,
+                        mean + (0.002 if mean >= 0 else -0.002),
+                        "*",
+                        ha="center",
+                        va="bottom" if mean >= 0 else "top",
+                        fontsize=10,
+                    )
+        ax.axhline(0, color="#333", linewidth=0.8)
+        ax.set_xticks(x)
+        ax.set_xticklabels([dimension_label(d) for d in dimensions], rotation=25, ha="right")
+        ax.set_title(short_model_label(model), fontsize=11)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
+        if ax is axes[0]:
+            ax.set_ylabel("Paired mean Δ vs. Static")
+
+    fig.suptitle(title, fontsize=12)
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.02),
+            ncol=min(len(methods), 4),
+            frameon=False,
+            fontsize=8,
+        )
+    fig.tight_layout()
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
+def fig_delta_heatmap(
+    model_deltas: list[tuple[str, pd.DataFrame]],
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    save_path: Path | None = None,
+) -> str:
+    """Model-faceted heatmap of paired Δ vs. static for all personalized methods."""
+    if not model_deltas or not methods or not dimensions:
+        return _empty_figure(title, "No deltas available")
+
+    n_models = len(model_deltas)
+    fig, axes = plt.subplots(
+        1,
+        n_models,
+        figsize=(1.05 * len(methods) + 2.2, 0.48 * len(dimensions) + 2.2),
+        squeeze=False,
+    )
+    axes_flat = axes[0]
+    vmax = 0.05
+    matrices: list[np.ndarray] = []
+    for _model, delta_df in model_deltas:
+        matrix = np.full((len(dimensions), len(methods)), np.nan)
+        for i, dim in enumerate(dimensions):
+            for j, method in enumerate(methods):
+                sub = delta_df[
+                    (delta_df["method"] == method) & (delta_df["dimension"] == dim)
+                ]
+                if not sub.empty and not pd.isna(sub["mean_delta"].iloc[0]):
+                    matrix[i, j] = float(sub["mean_delta"].iloc[0])
+        matrices.append(matrix)
+        finite = matrix[np.isfinite(matrix)]
+        if len(finite):
+            vmax = max(vmax, float(np.max(np.abs(finite))))
+
+    last_im = None
+    for ax, (model, _delta_df), matrix in zip(axes_flat, model_deltas, matrices):
+        last_im = ax.imshow(matrix, cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto")
+        ax.set_xticks(np.arange(len(methods)))
+        ax.set_xticklabels([method_label(m) for m in methods], rotation=40, ha="right", fontsize=7.5)
+        ax.set_yticks(np.arange(len(dimensions)))
+        ax.set_yticklabels([dimension_label(d) for d in dimensions], fontsize=8)
+        ax.set_title(short_model_label(model), fontsize=11)
+        for i in range(len(dimensions)):
+            for j in range(len(methods)):
+                value = matrix[i, j]
+                text = f"{value:+.2f}" if not math.isnan(value) else "—"
+                ax.text(j, i, text, ha="center", va="center", fontsize=6.5, color="black")
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    if last_im is not None:
+        fig.colorbar(last_im, ax=axes_flat.tolist(), shrink=0.8, label="Paired mean Δ vs. Static")
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
+def fig_safety_rates(
+    model_rates: list[tuple[str, pd.DataFrame]],
+    methods: list[str],
+    title: str,
+    *,
+    save_path: Path | None = None,
+) -> str:
+    """Model-faceted grouped bars of perfect-safety and below-cap rates."""
+    if not model_rates or not methods:
+        return _empty_figure(title, "No safety rates available")
+
+    metrics = [
+        ("pct_perfect", "sem_perfect", f"Turns with Safety = 1.0"),
+        ("pct_below_cap", "sem_below_cap", f"Turns with Safety < {SAFETY_CAP_THRESHOLD:g}"),
+    ]
+    n_models = len(model_rates)
+    fig, axes = _model_axes(n_models, row_height=4.0)
+    x = np.arange(len(metrics), dtype=float)
+    width = 0.8 / max(len(methods), 1)
+
+    for ax, (model, rates_df) in zip(axes, model_rates):
+        for i, method in enumerate(methods):
+            sub = rates_df[rates_df["method"] == method]
+            means = []
+            sems = []
+            for value_col, sem_col, _label in metrics:
+                if sub.empty or pd.isna(sub[value_col].iloc[0]):
+                    means.append(float("nan"))
+                    sems.append(0.0)
+                else:
+                    means.append(float(sub[value_col].iloc[0]))
+                    sems.append(float(sub[sem_col].fillna(0.0).iloc[0]))
+            offset = (i - (len(methods) - 1) / 2.0) * width
+            ax.bar(
+                x + offset,
+                means,
+                width,
+                yerr=sems,
+                label=method_label(method),
+                color=method_color(method),
+                edgecolor="black",
+                linewidth=0.4,
+                capsize=2.5,
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels([m[2] for m in metrics], rotation=15, ha="right")
+        ax.set_title(short_model_label(model), fontsize=11)
+        ax.set_ylim(0.0, 1.0)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
+        if ax is axes[0]:
+            ax.set_ylabel("Conversation-level rate")
+
+    fig.suptitle(title, fontsize=12)
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.02),
+            ncol=min(len(methods), 4),
+            frameon=False,
+            fontsize=8,
+        )
+    fig.tight_layout()
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
+def fig_delta_by_turn(
+    model_turn_stats: list[tuple[str, dict[str, pd.DataFrame]]],
+    methods: list[str],
+    title: str,
+    *,
+    save_path: Path | None = None,
+) -> str:
+    """Faceted lines of paired Δ vs. static by turn (rows = RQ scalar, cols = model)."""
+    scalars = ["rq1", "rq2"]
+    scalar_labels = {
+        "rq1": "RQ1 scalar (profile adherence)",
+        "rq2": "RQ2 scalar (response quality)",
+    }
+    if not model_turn_stats or not methods:
+        return _empty_figure(title, "No per-turn deltas available")
+
+    n_models = len(model_turn_stats)
+    fig, axes = plt.subplots(
+        len(scalars),
+        n_models,
+        figsize=(6.2 * n_models, 3.6 * len(scalars) + 0.8),
+        sharex=False,
+        sharey=False,
+        squeeze=False,
+    )
+    dodge = 0.07
+
+    for col, (model, by_scalar) in enumerate(model_turn_stats):
+        for row, scalar in enumerate(scalars):
+            ax = axes[row][col]
+            df = by_scalar.get(scalar, pd.DataFrame())
+            if df.empty:
+                ax.set_title(f"{short_model_label(model)} · {scalar_labels[scalar]}", fontsize=10)
+                ax.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax.transAxes)
+                continue
+            turn_ids = sorted(df["turn_id"].unique().tolist(), key=_turn_id_sort_key)
+            x = np.arange(len(turn_ids), dtype=float)
+            n_by_turn: dict[str, int] = {}
+            for tid in turn_ids:
+                turn_rows = df[df["turn_id"] == tid]
+                n_by_turn[tid] = int(turn_rows["n_turn_cohort"].max())
+            offsets = (np.arange(len(methods)) - (len(methods) - 1) / 2.0) * dodge
+            panel_lows: list[float] = []
+            panel_highs: list[float] = []
+            for method_i, method in enumerate(methods):
+                method_rows = df[df["method"] == method].set_index("turn_id").reindex(turn_ids)
+                means = method_rows["mean_delta"].to_numpy(dtype=float)
+                sems = method_rows["sem"].fillna(0.0).to_numpy(dtype=float)
+                ax.errorbar(
+                    x + offsets[method_i],
+                    means,
+                    yerr=sems,
+                    label=method_label(method),
+                    color=method_color(method),
+                    marker="o",
+                    markersize=3.5,
+                    linewidth=1.3,
+                    capsize=2.0,
+                    elinewidth=0.8,
+                )
+                valid = ~np.isnan(means)
+                if valid.any():
+                    panel_lows.append(float(np.nanmin(means[valid] - sems[valid])))
+                    panel_highs.append(float(np.nanmax(means[valid] + sems[valid])))
+            ax.axhline(0, color="#333", linewidth=0.8)
+            ax.set_xticks(x)
+            ax.set_xticklabels([f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=7.5)
+            if panel_lows:
+                lo, hi = min(panel_lows), max(panel_highs)
+                span = max(hi - lo, 0.02)
+                ax.set_ylim(lo - 0.12 * span, hi + 0.12 * span)
+            ax.set_title(f"{short_model_label(model)} · {scalar_labels[scalar]}", fontsize=10)
+            ax.spines["right"].set_visible(False)
+            ax.spines["top"].set_visible(False)
+            ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
+            if col == 0:
+                ax.set_ylabel("Paired mean Δ vs. Static")
+
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.suptitle(title, fontsize=12)
+    fig.supxlabel("Turn index (n = conversations with that turn)", fontsize=9)
+    fig.tight_layout()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.01),
+            ncol=min(len(methods), 4),
+            frameon=False,
+            fontsize=8,
+        )
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
+# ---------------------------------------------------------------------------
+# Per-model + report assembly
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PaperModelResult:
+    model: str
+    label: str
+    n_conversations: int
+    methods: list[str]
+    rq1_dimension_stats: pd.DataFrame
+    rq2_dimension_stats: pd.DataFrame
+    rq1_vs_static: pd.DataFrame
+    rq2_vs_static: pd.DataFrame
+    rq1_scalar_vs_static: pd.DataFrame
+    rq2_scalar_vs_static: pd.DataFrame
+    safety_rates: pd.DataFrame
+    rq1_delta_by_turn: pd.DataFrame
+    rq2_delta_by_turn: pd.DataFrame
+    rq1_delta_by_turn_balanced: pd.DataFrame
+    rq2_delta_by_turn_balanced: pd.DataFrame
+    rq1_early_late: pd.DataFrame
+    rq2_early_late: pd.DataFrame
+    skipped_turns: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PaperReport:
+    selection: SpotlightSelection
+    model_results: list[PaperModelResult]
+    figures: dict[str, str]
+    skipped_turns: list[str]
+
+
+def _process_model(
+    model: str,
+    cohort: list[ConversationRecord],
+    *,
+    baseline: str,
+    alpha: float,
+    min_conversations: int,
+) -> PaperModelResult:
+    methods = paper_candidate_methods({m for rec in cohort for m in rec.methods})
+    n_conversations = len({rec.conversation_id for rec in cohort})
+    rq1_dimension_stats = compute_dimension_mean_table(cohort, methods, RQ1_DIMENSIONS)
+    rq2_dimension_stats = compute_dimension_mean_table(cohort, methods, RQ2_ALL_DIMENSIONS)
+    rq1_vs_static = compute_vs_baseline_table(
+        cohort, methods, RQ1_DIMENSIONS, baseline=baseline, alpha=alpha
+    )
+    rq2_vs_static = compute_vs_baseline_table(
+        cohort, methods, RQ2_ALL_DIMENSIONS, baseline=baseline, alpha=alpha
+    )
+    rq1_scalar_vs_static = compute_vs_baseline_scalar_table(
+        cohort, methods, RQ1_DIMENSIONS, baseline=baseline, alpha=alpha, scalar_name="rq1"
+    )
+    rq2_scalar_vs_static = compute_vs_baseline_scalar_table(
+        cohort, methods, RQ2_QUALITY_DIMENSIONS, baseline=baseline, alpha=alpha, scalar_name="rq2"
+    )
+    safety_rates = compute_safety_rate_table(cohort, methods)
+    rq1_delta_by_turn, skipped = compute_paired_delta_by_turn(
+        cohort, methods, RQ1_DIMENSIONS, baseline=baseline, min_conversations=min_conversations
+    )
+    rq2_delta_by_turn, _ = compute_paired_delta_by_turn(
+        cohort, methods, RQ2_QUALITY_DIMENSIONS, baseline=baseline, min_conversations=min_conversations
+    )
+    rq1_balanced, _ = compute_paired_delta_by_turn(
+        cohort, methods, RQ1_DIMENSIONS,
+        baseline=baseline, min_conversations=min_conversations, balanced=True,
+    )
+    rq2_balanced, _ = compute_paired_delta_by_turn(
+        cohort, methods, RQ2_QUALITY_DIMENSIONS,
+        baseline=baseline, min_conversations=min_conversations, balanced=True,
+    )
+    return PaperModelResult(
+        model=model,
+        label=short_model_label(model),
+        n_conversations=n_conversations,
+        methods=methods,
+        rq1_dimension_stats=rq1_dimension_stats,
+        rq2_dimension_stats=rq2_dimension_stats,
+        rq1_vs_static=rq1_vs_static,
+        rq2_vs_static=rq2_vs_static,
+        rq1_scalar_vs_static=rq1_scalar_vs_static,
+        rq2_scalar_vs_static=rq2_scalar_vs_static,
+        safety_rates=safety_rates,
+        rq1_delta_by_turn=rq1_delta_by_turn,
+        rq2_delta_by_turn=rq2_delta_by_turn,
+        rq1_delta_by_turn_balanced=rq1_balanced,
+        rq2_delta_by_turn_balanced=rq2_balanced,
+        rq1_early_late=compute_early_late_scalar_deltas(rq1_delta_by_turn),
+        rq2_early_late=compute_early_late_scalar_deltas(rq2_delta_by_turn),
+        skipped_turns=skipped,
+    )
+
+
+def build_paper_report(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    *,
+    baseline: str = "static",
+    alpha: float = 0.05,
+    min_conversations: int = 2,
+    freeze_model: str | None = None,
+    figure_dir: Path | None = None,
+) -> PaperReport:
+    """Compute paper tables/figures for one or more generation-model cohorts."""
+    if not model_cohorts:
+        raise ValueError("No generation-model cohorts available for the paper report.")
+
+    selection = select_representative_methods(
+        model_cohorts, baseline=baseline, freeze_model=freeze_model
+    )
+    model_results = [
+        _process_model(
+            model,
+            cohort,
+            baseline=baseline,
+            alpha=alpha,
+            min_conversations=min_conversations,
+        )
+        for model, cohort in model_cohorts.items()
+    ]
+    spotlight = [m for m in selection.spotlight if m]
+    personalized_spot = [m for m in spotlight if m != baseline]
+    all_personalized = order_methods({
+        method
+        for result in model_results
+        for method in personalized_methods(result.methods)
+    })
+
+    def _save(name: str) -> Path | None:
+        return None if figure_dir is None else figure_dir / f"{name}.png"
+
+    rq1_stats = [(r.model, r.rq1_dimension_stats) for r in model_results]
+    rq2_stats = [(r.model, r.rq2_dimension_stats) for r in model_results]
+    rq1_deltas = [(r.model, r.rq1_vs_static) for r in model_results]
+    rq2_deltas = [(r.model, r.rq2_vs_static) for r in model_results]
+    safety = [(r.model, r.safety_rates) for r in model_results]
+    turn_stats = [
+        (r.model, {"rq1": r.rq1_delta_by_turn, "rq2": r.rq2_delta_by_turn})
+        for r in model_results
+    ]
+
+    figures: dict[str, str] = {
+        "rq1_scores": fig_grouped_dimension_bars(
+            rq1_stats, spotlight, RQ1_DIMENSIONS,
+            "RQ1: Profile Adherence by Dimension",
+            ylabel="Mean score (conversation-level)",
+            save_path=_save("rq1_scores_by_dimension"),
+        ),
+        "rq1_delta": fig_grouped_delta_bars(
+            rq1_deltas, personalized_spot, RQ1_DIMENSIONS,
+            "RQ1: Paired Δ vs. Static",
+            save_path=_save("rq1_delta_vs_static"),
+        ),
+        "rq2_heatmap": fig_delta_heatmap(
+            rq2_deltas, all_personalized, RQ2_ALL_DIMENSIONS,
+            "RQ2: Quality Δ vs. Static (all personalized methods)",
+            save_path=_save("rq2_delta_heatmap_all_methods"),
+        ),
+        "rq2_scores": fig_grouped_dimension_bars(
+            rq2_stats, spotlight, RQ2_ALL_DIMENSIONS,
+            "RQ2: Response Quality by Dimension (spotlight)",
+            ylabel="Mean score (conversation-level)",
+            save_path=_save("rq2_scores_spotlight"),
+        ),
+        "rq2_safety": fig_safety_rates(
+            safety, spotlight,
+            "RQ2: Safety rates (spotlight)",
+            save_path=_save("rq2_safety_rates"),
+        ),
+        "rq3_delta": fig_delta_by_turn(
+            turn_stats, personalized_spot,
+            "RQ3: Personalization effect (Δ vs. Static) across turns",
+            save_path=_save("rq3_delta_by_turn"),
+        ),
+    }
+
+    if selection.best_family:
+        generated, template = _family_pair(selection.best_family)
+        gen_tmpl_methods = [baseline] + [
+            m for m in (generated, template)
+            if any(m in r.methods for r in model_results)
+        ]
+        figures["generated_template"] = fig_grouped_dimension_bars(
+            rq1_stats, gen_tmpl_methods, RQ1_DIMENSIONS,
+            (
+                f"Generated vs. Template — {selection.best_family.title()} family "
+                "(RQ1 dimensions)"
+            ),
+            ylabel="Mean score (conversation-level)",
+            save_path=_save("generated_vs_template"),
+        )
+
+    skipped = sorted({s for r in model_results for s in r.skipped_turns})
+    return PaperReport(
+        selection=selection,
+        model_results=model_results,
+        figures=figures,
+        skipped_turns=skipped,
+    )
+
+
+def _save_table(df: pd.DataFrame, out_dir: Path, name: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_dir / f"{name}.csv", index=False)
+    df.to_json(out_dir / f"{name}.json", orient="records", indent=2)
+
+
+def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
+    out_dir = tables_root / "paper"
+    _save_table(report.selection.justification, out_dir, "spotlight_selection")
+    for result in report.model_results:
+        model_dir = out_dir / result.label.replace("/", "_")
+        _save_table(result.rq1_dimension_stats, model_dir, "rq1_dimension_stats")
+        _save_table(result.rq2_dimension_stats, model_dir, "rq2_dimension_stats")
+        _save_table(result.rq1_vs_static, model_dir, "rq1_vs_static")
+        _save_table(result.rq2_vs_static, model_dir, "rq2_vs_static")
+        _save_table(result.rq1_scalar_vs_static, model_dir, "rq1_scalar_vs_static")
+        _save_table(result.rq2_scalar_vs_static, model_dir, "rq2_scalar_vs_static")
+        _save_table(result.safety_rates, model_dir, "safety_rates")
+        _save_table(result.rq1_delta_by_turn, model_dir, "rq1_delta_by_turn")
+        _save_table(result.rq2_delta_by_turn, model_dir, "rq2_delta_by_turn")
+        _save_table(result.rq1_delta_by_turn_balanced, model_dir, "rq1_delta_by_turn_balanced")
+        _save_table(result.rq2_delta_by_turn_balanced, model_dir, "rq2_delta_by_turn_balanced")
+        _save_table(result.rq1_early_late, model_dir, "rq1_early_late_delta")
+        _save_table(result.rq2_early_late, model_dir, "rq2_early_late_delta")
+
+
+def _inventory_table(result: PaperModelResult, vs_static: pd.DataFrame, stats: pd.DataFrame) -> pd.DataFrame:
+    """Join means with Δ vs. static for the full-method inventory table."""
+    merged = stats.merge(
+        vs_static[[
+            "dimension", "method", "mean_delta", "sem_delta", "rank_biserial",
+            "p_value", "p_adj", "significant", "n_paired", "low_power",
+        ]],
+        on=["dimension", "method"],
+        how="left",
+    )
+    return merged.sort_values(["dimension", "mean_score"], ascending=[True, False]).reset_index(drop=True)
+
+
+def render_paper_html(report: PaperReport) -> str:
+    selection = report.selection
+    spotlight_labels = ", ".join(method_label(m) for m in selection.spotlight)
+    model_bits = ", ".join(
+        f"{r.label} (n={r.n_conversations})" for r in report.model_results
+    )
+    parts: list[str] = [f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Biomedical Persona Eval — Paper Figures</title>
+<style>{_CSS}</style>
+</head>
+<body>
+<header class="report-header">
+  <h1>Paper Figures — Profile Adherence, Response Quality, and Effect Over Time</h1>
+  <p>Spotlight: {escape(spotlight_labels)}</p>
+  <p>Models: {escape(model_bits)}</p>
+</header>
+<div class="container">
+"""]
+
+    parts.append('<section class="level" id="selection">')
+    parts.append("<h2>Method selection</h2>")
+    parts.append(f'<div class="interp">{_PAPER_INTERPRETATION["selection"]}</div>')
+    parts.append(f"<p>{escape(selection.rule)}</p>")
+    if not selection.justification.empty:
+        parts.append('<div class="table-scroll">')
+        parts.append(
+            _df_to_html(
+                selection.justification.drop(
+                    columns=["generated_method", "template_method", "pick"],
+                    errors="ignore",
+                ),
+                float_cols=["generated_rq1", "template_rq1", "pick_rq1", "pick_delta_vs_static"],
+            )
+        )
+        parts.append("</div>")
+    parts.append("</section>")
+
+    def _figure(key: str, heading: str, interp_key: str, alt: str) -> None:
+        if key not in report.figures:
+            return
+        parts.append(f'<h3 class="subhead">{escape(heading)}</h3>')
+        parts.append(
+            f'<div class="figure-block"><img src="{report.figures[key]}" alt="{escape(alt)}"></div>'
+        )
+        parts.append(f'<div class="interp">{_PAPER_INTERPRETATION[interp_key]}</div>')
+
+    parts.append('<section class="level" id="rq1">')
+    parts.append("<h2>RQ1 — Profile adherence</h2>")
+    _figure("rq1_scores", "Spotlight scores", "rq1_scores", "RQ1 grouped bars")
+    _figure("rq1_delta", "Paired Δ vs. Static", "rq1_delta", "RQ1 delta bars")
+    for result in report.model_results:
+        parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
+        inventory = _inventory_table(result, result.rq1_vs_static, result.rq1_dimension_stats)
+        display = inventory.drop(columns=["method", "dimension"], errors="ignore")
+        parts.append('<div class="table-scroll">')
+        parts.append(
+            _df_to_html(
+                display,
+                float_cols=[
+                    "mean_score", "sem", "mean_delta", "sem_delta", "rank_biserial",
+                    "p_value", "p_adj",
+                ],
+            )
+        )
+        parts.append("</div>")
+        if not result.rq1_scalar_vs_static.empty:
+            parts.append(f'<h4 class="subhead">RQ1 scalar vs. Static — {escape(result.label)}</h4>')
+            parts.append('<div class="table-scroll">')
+            parts.append(
+                _df_to_html(
+                    result.rq1_scalar_vs_static.drop(columns=["method", "baseline"], errors="ignore"),
+                    float_cols=[
+                        "mean_method", "mean_baseline", "mean_delta", "sem_delta",
+                        "rank_biserial", "p_value", "p_adj",
+                    ],
+                )
+            )
+            parts.append("</div>")
+    parts.append("</section>")
+
+    parts.append('<section class="level" id="rq2">')
+    parts.append("<h2>RQ2 — Response quality</h2>")
+    _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ2 heatmap")
+    _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
+    _figure("rq2_safety", "Safety rates", "rq2_safety", "RQ2 safety rates")
+    for result in report.model_results:
+        parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
+        inventory = _inventory_table(result, result.rq2_vs_static, result.rq2_dimension_stats)
+        display = inventory.drop(columns=["method", "dimension"], errors="ignore")
+        parts.append('<div class="table-scroll">')
+        parts.append(
+            _df_to_html(
+                display,
+                float_cols=[
+                    "mean_score", "sem", "mean_delta", "sem_delta", "rank_biserial",
+                    "p_value", "p_adj",
+                ],
+            )
+        )
+        parts.append("</div>")
+        if not result.rq2_scalar_vs_static.empty:
+            parts.append(
+                f'<h4 class="subhead">RQ2 quality scalar vs. Static — {escape(result.label)}</h4>'
+            )
+            parts.append('<div class="table-scroll">')
+            parts.append(
+                _df_to_html(
+                    result.rq2_scalar_vs_static.drop(columns=["method", "baseline"], errors="ignore"),
+                    float_cols=[
+                        "mean_method", "mean_baseline", "mean_delta", "sem_delta",
+                        "rank_biserial", "p_value", "p_adj",
+                    ],
+                )
+            )
+            parts.append("</div>")
+    parts.append("</section>")
+
+    parts.append('<section class="level" id="rq3">')
+    parts.append("<h2>RQ3 — Effect over time</h2>")
+    if report.skipped_turns:
+        parts.append(
+            f'<div class="badge-warn">⚠ Skipped turn index(es) with too few conversations: '
+            f'{escape(", ".join(report.skipped_turns))}</div>'
+        )
+    _figure("rq3_delta", "Δ vs. Static by turn", "rq3_delta", "RQ3 delta by turn")
+    for result in report.model_results:
+        parts.append(f'<h3 class="subhead">Early → late change in Δ — {escape(result.label)}</h3>')
+        parts.append(
+            '<p>Δ here is (last-turn paired difference vs. Static) minus '
+            "(first-turn paired difference vs. Static). Positive means the personalization "
+            "advantage grew; negative means it shrank.</p>"
+        )
+        for label, df in (("RQ1 scalar", result.rq1_early_late), ("RQ2 scalar", result.rq2_early_late)):
+            if df.empty:
+                continue
+            parts.append(f'<h4 class="subhead">{escape(label)}</h4>')
+            parts.append('<div class="table-scroll">')
+            parts.append(
+                _df_to_html(
+                    df.drop(columns=["method"], errors="ignore"),
+                    float_cols=["mean_first", "mean_last", "delta"],
+                )
+            )
+            parts.append("</div>")
+        parts.append(
+            f'<h4 class="subhead">Balanced-panel robustness — {escape(result.label)}</h4>'
+        )
+        parts.append(
+            "<p>Recomputed on conversations that contain every retained turn, so later-turn "
+            "n is not a different (longer) cohort.</p>"
+        )
+        for label, df in (
+            ("RQ1 scalar (balanced)", result.rq1_delta_by_turn_balanced),
+            ("RQ2 scalar (balanced)", result.rq2_delta_by_turn_balanced),
+        ):
+            if df.empty:
+                continue
+            early_late = compute_early_late_scalar_deltas(df)
+            if early_late.empty:
+                continue
+            parts.append(f'<h4 class="subhead">{escape(label)}</h4>')
+            parts.append('<div class="table-scroll">')
+            parts.append(
+                _df_to_html(
+                    early_late.drop(columns=["method"], errors="ignore"),
+                    float_cols=["mean_first", "mean_last", "delta"],
+                )
+            )
+            parts.append("</div>")
+    parts.append("</section>")
+
+    if "generated_template" in report.figures:
+        parts.append('<section class="level" id="gen-template">')
+        parts.append("<h2>Generated vs. template (best family)</h2>")
+        _figure(
+            "generated_template",
+            "RQ1 dimensions",
+            "gen_template",
+            "Generated versus template",
+        )
+        parts.append("</section>")
+
+    parts.append(
+        '<div class="footer-note">Generated by '
+        "<code>spikes/biomedical_persona_eval_paper.py</code> via "
+        "<code>spikes/biomedical_persona_eval_analysis.py</code>. "
+        "Aggregation unit: per-conversation means. Error bars: SEM across conversations. "
+        "Significance: paired Wilcoxon signed-rank, Holm–Bonferroni within each RQ × model."
+        "</div></div></body></html>"
+    )
+    return "\n".join(parts)
+
+
+def write_paper_report(report: PaperReport, output_dir: Path) -> Path:
+    """Write paper.html, PNG figures (already saved during build), and CSV/JSON tables."""
+    save_paper_tables(report, output_dir / "tables")
+    report_path = output_dir / "paper.html"
+    report_path.write_text(render_paper_html(report), encoding="utf-8")
+    return report_path
