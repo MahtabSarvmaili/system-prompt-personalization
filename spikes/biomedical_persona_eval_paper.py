@@ -149,6 +149,11 @@ _PAPER_INTERPRETATION = {
         "Every personalized method is shown so a quality regression cannot hide in the "
         "spotlight subset. Diverging colormap is centered at zero."
     ),
+    "rq2_heatmap_scores": (
+        "Cell color is the conversation-level mean score (0–1) on that quality dimension. "
+        "Static is included as the first column. Colormap limits are shared across models "
+        "so the two images remain comparable."
+    ),
     "rq2_scores": (
         "Same aggregation as RQ1, restricted to the frozen spotlight. Safety is shown "
         "alongside the six quality dimensions but is not part of the RQ2 quality scalar."
@@ -163,6 +168,11 @@ _PAPER_INTERPRETATION = {
         "so the y-axis is paired Δ vs. Static (not raw scores). Static is the zero line. "
         "X-tick n is the number of conversations that include that turn. Later turns draw "
         "only from longer conversations; see the balanced-panel table for a fixed cohort."
+    ),
+    "rq3_scores": (
+        "Absolute RQ1 / RQ2 scalar means at each turn, including Static. This shows "
+        "whether overall quality drifts as conversations lengthen; the Δ figure "
+        "isolates the personalization effect. Later turns draw only from longer conversations."
     ),
     "gen_template": (
         "Generated vs. template for the family whose spotlight winner had the largest "
@@ -678,6 +688,68 @@ def compute_paired_delta_by_turn(
     return pd.DataFrame(rows), skipped
 
 
+def compute_scalar_by_turn(
+    cohort: list[ConversationRecord],
+    methods: list[str],
+    dimensions: list[str],
+    *,
+    min_conversations: int,
+    balanced: bool = False,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Mean RQ scalar at each absolute turn index (absolute scores, not Δ)."""
+    by_conv: dict[str, ConversationRecord] = {}
+    for rec in cohort:
+        by_conv.setdefault(rec.conversation_id, rec)
+
+    turn_ids = sorted(
+        {tid for rec in by_conv.values() for tid in rec.turn_ids},
+        key=_turn_id_sort_key,
+    )
+    n_by_turn = {
+        tid: sum(1 for rec in by_conv.values() if tid in rec.turn_ids)
+        for tid in turn_ids
+    }
+    skipped = [
+        f"turn {tid} (n={n_by_turn[tid]})"
+        for tid in turn_ids
+        if n_by_turn[tid] < min_conversations
+    ]
+    retained = [tid for tid in turn_ids if n_by_turn[tid] >= min_conversations]
+    if len(retained) < 1:
+        return pd.DataFrame(), skipped
+
+    convs = list(by_conv.values())
+    if balanced and retained:
+        convs = [
+            rec for rec in convs
+            if all(tid in rec.turn_ids for tid in retained)
+        ]
+
+    rows: list[dict[str, Any]] = []
+    for tid in retained:
+        for method in methods:
+            values: list[float] = []
+            for rec in convs:
+                if tid not in rec.turn_ids:
+                    continue
+                score = _turn_scalar(rec, tid, method, dimensions)
+                if score is None:
+                    continue
+                values.append(score)
+            mean, sem, n = _mean_sem(np.array(values, dtype=float))
+            rows.append({
+                "turn_id": tid,
+                "method": method,
+                "label": method_label(method),
+                "n_conversations": n,
+                "n_turn_cohort": n_by_turn[tid] if not balanced else len(convs),
+                "mean_score": mean,
+                "sem": sem,
+                "balanced": balanced,
+            })
+    return pd.DataFrame(rows), skipped
+
+
 def compute_early_late_scalar_deltas(
     delta_df: pd.DataFrame,
 ) -> pd.DataFrame:
@@ -781,6 +853,54 @@ def _heatmap_vmax(delta_frames: list[pd.DataFrame], methods: list[str], dimensio
                     continue
                 vmax = max(vmax, abs(float(sub["mean_delta"].iloc[0])))
     return vmax
+
+
+def _score_heatmap_limits(
+    stats_frames: list[pd.DataFrame],
+    methods: list[str],
+    dimensions: list[str],
+) -> tuple[float, float]:
+    vals: list[float] = []
+    for stats_df in stats_frames:
+        for method in methods:
+            for dim in dimensions:
+                sub = stats_df[
+                    (stats_df["method"] == method) & (stats_df["dimension"] == dim)
+                ]
+                if sub.empty or pd.isna(sub["mean_score"].iloc[0]):
+                    continue
+                vals.append(float(sub["mean_score"].iloc[0]))
+    if not vals:
+        return 0.0, 1.0
+    return _padded_score_limits(min(vals), max(vals))
+
+
+def _turn_value_ylim(
+    frames: list[pd.DataFrame],
+    methods: list[str],
+    value_column: str,
+) -> tuple[float, float]:
+    lows: list[float] = []
+    highs: list[float] = []
+    for df in frames:
+        if df.empty or value_column not in df.columns:
+            continue
+        for method in methods:
+            sub = df[df["method"] == method]
+            if sub.empty:
+                continue
+            means = sub[value_column].to_numpy(dtype=float)
+            sems = sub["sem"].fillna(0.0).to_numpy(dtype=float)
+            valid = ~np.isnan(means)
+            if not valid.any():
+                continue
+            lows.append(float(np.nanmin(means[valid] - sems[valid])))
+            highs.append(float(np.nanmax(means[valid] + sems[valid])))
+    if not lows:
+        return 0.0, 1.0
+    lo, hi = min(lows), max(highs)
+    span = max(hi - lo, 0.02)
+    return lo - 0.12 * span, hi + 0.12 * span
 
 
 def fig_grouped_dimension_bars(
@@ -943,6 +1063,56 @@ def fig_delta_heatmap(
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
+def fig_score_heatmap(
+    stats_df: pd.DataFrame,
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    save_path: Path | None = None,
+) -> str:
+    """Heatmap of absolute mean scores for one generation model."""
+    if stats_df.empty or not methods or not dimensions:
+        return _empty_figure(title, "No scores available")
+
+    matrix = np.full((len(dimensions), len(methods)), np.nan)
+    for i, dim in enumerate(dimensions):
+        for j, method in enumerate(methods):
+            sub = stats_df[
+                (stats_df["method"] == method) & (stats_df["dimension"] == dim)
+            ]
+            if not sub.empty and not pd.isna(sub["mean_score"].iloc[0]):
+                matrix[i, j] = float(sub["mean_score"].iloc[0])
+    finite = matrix[np.isfinite(matrix)]
+    if vmin is None or vmax is None:
+        if len(finite):
+            auto_lo, auto_hi = _padded_score_limits(
+                float(np.min(finite)), float(np.max(finite))
+            )
+        else:
+            auto_lo, auto_hi = 0.0, 1.0
+        vmin = auto_lo if vmin is None else vmin
+        vmax = auto_hi if vmax is None else vmax
+
+    fig, ax = plt.subplots(figsize=(1.15 * len(methods) + 2.4, 0.52 * len(dimensions) + 1.8))
+    im = ax.imshow(matrix, cmap="RdYlGn", vmin=vmin, vmax=vmax, aspect="auto")
+    ax.set_xticks(np.arange(len(methods)))
+    ax.set_xticklabels([paper_method_label(m) for m in methods], fontsize=9)
+    ax.set_yticks(np.arange(len(dimensions)))
+    ax.set_yticklabels([paper_dimension_label(d) for d in dimensions], fontsize=9)
+    ax.set_title(title, fontsize=12)
+    for i in range(len(dimensions)):
+        for j in range(len(methods)):
+            value = matrix[i, j]
+            text = f"{value:.2f}" if not math.isnan(value) else "—"
+            ax.text(j, i, text, ha="center", va="center", fontsize=7, color="black")
+    fig.colorbar(im, ax=ax, shrink=0.8, label="Mean score")
+    fig.tight_layout()
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
 def fig_safety_rates(
     rates_df: pd.DataFrame,
     methods: list[str],
@@ -1000,16 +1170,20 @@ def fig_delta_by_turn(
     methods: list[str],
     title: str,
     *,
+    value_column: str = "mean_delta",
+    ylabel: str = "Paired mean Δ vs. Static",
+    zero_line: bool = True,
+    ylims: dict[str, tuple[float, float]] | None = None,
     save_path: Path | None = None,
 ) -> str:
-    """Paired Δ vs. static by turn for one generation model (RQ1 / RQ2 panels)."""
+    """Turn-index lines for one generation model (RQ1 / RQ2 panels)."""
     scalars = ["rq1", "rq2"]
     scalar_labels = {
         "rq1": "RQ1 scalar (profile adherence)",
         "rq2": "RQ2 scalar (response quality)",
     }
     if not methods:
-        return _empty_figure(title, "No per-turn deltas available")
+        return _empty_figure(title, "No per-turn scores available")
 
     fig, axes = plt.subplots(
         len(scalars),
@@ -1024,7 +1198,7 @@ def fig_delta_by_turn(
     for row, scalar in enumerate(scalars):
         ax = axes_flat[row]
         df = by_scalar.get(scalar, pd.DataFrame())
-        if df.empty:
+        if df.empty or value_column not in df.columns:
             ax.set_title(scalar_labels[scalar], fontsize=10)
             ax.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax.transAxes)
             continue
@@ -1039,8 +1213,9 @@ def fig_delta_by_turn(
         panel_highs: list[float] = []
         for method_i, method in enumerate(methods):
             method_rows = df[df["method"] == method].set_index("turn_id").reindex(turn_ids)
-            means = method_rows["mean_delta"].to_numpy(dtype=float)
+            means = method_rows[value_column].to_numpy(dtype=float)
             sems = method_rows["sem"].fillna(0.0).to_numpy(dtype=float)
+            is_static = method == "static"
             ax.errorbar(
                 x + offsets[method_i],
                 means,
@@ -1049,23 +1224,27 @@ def fig_delta_by_turn(
                 color=method_color(method),
                 marker="o",
                 markersize=3.5,
-                linewidth=1.3,
+                linewidth=1.6 if is_static else 1.3,
                 capsize=2.0,
                 elinewidth=0.8,
+                zorder=4 if is_static else 3,
             )
             valid = ~np.isnan(means)
             if valid.any():
                 panel_lows.append(float(np.nanmin(means[valid] - sems[valid])))
                 panel_highs.append(float(np.nanmax(means[valid] + sems[valid])))
-        ax.axhline(0, color="#333", linewidth=0.8)
+        if zero_line:
+            ax.axhline(0, color="#333", linewidth=0.8)
         ax.set_xticks(x)
         ax.set_xticklabels([f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=8)
-        if panel_lows:
+        if ylims and scalar in ylims:
+            ax.set_ylim(*ylims[scalar])
+        elif panel_lows:
             lo, hi = min(panel_lows), max(panel_highs)
             span = max(hi - lo, 0.02)
             ax.set_ylim(lo - 0.12 * span, hi + 0.12 * span)
         ax.set_title(scalar_labels[scalar], fontsize=10)
-        ax.set_ylabel("Paired mean Δ vs. Static")
+        ax.set_ylabel(ylabel)
         _style_ax(ax)
 
     fig.suptitle(title, fontsize=12)
@@ -1097,6 +1276,8 @@ class PaperModelResult:
     rq2_delta_by_turn: pd.DataFrame
     rq1_delta_by_turn_balanced: pd.DataFrame
     rq2_delta_by_turn_balanced: pd.DataFrame
+    rq1_score_by_turn: pd.DataFrame
+    rq2_score_by_turn: pd.DataFrame
     rq1_early_late: pd.DataFrame
     rq2_early_late: pd.DataFrame
     skipped_turns: list[str] = field(default_factory=list)
@@ -1149,6 +1330,12 @@ def _process_model(
         cohort, methods, RQ2_QUALITY_DIMENSIONS,
         baseline=baseline, min_conversations=min_conversations, balanced=True,
     )
+    rq1_score_by_turn, _ = compute_scalar_by_turn(
+        cohort, methods, RQ1_DIMENSIONS, min_conversations=min_conversations
+    )
+    rq2_score_by_turn, _ = compute_scalar_by_turn(
+        cohort, methods, RQ2_QUALITY_DIMENSIONS, min_conversations=min_conversations
+    )
     return PaperModelResult(
         model=model,
         label=short_model_label(model),
@@ -1165,6 +1352,8 @@ def _process_model(
         rq2_delta_by_turn=rq2_delta_by_turn,
         rq1_delta_by_turn_balanced=rq1_balanced,
         rq2_delta_by_turn_balanced=rq2_balanced,
+        rq1_score_by_turn=rq1_score_by_turn,
+        rq2_score_by_turn=rq2_score_by_turn,
         rq1_early_late=compute_early_late_scalar_deltas(rq1_delta_by_turn),
         rq2_early_late=compute_early_late_scalar_deltas(rq2_delta_by_turn),
         skipped_turns=skipped,
@@ -1224,6 +1413,22 @@ def build_paper_report(
     heatmap_vmax = _heatmap_vmax(
         [r.rq2_vs_static for r in model_results], all_personalized, RQ2_ALL_DIMENSIONS
     )
+    heatmap_methods = order_methods(
+        {baseline, *all_personalized} if baseline else all_personalized
+    )
+    heatmap_score_limits = _score_heatmap_limits(
+        [r.rq2_dimension_stats for r in model_results],
+        heatmap_methods,
+        RQ2_ALL_DIMENSIONS,
+    )
+    rq3_score_ylims = {
+        "rq1": _turn_value_ylim(
+            [r.rq1_score_by_turn for r in model_results], spotlight, "mean_score"
+        ),
+        "rq2": _turn_value_ylim(
+            [r.rq2_score_by_turn for r in model_results], spotlight, "mean_score"
+        ),
+    }
     gen_tmpl_methods: list[str] = []
     gen_tmpl_ylim: tuple[float, float] | None = None
     if selection.best_family:
@@ -1242,9 +1447,11 @@ def build_paper_report(
         "rq1_scores": {},
         "rq1_delta": {},
         "rq2_heatmap": {},
+        "rq2_heatmap_scores": {},
         "rq2_scores": {},
         "rq2_safety": {},
         "rq3_delta": {},
+        "rq3_scores": {},
     }
     if gen_tmpl_methods:
         figures["generated_template"] = {}
@@ -1269,6 +1476,13 @@ def build_paper_report(
             vmax=heatmap_vmax,
             save_path=_save("rq2_delta_heatmap_all_methods", result.model),
         )
+        figures["rq2_heatmap_scores"][model_title] = fig_score_heatmap(
+            result.rq2_dimension_stats, heatmap_methods, RQ2_ALL_DIMENSIONS,
+            f"RQ2: Quality scores — {model_title}",
+            vmin=heatmap_score_limits[0],
+            vmax=heatmap_score_limits[1],
+            save_path=_save("rq2_score_heatmap_all_methods", result.model),
+        )
         figures["rq2_scores"][model_title] = fig_grouped_dimension_bars(
             result.rq2_dimension_stats, spotlight, RQ2_ALL_DIMENSIONS,
             f"RQ2: Response Quality by Dimension — {model_title}",
@@ -1286,6 +1500,16 @@ def build_paper_report(
             personalized_spot,
             f"RQ3: Personalization effect (Δ vs. Static) — {model_title}",
             save_path=_save("rq3_delta_by_turn", result.model),
+        )
+        figures["rq3_scores"][model_title] = fig_delta_by_turn(
+            {"rq1": result.rq1_score_by_turn, "rq2": result.rq2_score_by_turn},
+            spotlight,
+            f"RQ3: Scalar scores across turns — {model_title}",
+            value_column="mean_score",
+            ylabel="Mean score",
+            zero_line=False,
+            ylims=rq3_score_ylims,
+            save_path=_save("rq3_scores_by_turn", result.model),
         )
         if gen_tmpl_methods and "generated_template" in figures:
             figures["generated_template"][model_title] = fig_grouped_dimension_bars(
@@ -1330,6 +1554,8 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _save_table(result.rq2_delta_by_turn, model_dir, "rq2_delta_by_turn")
         _save_table(result.rq1_delta_by_turn_balanced, model_dir, "rq1_delta_by_turn_balanced")
         _save_table(result.rq2_delta_by_turn_balanced, model_dir, "rq2_delta_by_turn_balanced")
+        _save_table(result.rq1_score_by_turn, model_dir, "rq1_score_by_turn")
+        _save_table(result.rq2_score_by_turn, model_dir, "rq2_score_by_turn")
         _save_table(result.rq1_early_late, model_dir, "rq1_early_late_delta")
         _save_table(result.rq2_early_late, model_dir, "rq2_early_late_delta")
 
@@ -1448,7 +1674,8 @@ def render_paper_html(report: PaperReport) -> str:
 
     parts.append('<section class="level" id="rq2">')
     parts.append("<h2>RQ2 — Response quality</h2>")
-    _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ2 heatmap")
+    _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ2 delta heatmap")
+    _figure("rq2_heatmap_scores", "Score heatmap (all methods)", "rq2_heatmap_scores", "RQ2 score heatmap")
     _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
     _figure("rq2_safety", "Safety rates", "rq2_safety", "RQ2 safety rates")
     for result in report.model_results:
@@ -1491,6 +1718,7 @@ def render_paper_html(report: PaperReport) -> str:
             f'{escape(", ".join(report.skipped_turns))}</div>'
         )
     _figure("rq3_delta", "Δ vs. Static by turn", "rq3_delta", "RQ3 delta by turn")
+    _figure("rq3_scores", "Absolute scores by turn", "rq3_scores", "RQ3 scores by turn")
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Early → late change in Δ — {escape(result.label)}</h3>')
         parts.append(
