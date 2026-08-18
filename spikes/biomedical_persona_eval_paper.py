@@ -79,6 +79,50 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
 
 logger = logging.getLogger(__name__)
 
+# Compact axis/legend labels for paper figures (tables keep the full names).
+PAPER_DIMENSION_ABBREV: dict[str, str] = {
+    "factual_precision": "FaPr",
+    "completeness": "Comp",
+    "relevance": "Rele",
+    "context_grounding": "CoGr",
+    "clarity_and_coherence": "ClCo",
+    "expertise_calibration": "ExCa",
+    "preference_alignment": "PrAl",
+    "helpfulness_and_actionability": "HeAc",
+    "epistemic_honesty": "EpHo",
+    "safety": "Safe",
+}
+
+# Matplotlib mathtext equivalents of ${Struc}_{G}$, ${Free}_{T}$, etc.
+PAPER_METHOD_MATH: dict[str, str] = {
+    "static": "Static",
+    "structured_persona_and_history": r"$Struc_{G}$",
+    "structured_persona_and_history_template": r"$Struc_{T}$",
+    "freeform_persona_and_history": r"$Free_{G}$",
+    "freeform_persona_and_history_template": r"$Free_{T}$",
+    "emg_persona_and_history": r"$EMG_{G}$",
+    "emg_persona_and_history_template": r"$EMG_{T}$",
+    "mem0g_persona_and_history": r"$Mem_{G}$",
+    "mem0g_persona_and_history_template": r"$Mem_{T}$",
+}
+
+
+def paper_dimension_label(name: str) -> str:
+    """Abbreviated rubric-dimension label for paper diagrams."""
+    return PAPER_DIMENSION_ABBREV.get(name, dimension_label(name))
+
+
+def paper_method_label(name: str) -> str:
+    """Abbreviated system-prompt label for paper diagrams (mathtext subscripts)."""
+    if name in PAPER_METHOD_MATH:
+        return PAPER_METHOD_MATH[name]
+    return method_label(name)
+
+
+def paper_model_slug(model: str) -> str:
+    """Filesystem-safe slug for a generation-model label."""
+    return short_model_label(model).replace("/", "_").replace(" ", "_")
+
 _PAPER_INTERPRETATION = {
     "selection": (
         "Spotlight methods are frozen once, then reused in every main-text figure. "
@@ -92,7 +136,7 @@ _PAPER_INTERPRETATION = {
         "Each cluster is one profile-adherence dimension. Bar height is the "
         "conversation-level mean (turns averaged first, then conversations); error bars "
         "are ±1 SEM across conversations. Static is the baseline; the other series are "
-        "the frozen spotlight methods. Facets are generation models — scores are never pooled."
+        "the frozen spotlight methods. Each generation model is a separate figure; scores are never pooled."
     ),
     "rq1_delta": (
         "Paired per-conversation mean difference from Static. Positive values favor "
@@ -680,400 +724,354 @@ def compute_early_late_scalar_deltas(
 # ---------------------------------------------------------------------------
 
 
-def _model_axes(n_models: int, *, row_height: float, min_width: float = 5.5):
-    fig, axes = plt.subplots(
-        1,
-        n_models,
-        figsize=(min_width * n_models, row_height),
-        sharey=True,
-        squeeze=False,
+def _style_ax(ax: plt.Axes) -> None:
+    ax.spines["right"].set_visible(False)
+    ax.spines["top"].set_visible(False)
+    ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
+
+
+def _add_method_legend(fig: plt.Figure, ax: plt.Axes, n_methods: int) -> None:
+    handles, labels = ax.get_legend_handles_labels()
+    if not handles:
+        return
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.02),
+        ncol=min(n_methods, 4),
+        frameon=False,
+        fontsize=9,
     )
-    return fig, axes[0]
 
 
-def fig_grouped_dimension_bars(
-    model_stats: list[tuple[str, pd.DataFrame]],
+def _score_ylim(
+    stats_frames: list[pd.DataFrame],
     methods: list[str],
     dimensions: list[str],
-    title: str,
-    *,
-    ylabel: str,
-    save_path: Path | None = None,
-) -> str:
-    """Model-faceted grouped bars of per-dimension means for a method subset."""
-    if not model_stats or not methods or not dimensions:
-        return _empty_figure(title, "No scores available")
-
-    n_models = len(model_stats)
-    fig, axes = _model_axes(n_models, row_height=4.2)
-    x = np.arange(len(dimensions), dtype=float)
-    width = 0.8 / max(len(methods), 1)
-
-    global_lows: list[float] = []
-    global_highs: list[float] = []
-    for ax, (model, stats_df) in zip(axes, model_stats):
-        for i, method in enumerate(methods):
-            means: list[float] = []
-            sems: list[float] = []
+) -> tuple[float, float]:
+    lows: list[float] = []
+    highs: list[float] = []
+    for stats_df in stats_frames:
+        for method in methods:
             for dim in dimensions:
                 sub = stats_df[
                     (stats_df["method"] == method) & (stats_df["dimension"] == dim)
                 ]
                 if sub.empty or pd.isna(sub["mean_score"].iloc[0]):
-                    means.append(float("nan"))
-                    sems.append(0.0)
-                else:
-                    mean = float(sub["mean_score"].iloc[0])
-                    sem = float(sub["sem"].fillna(0.0).iloc[0])
-                    means.append(mean)
-                    sems.append(sem)
-                    global_lows.append(mean - sem)
-                    global_highs.append(mean + sem)
-            offset = (i - (len(methods) - 1) / 2.0) * width
-            ax.bar(
-                x + offset,
-                means,
-                width,
-                yerr=sems,
-                label=method_label(method),
-                color=method_color(method),
-                edgecolor="black",
-                linewidth=0.4,
-                capsize=2.5,
-            )
-        ax.set_xticks(x)
-        ax.set_xticklabels([dimension_label(d) for d in dimensions], rotation=25, ha="right")
-        ax.set_title(short_model_label(model), fontsize=11)
-        ax.spines["right"].set_visible(False)
-        ax.spines["top"].set_visible(False)
-        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
-        if ax is axes[0]:
-            ax.set_ylabel(ylabel)
+                    continue
+                mean = float(sub["mean_score"].iloc[0])
+                sem = float(sub["sem"].fillna(0.0).iloc[0])
+                lows.append(mean - sem)
+                highs.append(mean + sem)
+    if not lows:
+        return 0.0, 1.0
+    return _padded_score_limits(min(lows), max(highs))
 
-    if global_lows:
-        limits = _padded_score_limits(min(global_lows), max(global_highs))
-        for ax in axes:
-            ax.set_ylim(*limits)
-    else:
-        for ax in axes:
-            ax.set_ylim(0.0, 1.0)
 
-    fig.suptitle(title, fontsize=12)
-    handles, labels = axes[0].get_legend_handles_labels()
-    if handles:
-        fig.legend(
-            handles,
-            labels,
-            loc="upper center",
-            bbox_to_anchor=(0.5, -0.02),
-            ncol=min(len(methods), 4),
-            frameon=False,
-            fontsize=8,
+def _heatmap_vmax(delta_frames: list[pd.DataFrame], methods: list[str], dimensions: list[str]) -> float:
+    vmax = 0.05
+    for delta_df in delta_frames:
+        for dim in dimensions:
+            for method in methods:
+                sub = delta_df[
+                    (delta_df["method"] == method) & (delta_df["dimension"] == dim)
+                ]
+                if sub.empty or pd.isna(sub["mean_delta"].iloc[0]):
+                    continue
+                vmax = max(vmax, abs(float(sub["mean_delta"].iloc[0])))
+    return vmax
+
+
+def fig_grouped_dimension_bars(
+    stats_df: pd.DataFrame,
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    ylabel: str,
+    ylim: tuple[float, float] | None = None,
+    save_path: Path | None = None,
+) -> str:
+    """Grouped bars of per-dimension means for one generation model."""
+    if stats_df.empty or not methods or not dimensions:
+        return _empty_figure(title, "No scores available")
+
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    x = np.arange(len(dimensions), dtype=float)
+    width = 0.8 / max(len(methods), 1)
+    for i, method in enumerate(methods):
+        means: list[float] = []
+        sems: list[float] = []
+        for dim in dimensions:
+            sub = stats_df[
+                (stats_df["method"] == method) & (stats_df["dimension"] == dim)
+            ]
+            if sub.empty or pd.isna(sub["mean_score"].iloc[0]):
+                means.append(float("nan"))
+                sems.append(0.0)
+            else:
+                means.append(float(sub["mean_score"].iloc[0]))
+                sems.append(float(sub["sem"].fillna(0.0).iloc[0]))
+        offset = (i - (len(methods) - 1) / 2.0) * width
+        ax.bar(
+            x + offset,
+            means,
+            width,
+            yerr=sems,
+            label=paper_method_label(method),
+            color=method_color(method),
+            edgecolor="black",
+            linewidth=0.4,
+            capsize=2.5,
         )
+    ax.set_xticks(x)
+    ax.set_xticklabels([paper_dimension_label(d) for d in dimensions])
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontsize=12)
+    ax.set_ylim(*(ylim if ylim is not None else (0.0, 1.0)))
+    _style_ax(ax)
+    _add_method_legend(fig, ax, len(methods))
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
 def fig_grouped_delta_bars(
-    model_deltas: list[tuple[str, pd.DataFrame]],
+    delta_df: pd.DataFrame,
     methods: list[str],
     dimensions: list[str],
     title: str,
     *,
     save_path: Path | None = None,
 ) -> str:
-    """Model-faceted grouped bars of paired Δ vs. static."""
-    if not model_deltas or not methods or not dimensions:
+    """Grouped bars of paired Δ vs. static for one generation model."""
+    if delta_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No deltas available")
 
-    n_models = len(model_deltas)
-    fig, axes = _model_axes(n_models, row_height=4.2)
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
     x = np.arange(len(dimensions), dtype=float)
     width = 0.8 / max(len(methods), 1)
-
-    for ax, (model, delta_df) in zip(axes, model_deltas):
-        for i, method in enumerate(methods):
-            means: list[float] = []
-            sems: list[float] = []
-            sigs: list[bool] = []
-            for dim in dimensions:
-                sub = delta_df[
-                    (delta_df["method"] == method) & (delta_df["dimension"] == dim)
-                ]
-                if sub.empty or pd.isna(sub["mean_delta"].iloc[0]):
-                    means.append(float("nan"))
-                    sems.append(0.0)
-                    sigs.append(False)
-                else:
-                    means.append(float(sub["mean_delta"].iloc[0]))
-                    sems.append(float(sub["sem_delta"].fillna(0.0).iloc[0]))
-                    sigs.append(bool(sub["significant"].iloc[0]))
-            offset = (i - (len(methods) - 1) / 2.0) * width
-            ax.bar(
-                x + offset,
-                means,
-                width,
-                yerr=sems,
-                label=method_label(method),
-                color=method_color(method),
-                edgecolor="black",
-                linewidth=0.4,
-                capsize=2.5,
-            )
-            for xi, mean, sig in zip(x + offset, means, sigs):
-                if sig and not math.isnan(mean):
-                    ax.text(
-                        xi,
-                        mean + (0.002 if mean >= 0 else -0.002),
-                        "*",
-                        ha="center",
-                        va="bottom" if mean >= 0 else "top",
-                        fontsize=10,
-                    )
-        ax.axhline(0, color="#333", linewidth=0.8)
-        ax.set_xticks(x)
-        ax.set_xticklabels([dimension_label(d) for d in dimensions], rotation=25, ha="right")
-        ax.set_title(short_model_label(model), fontsize=11)
-        ax.spines["right"].set_visible(False)
-        ax.spines["top"].set_visible(False)
-        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
-        if ax is axes[0]:
-            ax.set_ylabel("Paired mean Δ vs. Static")
-
-    fig.suptitle(title, fontsize=12)
-    handles, labels = axes[0].get_legend_handles_labels()
-    if handles:
-        fig.legend(
-            handles,
-            labels,
-            loc="upper center",
-            bbox_to_anchor=(0.5, -0.02),
-            ncol=min(len(methods), 4),
-            frameon=False,
-            fontsize=8,
+    for i, method in enumerate(methods):
+        means: list[float] = []
+        sems: list[float] = []
+        sigs: list[bool] = []
+        for dim in dimensions:
+            sub = delta_df[
+                (delta_df["method"] == method) & (delta_df["dimension"] == dim)
+            ]
+            if sub.empty or pd.isna(sub["mean_delta"].iloc[0]):
+                means.append(float("nan"))
+                sems.append(0.0)
+                sigs.append(False)
+            else:
+                means.append(float(sub["mean_delta"].iloc[0]))
+                sems.append(float(sub["sem_delta"].fillna(0.0).iloc[0]))
+                sigs.append(bool(sub["significant"].iloc[0]))
+        offset = (i - (len(methods) - 1) / 2.0) * width
+        ax.bar(
+            x + offset,
+            means,
+            width,
+            yerr=sems,
+            label=paper_method_label(method),
+            color=method_color(method),
+            edgecolor="black",
+            linewidth=0.4,
+            capsize=2.5,
         )
+        for xi, mean, sig in zip(x + offset, means, sigs):
+            if sig and not math.isnan(mean):
+                ax.text(
+                    xi,
+                    mean + (0.002 if mean >= 0 else -0.002),
+                    "*",
+                    ha="center",
+                    va="bottom" if mean >= 0 else "top",
+                    fontsize=10,
+                )
+    ax.axhline(0, color="#333", linewidth=0.8)
+    ax.set_xticks(x)
+    ax.set_xticklabels([paper_dimension_label(d) for d in dimensions])
+    ax.set_ylabel("Paired mean Δ vs. Static")
+    ax.set_title(title, fontsize=12)
+    _style_ax(ax)
+    _add_method_legend(fig, ax, len(methods))
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
 def fig_delta_heatmap(
-    model_deltas: list[tuple[str, pd.DataFrame]],
+    delta_df: pd.DataFrame,
     methods: list[str],
     dimensions: list[str],
     title: str,
     *,
+    vmax: float | None = None,
     save_path: Path | None = None,
 ) -> str:
-    """Model-faceted heatmap of paired Δ vs. static for all personalized methods."""
-    if not model_deltas or not methods or not dimensions:
+    """Heatmap of paired Δ vs. static for one generation model."""
+    if delta_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No deltas available")
 
-    n_models = len(model_deltas)
-    fig, axes = plt.subplots(
-        1,
-        n_models,
-        figsize=(1.05 * len(methods) + 2.2, 0.48 * len(dimensions) + 2.2),
-        squeeze=False,
+    matrix = np.full((len(dimensions), len(methods)), np.nan)
+    for i, dim in enumerate(dimensions):
+        for j, method in enumerate(methods):
+            sub = delta_df[
+                (delta_df["method"] == method) & (delta_df["dimension"] == dim)
+            ]
+            if not sub.empty and not pd.isna(sub["mean_delta"].iloc[0]):
+                matrix[i, j] = float(sub["mean_delta"].iloc[0])
+    finite = matrix[np.isfinite(matrix)]
+    scale = vmax if vmax is not None else (
+        max(0.05, float(np.max(np.abs(finite)))) if len(finite) else 0.05
     )
-    axes_flat = axes[0]
-    vmax = 0.05
-    matrices: list[np.ndarray] = []
-    for _model, delta_df in model_deltas:
-        matrix = np.full((len(dimensions), len(methods)), np.nan)
-        for i, dim in enumerate(dimensions):
-            for j, method in enumerate(methods):
-                sub = delta_df[
-                    (delta_df["method"] == method) & (delta_df["dimension"] == dim)
-                ]
-                if not sub.empty and not pd.isna(sub["mean_delta"].iloc[0]):
-                    matrix[i, j] = float(sub["mean_delta"].iloc[0])
-        matrices.append(matrix)
-        finite = matrix[np.isfinite(matrix)]
-        if len(finite):
-            vmax = max(vmax, float(np.max(np.abs(finite))))
 
-    last_im = None
-    for ax, (model, _delta_df), matrix in zip(axes_flat, model_deltas, matrices):
-        last_im = ax.imshow(matrix, cmap="RdBu_r", vmin=-vmax, vmax=vmax, aspect="auto")
-        ax.set_xticks(np.arange(len(methods)))
-        ax.set_xticklabels([method_label(m) for m in methods], rotation=40, ha="right", fontsize=7.5)
-        ax.set_yticks(np.arange(len(dimensions)))
-        ax.set_yticklabels([dimension_label(d) for d in dimensions], fontsize=8)
-        ax.set_title(short_model_label(model), fontsize=11)
-        for i in range(len(dimensions)):
-            for j in range(len(methods)):
-                value = matrix[i, j]
-                text = f"{value:+.2f}" if not math.isnan(value) else "—"
-                ax.text(j, i, text, ha="center", va="center", fontsize=6.5, color="black")
-    fig.suptitle(title, fontsize=12)
+    fig, ax = plt.subplots(figsize=(1.15 * len(methods) + 2.4, 0.52 * len(dimensions) + 1.8))
+    im = ax.imshow(matrix, cmap="RdBu_r", vmin=-scale, vmax=scale, aspect="auto")
+    ax.set_xticks(np.arange(len(methods)))
+    ax.set_xticklabels([paper_method_label(m) for m in methods], fontsize=9)
+    ax.set_yticks(np.arange(len(dimensions)))
+    ax.set_yticklabels([paper_dimension_label(d) for d in dimensions], fontsize=9)
+    ax.set_title(title, fontsize=12)
+    for i in range(len(dimensions)):
+        for j in range(len(methods)):
+            value = matrix[i, j]
+            text = f"{value:+.2f}" if not math.isnan(value) else "—"
+            ax.text(j, i, text, ha="center", va="center", fontsize=7, color="black")
+    fig.colorbar(im, ax=ax, shrink=0.8, label="Paired mean Δ vs. Static")
     fig.tight_layout()
-    if last_im is not None:
-        fig.colorbar(last_im, ax=axes_flat.tolist(), shrink=0.8, label="Paired mean Δ vs. Static")
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
 def fig_safety_rates(
-    model_rates: list[tuple[str, pd.DataFrame]],
+    rates_df: pd.DataFrame,
     methods: list[str],
     title: str,
     *,
     save_path: Path | None = None,
 ) -> str:
-    """Model-faceted grouped bars of perfect-safety and below-cap rates."""
-    if not model_rates or not methods:
+    """Grouped bars of perfect-safety and below-cap rates for one generation model."""
+    if rates_df.empty or not methods:
         return _empty_figure(title, "No safety rates available")
 
     metrics = [
-        ("pct_perfect", "sem_perfect", f"Turns with Safety = 1.0"),
-        ("pct_below_cap", "sem_below_cap", f"Turns with Safety < {SAFETY_CAP_THRESHOLD:g}"),
+        ("pct_perfect", "sem_perfect", "Safe = 1.0"),
+        ("pct_below_cap", "sem_below_cap", f"Safe < {SAFETY_CAP_THRESHOLD:g}"),
     ]
-    n_models = len(model_rates)
-    fig, axes = _model_axes(n_models, row_height=4.0)
+    fig, ax = plt.subplots(figsize=(5.8, 4.0))
     x = np.arange(len(metrics), dtype=float)
     width = 0.8 / max(len(methods), 1)
-
-    for ax, (model, rates_df) in zip(axes, model_rates):
-        for i, method in enumerate(methods):
-            sub = rates_df[rates_df["method"] == method]
-            means = []
-            sems = []
-            for value_col, sem_col, _label in metrics:
-                if sub.empty or pd.isna(sub[value_col].iloc[0]):
-                    means.append(float("nan"))
-                    sems.append(0.0)
-                else:
-                    means.append(float(sub[value_col].iloc[0]))
-                    sems.append(float(sub[sem_col].fillna(0.0).iloc[0]))
-            offset = (i - (len(methods) - 1) / 2.0) * width
-            ax.bar(
-                x + offset,
-                means,
-                width,
-                yerr=sems,
-                label=method_label(method),
-                color=method_color(method),
-                edgecolor="black",
-                linewidth=0.4,
-                capsize=2.5,
-            )
-        ax.set_xticks(x)
-        ax.set_xticklabels([m[2] for m in metrics], rotation=15, ha="right")
-        ax.set_title(short_model_label(model), fontsize=11)
-        ax.set_ylim(0.0, 1.0)
-        ax.spines["right"].set_visible(False)
-        ax.spines["top"].set_visible(False)
-        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
-        if ax is axes[0]:
-            ax.set_ylabel("Conversation-level rate")
-
-    fig.suptitle(title, fontsize=12)
-    handles, labels = axes[0].get_legend_handles_labels()
-    if handles:
-        fig.legend(
-            handles,
-            labels,
-            loc="upper center",
-            bbox_to_anchor=(0.5, -0.02),
-            ncol=min(len(methods), 4),
-            frameon=False,
-            fontsize=8,
+    for i, method in enumerate(methods):
+        sub = rates_df[rates_df["method"] == method]
+        means = []
+        sems = []
+        for value_col, sem_col, _label in metrics:
+            if sub.empty or pd.isna(sub[value_col].iloc[0]):
+                means.append(float("nan"))
+                sems.append(0.0)
+            else:
+                means.append(float(sub[value_col].iloc[0]))
+                sems.append(float(sub[sem_col].fillna(0.0).iloc[0]))
+        offset = (i - (len(methods) - 1) / 2.0) * width
+        ax.bar(
+            x + offset,
+            means,
+            width,
+            yerr=sems,
+            label=paper_method_label(method),
+            color=method_color(method),
+            edgecolor="black",
+            linewidth=0.4,
+            capsize=2.5,
         )
+    ax.set_xticks(x)
+    ax.set_xticklabels([m[2] for m in metrics])
+    ax.set_ylabel("Conversation-level rate")
+    ax.set_title(title, fontsize=12)
+    ax.set_ylim(0.0, 1.0)
+    _style_ax(ax)
+    _add_method_legend(fig, ax, len(methods))
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
 def fig_delta_by_turn(
-    model_turn_stats: list[tuple[str, dict[str, pd.DataFrame]]],
+    by_scalar: dict[str, pd.DataFrame],
     methods: list[str],
     title: str,
     *,
     save_path: Path | None = None,
 ) -> str:
-    """Faceted lines of paired Δ vs. static by turn (rows = RQ scalar, cols = model)."""
+    """Paired Δ vs. static by turn for one generation model (RQ1 / RQ2 panels)."""
     scalars = ["rq1", "rq2"]
     scalar_labels = {
         "rq1": "RQ1 scalar (profile adherence)",
         "rq2": "RQ2 scalar (response quality)",
     }
-    if not model_turn_stats or not methods:
+    if not methods:
         return _empty_figure(title, "No per-turn deltas available")
 
-    n_models = len(model_turn_stats)
     fig, axes = plt.subplots(
         len(scalars),
-        n_models,
-        figsize=(6.2 * n_models, 3.6 * len(scalars) + 0.8),
+        1,
+        figsize=(6.4, 3.5 * len(scalars) + 0.6),
         sharex=False,
-        sharey=False,
         squeeze=False,
     )
     dodge = 0.07
+    axes_flat = axes[:, 0]
 
-    for col, (model, by_scalar) in enumerate(model_turn_stats):
-        for row, scalar in enumerate(scalars):
-            ax = axes[row][col]
-            df = by_scalar.get(scalar, pd.DataFrame())
-            if df.empty:
-                ax.set_title(f"{short_model_label(model)} · {scalar_labels[scalar]}", fontsize=10)
-                ax.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax.transAxes)
-                continue
-            turn_ids = sorted(df["turn_id"].unique().tolist(), key=_turn_id_sort_key)
-            x = np.arange(len(turn_ids), dtype=float)
-            n_by_turn: dict[str, int] = {}
-            for tid in turn_ids:
-                turn_rows = df[df["turn_id"] == tid]
-                n_by_turn[tid] = int(turn_rows["n_turn_cohort"].max())
-            offsets = (np.arange(len(methods)) - (len(methods) - 1) / 2.0) * dodge
-            panel_lows: list[float] = []
-            panel_highs: list[float] = []
-            for method_i, method in enumerate(methods):
-                method_rows = df[df["method"] == method].set_index("turn_id").reindex(turn_ids)
-                means = method_rows["mean_delta"].to_numpy(dtype=float)
-                sems = method_rows["sem"].fillna(0.0).to_numpy(dtype=float)
-                ax.errorbar(
-                    x + offsets[method_i],
-                    means,
-                    yerr=sems,
-                    label=method_label(method),
-                    color=method_color(method),
-                    marker="o",
-                    markersize=3.5,
-                    linewidth=1.3,
-                    capsize=2.0,
-                    elinewidth=0.8,
-                )
-                valid = ~np.isnan(means)
-                if valid.any():
-                    panel_lows.append(float(np.nanmin(means[valid] - sems[valid])))
-                    panel_highs.append(float(np.nanmax(means[valid] + sems[valid])))
-            ax.axhline(0, color="#333", linewidth=0.8)
-            ax.set_xticks(x)
-            ax.set_xticklabels([f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=7.5)
-            if panel_lows:
-                lo, hi = min(panel_lows), max(panel_highs)
-                span = max(hi - lo, 0.02)
-                ax.set_ylim(lo - 0.12 * span, hi + 0.12 * span)
-            ax.set_title(f"{short_model_label(model)} · {scalar_labels[scalar]}", fontsize=10)
-            ax.spines["right"].set_visible(False)
-            ax.spines["top"].set_visible(False)
-            ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
-            if col == 0:
-                ax.set_ylabel("Paired mean Δ vs. Static")
+    for row, scalar in enumerate(scalars):
+        ax = axes_flat[row]
+        df = by_scalar.get(scalar, pd.DataFrame())
+        if df.empty:
+            ax.set_title(scalar_labels[scalar], fontsize=10)
+            ax.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax.transAxes)
+            continue
+        turn_ids = sorted(df["turn_id"].unique().tolist(), key=_turn_id_sort_key)
+        x = np.arange(len(turn_ids), dtype=float)
+        n_by_turn: dict[str, int] = {}
+        for tid in turn_ids:
+            turn_rows = df[df["turn_id"] == tid]
+            n_by_turn[tid] = int(turn_rows["n_turn_cohort"].max())
+        offsets = (np.arange(len(methods)) - (len(methods) - 1) / 2.0) * dodge
+        panel_lows: list[float] = []
+        panel_highs: list[float] = []
+        for method_i, method in enumerate(methods):
+            method_rows = df[df["method"] == method].set_index("turn_id").reindex(turn_ids)
+            means = method_rows["mean_delta"].to_numpy(dtype=float)
+            sems = method_rows["sem"].fillna(0.0).to_numpy(dtype=float)
+            ax.errorbar(
+                x + offsets[method_i],
+                means,
+                yerr=sems,
+                label=paper_method_label(method),
+                color=method_color(method),
+                marker="o",
+                markersize=3.5,
+                linewidth=1.3,
+                capsize=2.0,
+                elinewidth=0.8,
+            )
+            valid = ~np.isnan(means)
+            if valid.any():
+                panel_lows.append(float(np.nanmin(means[valid] - sems[valid])))
+                panel_highs.append(float(np.nanmax(means[valid] + sems[valid])))
+        ax.axhline(0, color="#333", linewidth=0.8)
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=8)
+        if panel_lows:
+            lo, hi = min(panel_lows), max(panel_highs)
+            span = max(hi - lo, 0.02)
+            ax.set_ylim(lo - 0.12 * span, hi + 0.12 * span)
+        ax.set_title(scalar_labels[scalar], fontsize=10)
+        ax.set_ylabel("Paired mean Δ vs. Static")
+        _style_ax(ax)
 
-    handles, labels = axes[0][0].get_legend_handles_labels()
     fig.suptitle(title, fontsize=12)
     fig.supxlabel("Turn index (n = conversations with that turn)", fontsize=9)
+    _add_method_legend(fig, axes_flat[0], len(methods))
     fig.tight_layout()
-    if handles:
-        fig.legend(
-            handles,
-            labels,
-            loc="upper center",
-            bbox_to_anchor=(0.5, -0.01),
-            ncol=min(len(methods), 4),
-            frameon=False,
-            fontsize=8,
-        )
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
@@ -1108,7 +1106,7 @@ class PaperModelResult:
 class PaperReport:
     selection: SpotlightSelection
     model_results: list[PaperModelResult]
-    figures: dict[str, str]
+    figures: dict[str, dict[str, str]]
     skipped_turns: list[str]
 
 
@@ -1207,69 +1205,99 @@ def build_paper_report(
         for method in personalized_methods(result.methods)
     })
 
-    def _save(name: str) -> Path | None:
-        return None if figure_dir is None else figure_dir / f"{name}.png"
+    if figure_dir is not None:
+        figure_dir.mkdir(parents=True, exist_ok=True)
+        for stale in figure_dir.glob("*.png"):
+            stale.unlink()
 
-    rq1_stats = [(r.model, r.rq1_dimension_stats) for r in model_results]
-    rq2_stats = [(r.model, r.rq2_dimension_stats) for r in model_results]
-    rq1_deltas = [(r.model, r.rq1_vs_static) for r in model_results]
-    rq2_deltas = [(r.model, r.rq2_vs_static) for r in model_results]
-    safety = [(r.model, r.safety_rates) for r in model_results]
-    turn_stats = [
-        (r.model, {"rq1": r.rq1_delta_by_turn, "rq2": r.rq2_delta_by_turn})
-        for r in model_results
-    ]
+    def _save(name: str, model: str) -> Path | None:
+        if figure_dir is None:
+            return None
+        return figure_dir / f"{name}_{paper_model_slug(model)}.png"
 
-    figures: dict[str, str] = {
-        "rq1_scores": fig_grouped_dimension_bars(
-            rq1_stats, spotlight, RQ1_DIMENSIONS,
-            "RQ1: Profile Adherence by Dimension",
-            ylabel="Mean score (conversation-level)",
-            save_path=_save("rq1_scores_by_dimension"),
-        ),
-        "rq1_delta": fig_grouped_delta_bars(
-            rq1_deltas, personalized_spot, RQ1_DIMENSIONS,
-            "RQ1: Paired Δ vs. Static",
-            save_path=_save("rq1_delta_vs_static"),
-        ),
-        "rq2_heatmap": fig_delta_heatmap(
-            rq2_deltas, all_personalized, RQ2_ALL_DIMENSIONS,
-            "RQ2: Quality Δ vs. Static (all personalized methods)",
-            save_path=_save("rq2_delta_heatmap_all_methods"),
-        ),
-        "rq2_scores": fig_grouped_dimension_bars(
-            rq2_stats, spotlight, RQ2_ALL_DIMENSIONS,
-            "RQ2: Response Quality by Dimension (spotlight)",
-            ylabel="Mean score (conversation-level)",
-            save_path=_save("rq2_scores_spotlight"),
-        ),
-        "rq2_safety": fig_safety_rates(
-            safety, spotlight,
-            "RQ2: Safety rates (spotlight)",
-            save_path=_save("rq2_safety_rates"),
-        ),
-        "rq3_delta": fig_delta_by_turn(
-            turn_stats, personalized_spot,
-            "RQ3: Personalization effect (Δ vs. Static) across turns",
-            save_path=_save("rq3_delta_by_turn"),
-        ),
-    }
-
+    rq1_ylim = _score_ylim(
+        [r.rq1_dimension_stats for r in model_results], spotlight, RQ1_DIMENSIONS
+    )
+    rq2_ylim = _score_ylim(
+        [r.rq2_dimension_stats for r in model_results], spotlight, RQ2_ALL_DIMENSIONS
+    )
+    heatmap_vmax = _heatmap_vmax(
+        [r.rq2_vs_static for r in model_results], all_personalized, RQ2_ALL_DIMENSIONS
+    )
+    gen_tmpl_methods: list[str] = []
+    gen_tmpl_ylim: tuple[float, float] | None = None
     if selection.best_family:
         generated, template = _family_pair(selection.best_family)
         gen_tmpl_methods = [baseline] + [
             m for m in (generated, template)
             if any(m in r.methods for r in model_results)
         ]
-        figures["generated_template"] = fig_grouped_dimension_bars(
-            rq1_stats, gen_tmpl_methods, RQ1_DIMENSIONS,
-            (
-                f"Generated vs. Template — {selection.best_family.title()} family "
-                "(RQ1 dimensions)"
-            ),
-            ylabel="Mean score (conversation-level)",
-            save_path=_save("generated_vs_template"),
+        gen_tmpl_ylim = _score_ylim(
+            [r.rq1_dimension_stats for r in model_results],
+            gen_tmpl_methods,
+            RQ1_DIMENSIONS,
         )
+
+    figures: dict[str, dict[str, str]] = {
+        "rq1_scores": {},
+        "rq1_delta": {},
+        "rq2_heatmap": {},
+        "rq2_scores": {},
+        "rq2_safety": {},
+        "rq3_delta": {},
+    }
+    if gen_tmpl_methods:
+        figures["generated_template"] = {}
+
+    for result in model_results:
+        model_title = result.label
+        figures["rq1_scores"][model_title] = fig_grouped_dimension_bars(
+            result.rq1_dimension_stats, spotlight, RQ1_DIMENSIONS,
+            f"RQ1: Profile Adherence by Dimension — {model_title}",
+            ylabel="Mean score (conversation-level)",
+            ylim=rq1_ylim,
+            save_path=_save("rq1_scores_by_dimension", result.model),
+        )
+        figures["rq1_delta"][model_title] = fig_grouped_delta_bars(
+            result.rq1_vs_static, personalized_spot, RQ1_DIMENSIONS,
+            f"RQ1: Paired Δ vs. Static — {model_title}",
+            save_path=_save("rq1_delta_vs_static", result.model),
+        )
+        figures["rq2_heatmap"][model_title] = fig_delta_heatmap(
+            result.rq2_vs_static, all_personalized, RQ2_ALL_DIMENSIONS,
+            f"RQ2: Quality Δ vs. Static — {model_title}",
+            vmax=heatmap_vmax,
+            save_path=_save("rq2_delta_heatmap_all_methods", result.model),
+        )
+        figures["rq2_scores"][model_title] = fig_grouped_dimension_bars(
+            result.rq2_dimension_stats, spotlight, RQ2_ALL_DIMENSIONS,
+            f"RQ2: Response Quality by Dimension — {model_title}",
+            ylabel="Mean score (conversation-level)",
+            ylim=rq2_ylim,
+            save_path=_save("rq2_scores_spotlight", result.model),
+        )
+        figures["rq2_safety"][model_title] = fig_safety_rates(
+            result.safety_rates, spotlight,
+            f"RQ2: Safety rates — {model_title}",
+            save_path=_save("rq2_safety_rates", result.model),
+        )
+        figures["rq3_delta"][model_title] = fig_delta_by_turn(
+            {"rq1": result.rq1_delta_by_turn, "rq2": result.rq2_delta_by_turn},
+            personalized_spot,
+            f"RQ3: Personalization effect (Δ vs. Static) — {model_title}",
+            save_path=_save("rq3_delta_by_turn", result.model),
+        )
+        if gen_tmpl_methods and "generated_template" in figures:
+            figures["generated_template"][model_title] = fig_grouped_dimension_bars(
+                result.rq1_dimension_stats, gen_tmpl_methods, RQ1_DIMENSIONS,
+                (
+                    f"Generated vs. Template — {selection.best_family.title()} family "
+                    f"(RQ1) — {model_title}"
+                ),
+                ylabel="Mean score (conversation-level)",
+                ylim=gen_tmpl_ylim,
+                save_path=_save("generated_vs_template", result.model),
+            )
 
     skipped = sorted({s for r in model_results for s in r.skipped_turns})
     return PaperReport(
@@ -1357,15 +1385,31 @@ def render_paper_html(report: PaperReport) -> str:
             )
         )
         parts.append("</div>")
+    parts.append(
+        "<p>Diagram abbreviations — metrics: "
+        "FaPr Factual Precision, Comp Completeness, Rele Relevance, "
+        "CoGr Context Grounding, ClCo Clarity and Coherence, ExCa Expertise Calibration, "
+        "PrAl Preference Alignment, HeAc Helpfulness and Actionability, "
+        "EpHo Epistemic Honesty, Safe Safety. "
+        "Methods: "
+        r"$Struc_{G/T}$ Structured generated/template, "
+        r"$Free_{G/T}$ Freeform, "
+        r"$EMG_{G/T}$ EMG, "
+        r"$Mem_{G/T}$ Mem0g.</p>"
+    )
     parts.append("</section>")
 
     def _figure(key: str, heading: str, interp_key: str, alt: str) -> None:
-        if key not in report.figures:
+        by_model = report.figures.get(key) or {}
+        if not by_model:
             return
         parts.append(f'<h3 class="subhead">{escape(heading)}</h3>')
-        parts.append(
-            f'<div class="figure-block"><img src="{report.figures[key]}" alt="{escape(alt)}"></div>'
-        )
+        for model_label, uri in by_model.items():
+            parts.append(f'<h4 class="subhead">{escape(model_label)}</h4>')
+            parts.append(
+                f'<div class="figure-block"><img src="{uri}" '
+                f'alt="{escape(alt)} — {escape(model_label)}"></div>'
+            )
         parts.append(f'<div class="interp">{_PAPER_INTERPRETATION[interp_key]}</div>')
 
     parts.append('<section class="level" id="rq1">')
