@@ -83,6 +83,8 @@ logger = logging.getLogger(__name__)
 PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
 # Main RQ3 window: turns 1..N from conversations with at least N evaluated turns.
 RQ3_WINDOW_TURNS = 8
+# Per-dimension RQ3 spotlight tables: RQ1 profile dims, then RQ2 quality + safety.
+RQ3_TABLE_DIMENSIONS: list[str] = [*RQ1_DIMENSIONS, *RQ2_ALL_DIMENSIONS]
 # Designed for a full-width paper row: ~2.2 in per panel so 9–11 pt type stays
 # legible when the combined figure is included at ~7 in wide.
 _LENGTH_PANEL_WIDTH_IN = 2.2
@@ -329,6 +331,12 @@ _PAPER_INTERPRETATION = {
         "The following tables show all nine system prompts, one generation model each. "
         "Bold is the highest mean within that table’s model on that turn (RQ1 and RQ2 "
         "separately), with ties all bolded."
+    ),
+    "rq3_dimension_tables": (
+        f"Same spotlight methods, generation-model grouping, and {RQ3_WINDOW_TURNS}-turn "
+        "window as the scalar table above. Each table is one rubric dimension "
+        "(absolute conversation-pooled mean ± SEM; not Δ vs. Static). "
+        "Bold is the highest mean within that model on that turn; ties are all bolded."
     ),
     "rq3_unbalanced": (
         "Secondary check on the original unbalanced cohort: every conversation contributes "
@@ -1605,6 +1613,7 @@ class PaperModelResult:
     rq2_early_late: pd.DataFrame
     rq1_early_late_unbalanced: pd.DataFrame
     rq2_early_late_unbalanced: pd.DataFrame
+    dimension_score_by_turn: dict[str, pd.DataFrame] = field(default_factory=dict)
     rq1_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
     rq2_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
     n_conversations_by_length: dict[int, int] = field(default_factory=dict)
@@ -1683,6 +1692,13 @@ def _process_model(
     rq2_score_unbalanced, _ = compute_scalar_by_turn(
         cohort, methods, RQ2_QUALITY_DIMENSIONS, min_conversations=min_conversations
     )
+    dimension_score_by_turn = {
+        dim: compute_scalar_by_turn(
+            cohort, methods, [dim],
+            min_conversations=min_conversations, **window_kw,
+        )[0]
+        for dim in RQ3_TABLE_DIMENSIONS
+    }
     length_cohorts = split_cohort_by_length(cohort)
     n_conversations_by_length = {
         length: len({rec.conversation_id for rec in recs})
@@ -1718,6 +1734,7 @@ def _process_model(
         rq2_score_by_turn=rq2_score_by_turn,
         rq1_score_by_turn_unbalanced=rq1_score_unbalanced,
         rq2_score_by_turn_unbalanced=rq2_score_unbalanced,
+        dimension_score_by_turn=dimension_score_by_turn,
         rq1_early_late=compute_early_late_scalar_deltas(rq1_delta_by_turn),
         rq2_early_late=compute_early_late_scalar_deltas(rq2_delta_by_turn),
         rq1_early_late_unbalanced=compute_early_late_scalar_deltas(rq1_delta_unbalanced),
@@ -2041,8 +2058,13 @@ def _union_turn_ids(frames: list[pd.DataFrame]) -> list[str]:
     return sorted(ordered, key=_turn_id_sort_key)
 
 
-def _rq3_scalar_frame(result: PaperModelResult, scalar: str) -> pd.DataFrame:
-    return result.rq1_score_by_turn if scalar == "RQ1" else result.rq2_score_by_turn
+def _rq3_score_frame(result: PaperModelResult, key: str) -> pd.DataFrame:
+    """Return a by-turn mean±SEM frame for an RQ scalar key or a rubric dimension."""
+    if key == "RQ1":
+        return result.rq1_score_by_turn
+    if key == "RQ2":
+        return result.rq2_score_by_turn
+    return result.dimension_score_by_turn.get(key, pd.DataFrame())
 
 
 def _rq3_model_cells(
@@ -2074,21 +2096,24 @@ def _rq3_column_prefix(result: PaperModelResult, method: str) -> str:
 def build_rq3_spotlight_score_table(
     results: list[PaperModelResult],
     methods: list[str],
+    *,
+    blocks: tuple[tuple[str, str, str], ...] = _RQ3_SCORE_TABLE_BLOCKS,
+    id_column: str = "scalar",
 ) -> pd.DataFrame:
-    """Wide side-by-side table of spotlight RQ1/RQ2 means ± SEM by turn.
+    """Wide side-by-side table of spotlight means ± SEM by turn.
 
     Bold flags are within-model, within-block maxima on the raw mean (ties all True).
     """
     if not methods or not results:
         return pd.DataFrame()
     rows: list[dict[str, Any]] = []
-    for scalar, _heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
-        turn_ids = _union_turn_ids([_rq3_scalar_frame(r, scalar) for r in results])
+    for key, _heading, _attr in blocks:
+        turn_ids = _union_turn_ids([_rq3_score_frame(r, key) for r in results])
         for tid in turn_ids:
-            row: dict[str, Any] = {"scalar": scalar, "turn_id": tid, "n": pd.NA}
+            row: dict[str, Any] = {id_column: key, "turn_id": tid, "n": pd.NA}
             for result in results:
                 n_val, looked_list, bold_mask = _rq3_model_cells(
-                    _rq3_scalar_frame(result, scalar), tid, methods
+                    _rq3_score_frame(result, key), tid, methods
                 )
                 if n_val is not None and pd.isna(row["n"]):
                     row["n"] = n_val
@@ -2108,7 +2133,7 @@ def build_rq3_spotlight_score_table(
             rows.append(row)
     if not rows:
         return pd.DataFrame()
-    columns = ["scalar", "turn_id", "n"]
+    columns = [id_column, "turn_id", "n"]
     for result in results:
         for method in methods:
             prefix = _rq3_column_prefix(result, method)
@@ -2129,8 +2154,12 @@ def _rq3_cmidrules(n_methods: int, n_models: int) -> str:
 def render_rq3_spotlight_scores_latex(
     results: list[PaperModelResult],
     methods: list[str],
+    *,
+    blocks: tuple[tuple[str, str, str], ...] = _RQ3_SCORE_TABLE_BLOCKS,
+    caption: str | None = None,
+    label: str = "tab:rq3-scores-by-turn",
 ) -> str:
-    """One booktabs table: models side-by-side, RQ1 then RQ2, within-model best bolded."""
+    """One booktabs table: models side-by-side, within-model best bolded."""
     if not methods or not results:
         return ""
     n_methods = len(methods)
@@ -2138,13 +2167,14 @@ def render_rq3_spotlight_scores_latex(
     n_cols = 1 + n_methods * n_models
     colspec = "l" + "c" * (n_cols - 1)
     model_names = ", ".join(_latex_escape_text(r.label) for r in results)
-    caption = (
-        "RQ3 scalar means $\\pm$ SEM by turn. Columns are grouped by generation model "
-        f"({model_names}). Bold marks the highest conversation-pooled mean within that "
-        "model on that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is "
-        "available-case among conversations with at least "
-        f"{RQ3_WINDOW_TURNS} evaluated turns; only turns 1–{RQ3_WINDOW_TURNS} are shown."
-    )
+    if caption is None:
+        caption = (
+            "RQ3 scalar means $\\pm$ SEM by turn. Columns are grouped by generation model "
+            f"({model_names}). Bold marks the highest conversation-pooled mean within that "
+            "model on that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is "
+            "available-case among conversations with at least "
+            f"{RQ3_WINDOW_TURNS} evaluated turns; only turns 1–{RQ3_WINDOW_TURNS} are shown."
+        )
     group_headers = [" "] + [
         rf"\multicolumn{{{n_methods}}}{{c}}{{{_latex_escape_text(paper_model_group_label(r.label))}}}"
         for r in results
@@ -2159,25 +2189,30 @@ def render_rq3_spotlight_scores_latex(
         r"\footnotesize",
         r"\setlength{\tabcolsep}{4pt}",
         r"\caption{" + caption + "}",
-        r"\label{tab:rq3-scores-by-turn}",
+        r"\label{" + label + "}",
         r"\begin{tabular}{" + colspec + "}",
         r"\toprule",
         " & ".join(group_headers) + r" \\",
         _rq3_cmidrules(n_methods, n_models),
         " & ".join(method_headers) + r" \\",
     ]
-    for scalar, heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
-        turn_ids = _union_turn_ids([_rq3_scalar_frame(r, scalar) for r in results])
+    wrote_body = False
+    for key, heading, _attr in blocks:
+        turn_ids = _union_turn_ids([_rq3_score_frame(r, key) for r in results])
         if not turn_ids:
             continue
+        wrote_body = True
         lines.append(r"\midrule")
-        lines.append(rf"\multicolumn{{{n_cols}}}{{l}}{{\textit{{{heading}}}}} \\")
+        if heading:
+            lines.append(
+                rf"\multicolumn{{{n_cols}}}{{l}}{{\textit{{{_latex_escape_text(heading)}}}}} \\"
+            )
         for tid in turn_ids:
             n_val: int | None = None
             cells: list[str] = []
             for result in results:
                 found_n, looked_list, bold_mask = _rq3_model_cells(
-                    _rq3_scalar_frame(result, scalar), tid, methods
+                    _rq3_score_frame(result, key), tid, methods
                 )
                 if n_val is None and found_n is not None:
                     n_val = found_n
@@ -2189,6 +2224,8 @@ def render_rq3_spotlight_scores_latex(
                     cells.append(_format_mean_pm_sem(mean, sem, latex=True, bold=bold))
             turn_cell = f"{tid} (n={n_val})" if n_val is not None else str(tid)
             lines.append(" & ".join([turn_cell, *cells]) + r" \\")
+    if not wrote_body:
+        return ""
     lines.extend([
         r"\bottomrule",
         r"\end{tabular}",
@@ -2201,16 +2238,19 @@ def render_rq3_spotlight_scores_latex(
 def render_rq3_spotlight_scores_html(
     results: list[PaperModelResult],
     methods: list[str],
+    *,
+    blocks: tuple[tuple[str, str, str], ...] = _RQ3_SCORE_TABLE_BLOCKS,
+    heading: str = "RQ3 scores by turn",
 ) -> str:
-    """HTML twin of the combined side-by-side RQ3 spotlight table."""
+    """HTML twin of a side-by-side RQ3 spotlight table."""
     if not methods or not results:
         return ""
-    if all(_rq3_scalar_frame(r, s).empty for r in results for s, _h, _a in _RQ3_SCORE_TABLE_BLOCKS):
+    if all(_rq3_score_frame(r, key).empty for r in results for key, _h, _a in blocks):
         return ""
     n_methods = len(methods)
     n_cols = 1 + n_methods * len(results)
     parts: list[str] = [
-        '<h3 class="subhead">RQ3 scores by turn</h3>',
+        f'<h3 class="subhead">{escape(heading)}</h3>',
         '<div class="table-scroll">',
         '<table class="data-table">',
         "<thead>",
@@ -2226,20 +2266,21 @@ def render_rq3_spotlight_scores_html(
         for method in methods:
             parts.append(f"<th>{paper_method_html_label(method)}</th>")
     parts.append("</tr></thead><tbody>")
-    for scalar, heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
-        turn_ids = _union_turn_ids([_rq3_scalar_frame(r, scalar) for r in results])
+    for key, block_heading, _attr in blocks:
+        turn_ids = _union_turn_ids([_rq3_score_frame(r, key) for r in results])
         if not turn_ids:
             continue
-        parts.append(
-            f'<tr><th colspan="{n_cols}" style="text-align:left;position:static;">'
-            f"{escape(heading)}</th></tr>"
-        )
+        if block_heading:
+            parts.append(
+                f'<tr><th colspan="{n_cols}" style="text-align:left;position:static;">'
+                f"{escape(block_heading)}</th></tr>"
+            )
         for tid in turn_ids:
             n_val: int | None = None
             cell_html: list[str] = []
             for result in results:
                 found_n, looked_list, bold_mask = _rq3_model_cells(
-                    _rq3_scalar_frame(result, scalar), tid, methods
+                    _rq3_score_frame(result, key), tid, methods
                 )
                 if n_val is None and found_n is not None:
                     n_val = found_n
@@ -2261,6 +2302,22 @@ def render_rq3_spotlight_scores_html(
     return "\n".join(parts)
 
 
+def _rq3_dimension_blocks(dimension: str) -> tuple[tuple[str, str, str], ...]:
+    return ((dimension, "", dimension),)
+
+
+def _rq3_dimension_caption(dimension: str, results: list[PaperModelResult]) -> str:
+    model_names = ", ".join(_latex_escape_text(r.label) for r in results)
+    metric = _latex_escape_text(dimension_label(dimension))
+    return (
+        f"RQ3 {metric} means $\\pm$ SEM by turn. Columns are grouped by generation model "
+        f"({model_names}). Bold marks the highest conversation-pooled mean within that "
+        "model on that turn; ties are all bolded. $n$ is available-case among "
+        f"conversations with at least {RQ3_WINDOW_TURNS} evaluated turns; only turns "
+        f"1–{RQ3_WINDOW_TURNS} are shown."
+    )
+
+
 def _rq3_method_column(method: str) -> str:
     return paper_method_plain_abbrev(method)
 
@@ -2271,13 +2328,13 @@ def _rq3_turn_ids_and_n(
 ) -> tuple[list[str], list[int | None]]:
     """Shared turn order and cohort sizes (n is the conversation count, not scalar-specific)."""
     turn_ids = _union_turn_ids([
-        _rq3_scalar_frame(result, scalar) for scalar, _h, _a in _RQ3_SCORE_TABLE_BLOCKS
+        _rq3_score_frame(result, scalar) for scalar, _h, _a in _RQ3_SCORE_TABLE_BLOCKS
     ])
     n_by_turn: list[int | None] = []
     for tid in turn_ids:
         n_val: int | None = None
         for scalar, _h, _a in _RQ3_SCORE_TABLE_BLOCKS:
-            found_n, _, _ = _rq3_model_cells(_rq3_scalar_frame(result, scalar), tid, methods)
+            found_n, _, _ = _rq3_model_cells(_rq3_score_frame(result, scalar), tid, methods)
             if found_n is not None:
                 n_val = found_n
                 break
@@ -2301,7 +2358,7 @@ def build_rq3_single_model_score_table(
         bold_by_turn: list[list[bool]] = []
         for tid in turn_ids:
             _n, looked_list, bold_mask = _rq3_model_cells(
-                _rq3_scalar_frame(result, scalar), tid, methods
+                _rq3_score_frame(result, scalar), tid, methods
             )
             cells_by_turn.append(looked_list)
             bold_by_turn.append(bold_mask)
@@ -2382,7 +2439,7 @@ def render_rq3_single_model_scores_latex(
         " & ".join(n_headers) + r" \\",
     ]
     for scalar, heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
-        df = _rq3_scalar_frame(result, scalar)
+        df = _rq3_score_frame(result, scalar)
         if not _score_by_turn_ids(df):
             continue
         lines.append(r"\midrule")
@@ -2442,7 +2499,7 @@ def render_rq3_single_model_scores_html(
         parts.append(f"<th>{escape(str(n_val) if n_val is not None else '—')}</th>")
     parts.append("</tr></thead><tbody>")
     for scalar, block_heading, _attr in _RQ3_SCORE_TABLE_BLOCKS:
-        df = _rq3_scalar_frame(result, scalar)
+        df = _rq3_score_frame(result, scalar)
         if not _score_by_turn_ids(df):
             continue
         parts.append(
@@ -2520,6 +2577,15 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _save_table(result.rq2_score_by_turn, model_dir, "rq2_score_by_turn")
         _save_table(result.rq1_score_by_turn_unbalanced, model_dir, "rq1_score_by_turn_unbalanced")
         _save_table(result.rq2_score_by_turn_unbalanced, model_dir, "rq2_score_by_turn_unbalanced")
+        dim_frames = [
+            df.assign(dimension=dim)
+            for dim, df in result.dimension_score_by_turn.items()
+            if not df.empty
+        ]
+        if dim_frames:
+            stacked = pd.concat(dim_frames, ignore_index=True)
+            cols = ["dimension"] + [c for c in stacked.columns if c != "dimension"]
+            _save_table(stacked[cols], model_dir, "dimension_score_by_turn")
         _save_table(result.rq1_early_late, model_dir, "rq1_early_late_delta")
         _save_table(result.rq2_early_late, model_dir, "rq2_early_late_delta")
         _save_table(result.rq1_early_late_unbalanced, model_dir, "rq1_early_late_delta_unbalanced")
@@ -2545,6 +2611,33 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         out_dir / "rq3_spotlight_scores_by_turn.tex",
         render_rq3_spotlight_scores_latex(report.model_results, spotlight),
     )
+    dim_tex: list[str] = []
+    for dim in RQ3_TABLE_DIMENSIONS:
+        blocks = _rq3_dimension_blocks(dim)
+        dim_wide = build_rq3_spotlight_score_table(
+            report.model_results, spotlight, blocks=blocks, id_column="dimension",
+        )
+        if dim_wide.empty:
+            continue
+        _save_table(dim_wide, out_dir, f"rq3_spotlight_scores_by_turn_{dim}")
+        tex = render_rq3_spotlight_scores_latex(
+            report.model_results,
+            spotlight,
+            blocks=blocks,
+            caption=_rq3_dimension_caption(dim, report.model_results),
+            label=f"tab:rq3-scores-by-turn-{dim.replace('_', '-')}",
+        )
+        if not tex:
+            continue
+        _write_tex(out_dir / f"rq3_spotlight_scores_by_turn_{dim}.tex", tex)
+        dim_tex.append(f"% --- {dim} ({dimension_label(dim)}) ---")
+        dim_tex.append(tex.rstrip())
+        dim_tex.append("")
+    if dim_tex:
+        _write_tex(
+            out_dir / "rq3_spotlight_dimension_scores_by_turn.tex",
+            "\n".join(dim_tex).rstrip() + "\n",
+        )
     if all_method_tex:
         _write_tex(
             out_dir / "rq3_all_methods_scores_by_turn.tex",
@@ -2737,6 +2830,16 @@ def render_paper_html(report: PaperReport) -> str:
     html_table = render_rq3_spotlight_scores_html(report.model_results, spotlight)
     if html_table:
         parts.append(html_table)
+    parts.append('<div class="interp">' + _PAPER_INTERPRETATION["rq3_dimension_tables"] + "</div>")
+    for dim in RQ3_TABLE_DIMENSIONS:
+        dim_html = render_rq3_spotlight_scores_html(
+            report.model_results,
+            spotlight,
+            blocks=_rq3_dimension_blocks(dim),
+            heading=f"RQ3 {dimension_label(dim)} by turn",
+        )
+        if dim_html:
+            parts.append(dim_html)
     for result in report.model_results:
         all_methods = paper_candidate_methods(result.methods)
         all_html = render_rq3_single_model_scores_html(
