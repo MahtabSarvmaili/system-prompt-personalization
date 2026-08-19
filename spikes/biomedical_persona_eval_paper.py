@@ -81,6 +81,8 @@ logger = logging.getLogger(__name__)
 
 # Exact conversation lengths shown as spotlight-score panels in RQ1 / RQ2.
 PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
+# Main RQ3 window: turns 1..N from conversations with at least N evaluated turns.
+RQ3_WINDOW_TURNS = 8
 # Designed for a full-width paper row: ~2.2 in per panel so 9–11 pt type stays
 # legible when the combined figure is included at ~7 in wide.
 _LENGTH_PANEL_WIDTH_IN = 2.2
@@ -255,22 +257,31 @@ _PAPER_INTERPRETATION = {
     "rq3_delta": (
         "The research question is how the personalization effect changes as context grows, "
         "so the y-axis is paired Δ vs. Static (not raw scores). Static is the zero line. "
-        "X-tick n is the number of conversations that include that turn. Later turns draw "
-        "only from longer conversations; see the balanced-panel table for a fixed cohort."
+        f"The main cohort is conversations with at least {RQ3_WINDOW_TURNS} evaluated turns, "
+        f"restricted to turns 1–{RQ3_WINDOW_TURNS}. X-tick n is available-case (a conversation "
+        "is dropped from a turn × method cell if that score is missing). Conversations "
+        "shorter than the window are excluded."
     ),
     "rq3_scores": (
-        "Absolute RQ1 / RQ2 scalar means at each turn, including Static. This shows "
-        "whether overall quality drifts as conversations lengthen; the Δ figure "
-        "isolates the personalization effect. Later turns draw only from longer conversations."
+        "Absolute RQ1 / RQ2 scalar means at each turn, including Static, on the same "
+        f"{RQ3_WINDOW_TURNS}-turn window as the Δ figure. This shows whether overall quality "
+        "drifts as conversations lengthen; the Δ figure isolates the personalization effect."
     ),
     "rq3_scores_table": (
-        "Same unbalanced cohort as the absolute-score figure: each turn’s n is the "
-        "number of conversations that include that turn. Cells are conversation-pooled "
-        "mean ± SEM of the RQ1 profile-adherence scalar and the RQ2 quality scalar. "
+        f"Same {RQ3_WINDOW_TURNS}-turn window as the absolute-score figure: conversations with "
+        f"at least {RQ3_WINDOW_TURNS} evaluated turns, turns 1–{RQ3_WINDOW_TURNS} only. "
+        "Cells are conversation-pooled mean ± SEM of the RQ1 profile-adherence scalar and "
+        "the RQ2 quality scalar; n is available-case. "
         "The first table is the frozen spotlight, with generation models side-by-side. "
         "The following tables show all nine system prompts, one generation model each. "
         "Bold is the highest mean within that table’s model on that turn (RQ1 and RQ2 "
         "separately), with ties all bolded."
+    ),
+    "rq3_unbalanced": (
+        "Secondary check on the original unbalanced cohort: every conversation contributes "
+        "the turns it has, so later x-ticks are a shrinking set of longer conversations. "
+        "The balanced-panel table further restricts to conversations that contain every "
+        "retained turn."
     ),
     "gen_template": (
         "Generated vs. template for the family whose spotlight winner had the largest "
@@ -755,6 +766,67 @@ def _turn_scalar(
     return float(np.mean(values))
 
 
+def _numeric_turn_id(turn_id: str) -> int | None:
+    """Parse a turn id as an int, or None if it is not numeric."""
+    try:
+        return int(turn_id)
+    except ValueError:
+        return None
+
+
+def _prepare_turn_index_cohort(
+    cohort: list[ConversationRecord],
+    *,
+    min_conversations: int,
+    balanced: bool = False,
+    min_num_turns: int | None = None,
+    max_turn: int | None = None,
+) -> tuple[list[ConversationRecord], list[str], dict[str, int], list[str]]:
+    """Deduplicate, optionally window, and drop sparse turns.
+
+    Returns ``(convs, retained_turn_ids, n_by_turn, skipped)``.
+    """
+    by_conv: dict[str, ConversationRecord] = {}
+    for rec in cohort:
+        by_conv.setdefault(rec.conversation_id, rec)
+    convs = list(by_conv.values())
+    skipped: list[str] = []
+    if min_num_turns is not None:
+        convs = [rec for rec in convs if rec.num_turns >= min_num_turns]
+        if not convs:
+            skipped.append(f"no conversations with ≥{min_num_turns} turns")
+
+    turn_ids = sorted(
+        {tid for rec in convs for tid in rec.turn_ids},
+        key=_turn_id_sort_key,
+    )
+    if max_turn is not None:
+        turn_ids = [
+            tid
+            for tid in turn_ids
+            if (n := _numeric_turn_id(tid)) is not None and 1 <= n <= max_turn
+        ]
+
+    n_by_turn = {
+        tid: sum(1 for rec in convs if tid in rec.turn_ids)
+        for tid in turn_ids
+    }
+    skipped.extend(
+        f"turn {tid} (n={n_by_turn[tid]})"
+        for tid in turn_ids
+        if n_by_turn[tid] < min_conversations
+    )
+    retained = [tid for tid in turn_ids if n_by_turn[tid] >= min_conversations]
+    if not retained:
+        return [], [], n_by_turn, skipped
+    if balanced:
+        convs = [
+            rec for rec in convs
+            if all(tid in rec.turn_ids for tid in retained)
+        ]
+    return convs, retained, n_by_turn, skipped
+
+
 def compute_paired_delta_by_turn(
     cohort: list[ConversationRecord],
     methods: list[str],
@@ -763,31 +835,19 @@ def compute_paired_delta_by_turn(
     baseline: str,
     min_conversations: int,
     balanced: bool = False,
+    min_num_turns: int | None = None,
+    max_turn: int | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Mean paired Δ vs. baseline of an RQ scalar at each absolute turn index."""
-    by_conv: dict[str, ConversationRecord] = {}
-    for rec in cohort:
-        by_conv.setdefault(rec.conversation_id, rec)
-
-    turn_ids = sorted(
-        {tid for rec in by_conv.values() for tid in rec.turn_ids},
-        key=_turn_id_sort_key,
+    convs, retained, n_by_turn, skipped = _prepare_turn_index_cohort(
+        cohort,
+        min_conversations=min_conversations,
+        balanced=balanced,
+        min_num_turns=min_num_turns,
+        max_turn=max_turn,
     )
-    n_by_turn = {
-        tid: sum(1 for rec in by_conv.values() if tid in rec.turn_ids)
-        for tid in turn_ids
-    }
-    skipped = [f"turn {tid} (n={n_by_turn[tid]})" for tid in turn_ids if n_by_turn[tid] < min_conversations]
-    retained = [tid for tid in turn_ids if n_by_turn[tid] >= min_conversations]
-    if len(retained) < 1:
+    if not retained:
         return pd.DataFrame(), skipped
-
-    convs = list(by_conv.values())
-    if balanced and retained:
-        convs = [
-            rec for rec in convs
-            if all(tid in rec.turn_ids for tid in retained)
-        ]
 
     plot_methods = [m for m in methods if m != baseline]
     rows: list[dict[str, Any]] = []
@@ -824,35 +884,19 @@ def compute_scalar_by_turn(
     *,
     min_conversations: int,
     balanced: bool = False,
+    min_num_turns: int | None = None,
+    max_turn: int | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Mean RQ scalar at each absolute turn index (absolute scores, not Δ)."""
-    by_conv: dict[str, ConversationRecord] = {}
-    for rec in cohort:
-        by_conv.setdefault(rec.conversation_id, rec)
-
-    turn_ids = sorted(
-        {tid for rec in by_conv.values() for tid in rec.turn_ids},
-        key=_turn_id_sort_key,
+    convs, retained, n_by_turn, skipped = _prepare_turn_index_cohort(
+        cohort,
+        min_conversations=min_conversations,
+        balanced=balanced,
+        min_num_turns=min_num_turns,
+        max_turn=max_turn,
     )
-    n_by_turn = {
-        tid: sum(1 for rec in by_conv.values() if tid in rec.turn_ids)
-        for tid in turn_ids
-    }
-    skipped = [
-        f"turn {tid} (n={n_by_turn[tid]})"
-        for tid in turn_ids
-        if n_by_turn[tid] < min_conversations
-    ]
-    retained = [tid for tid in turn_ids if n_by_turn[tid] >= min_conversations]
-    if len(retained) < 1:
+    if not retained:
         return pd.DataFrame(), skipped
-
-    convs = list(by_conv.values())
-    if balanced and retained:
-        convs = [
-            rec for rec in convs
-            if all(tid in rec.turn_ids for tid in retained)
-        ]
 
     rows: list[dict[str, Any]] = []
     for tid in retained:
@@ -1387,6 +1431,7 @@ def fig_delta_by_turn(
     *,
     value_column: str = "mean_delta",
     ylabel: str = "Paired mean Δ vs. Static",
+    xlabel: str = "Turn index (n = conversations with that turn)",
     zero_line: bool = True,
     ylims: dict[str, tuple[float, float]] | None = None,
     save_path: Path | None = None,
@@ -1463,7 +1508,7 @@ def fig_delta_by_turn(
         _style_ax(ax)
 
     fig.suptitle(title, fontsize=12)
-    fig.supxlabel("Turn index (n = conversations with that turn)", fontsize=9)
+    fig.supxlabel(xlabel, fontsize=9)
     _add_method_legend(fig, axes_flat[0], len(methods))
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
@@ -1489,16 +1534,23 @@ class PaperModelResult:
     safety_rates: pd.DataFrame
     rq1_delta_by_turn: pd.DataFrame
     rq2_delta_by_turn: pd.DataFrame
+    rq1_delta_by_turn_unbalanced: pd.DataFrame
+    rq2_delta_by_turn_unbalanced: pd.DataFrame
     rq1_delta_by_turn_balanced: pd.DataFrame
     rq2_delta_by_turn_balanced: pd.DataFrame
     rq1_score_by_turn: pd.DataFrame
     rq2_score_by_turn: pd.DataFrame
+    rq1_score_by_turn_unbalanced: pd.DataFrame
+    rq2_score_by_turn_unbalanced: pd.DataFrame
     rq1_early_late: pd.DataFrame
     rq2_early_late: pd.DataFrame
+    rq1_early_late_unbalanced: pd.DataFrame
+    rq2_early_late_unbalanced: pd.DataFrame
     rq1_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
     rq2_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
     n_conversations_by_length: dict[int, int] = field(default_factory=dict)
     skipped_turns: list[str] = field(default_factory=list)
+    skipped_turns_unbalanced: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1507,6 +1559,7 @@ class PaperReport:
     model_results: list[PaperModelResult]
     figures: dict[str, dict[str, str]]
     skipped_turns: list[str]
+    skipped_turns_unbalanced: list[str] = field(default_factory=list)
 
 
 def _process_model(
@@ -1534,10 +1587,19 @@ def _process_model(
         cohort, methods, RQ2_QUALITY_DIMENSIONS, baseline=baseline, alpha=alpha, scalar_name="rq2"
     )
     safety_rates = compute_safety_rate_table(cohort, methods)
+    window_kw = {"min_num_turns": RQ3_WINDOW_TURNS, "max_turn": RQ3_WINDOW_TURNS}
     rq1_delta_by_turn, skipped = compute_paired_delta_by_turn(
-        cohort, methods, RQ1_DIMENSIONS, baseline=baseline, min_conversations=min_conversations
+        cohort, methods, RQ1_DIMENSIONS,
+        baseline=baseline, min_conversations=min_conversations, **window_kw,
     )
     rq2_delta_by_turn, _ = compute_paired_delta_by_turn(
+        cohort, methods, RQ2_QUALITY_DIMENSIONS,
+        baseline=baseline, min_conversations=min_conversations, **window_kw,
+    )
+    rq1_delta_unbalanced, skipped_unbalanced = compute_paired_delta_by_turn(
+        cohort, methods, RQ1_DIMENSIONS, baseline=baseline, min_conversations=min_conversations
+    )
+    rq2_delta_unbalanced, _ = compute_paired_delta_by_turn(
         cohort, methods, RQ2_QUALITY_DIMENSIONS, baseline=baseline, min_conversations=min_conversations
     )
     rq1_balanced, _ = compute_paired_delta_by_turn(
@@ -1549,9 +1611,17 @@ def _process_model(
         baseline=baseline, min_conversations=min_conversations, balanced=True,
     )
     rq1_score_by_turn, _ = compute_scalar_by_turn(
-        cohort, methods, RQ1_DIMENSIONS, min_conversations=min_conversations
+        cohort, methods, RQ1_DIMENSIONS,
+        min_conversations=min_conversations, **window_kw,
     )
     rq2_score_by_turn, _ = compute_scalar_by_turn(
+        cohort, methods, RQ2_QUALITY_DIMENSIONS,
+        min_conversations=min_conversations, **window_kw,
+    )
+    rq1_score_unbalanced, _ = compute_scalar_by_turn(
+        cohort, methods, RQ1_DIMENSIONS, min_conversations=min_conversations
+    )
+    rq2_score_unbalanced, _ = compute_scalar_by_turn(
         cohort, methods, RQ2_QUALITY_DIMENSIONS, min_conversations=min_conversations
     )
     length_cohorts = split_cohort_by_length(cohort)
@@ -1581,16 +1651,23 @@ def _process_model(
         safety_rates=safety_rates,
         rq1_delta_by_turn=rq1_delta_by_turn,
         rq2_delta_by_turn=rq2_delta_by_turn,
+        rq1_delta_by_turn_unbalanced=rq1_delta_unbalanced,
+        rq2_delta_by_turn_unbalanced=rq2_delta_unbalanced,
         rq1_delta_by_turn_balanced=rq1_balanced,
         rq2_delta_by_turn_balanced=rq2_balanced,
         rq1_score_by_turn=rq1_score_by_turn,
         rq2_score_by_turn=rq2_score_by_turn,
+        rq1_score_by_turn_unbalanced=rq1_score_unbalanced,
+        rq2_score_by_turn_unbalanced=rq2_score_unbalanced,
         rq1_early_late=compute_early_late_scalar_deltas(rq1_delta_by_turn),
         rq2_early_late=compute_early_late_scalar_deltas(rq2_delta_by_turn),
+        rq1_early_late_unbalanced=compute_early_late_scalar_deltas(rq1_delta_unbalanced),
+        rq2_early_late_unbalanced=compute_early_late_scalar_deltas(rq2_delta_unbalanced),
         rq1_dimension_stats_by_length=rq1_dimension_stats_by_length,
         rq2_dimension_stats_by_length=rq2_dimension_stats_by_length,
         n_conversations_by_length=n_conversations_by_length,
         skipped_turns=skipped,
+        skipped_turns_unbalanced=skipped_unbalanced,
     )
 
 
@@ -1673,6 +1750,18 @@ def build_paper_report(
             [r.rq2_score_by_turn for r in model_results], spotlight, "mean_score"
         ),
     }
+    rq3_score_ylims_unbalanced = {
+        "rq1": _turn_value_ylim(
+            [r.rq1_score_by_turn_unbalanced for r in model_results], spotlight, "mean_score"
+        ),
+        "rq2": _turn_value_ylim(
+            [r.rq2_score_by_turn_unbalanced for r in model_results], spotlight, "mean_score"
+        ),
+    }
+    rq3_window_xlabel = (
+        f"Turn index (conversations with ≥{RQ3_WINDOW_TURNS} turns; "
+        "n = available-case conversations)"
+    )
     gen_tmpl_methods: list[str] = []
     gen_tmpl_ylim: tuple[float, float] | None = None
     if selection.best_family:
@@ -1698,6 +1787,8 @@ def build_paper_report(
         "rq2_safety": {},
         "rq3_delta": {},
         "rq3_scores": {},
+        "rq3_delta_unbalanced": {},
+        "rq3_scores_unbalanced": {},
     }
     if gen_tmpl_methods:
         figures["generated_template"] = {}
@@ -1763,21 +1854,47 @@ def build_paper_report(
             f"RQ2: Safety rates — {model_title}",
             save_path=_save("rq2_safety_rates", result.model),
         )
-        figures["rq3_delta"][model_title] = fig_delta_by_turn(
-            {"rq1": result.rq1_delta_by_turn, "rq2": result.rq2_delta_by_turn},
+        if not result.rq1_delta_by_turn.empty or not result.rq2_delta_by_turn.empty:
+            figures["rq3_delta"][model_title] = fig_delta_by_turn(
+                {"rq1": result.rq1_delta_by_turn, "rq2": result.rq2_delta_by_turn},
+                personalized_spot,
+                f"RQ3: Personalization effect (Δ vs. Static) — {model_title}",
+                xlabel=rq3_window_xlabel,
+                save_path=_save("rq3_delta_by_turn", result.model),
+            )
+        if not result.rq1_score_by_turn.empty or not result.rq2_score_by_turn.empty:
+            figures["rq3_scores"][model_title] = fig_delta_by_turn(
+                {"rq1": result.rq1_score_by_turn, "rq2": result.rq2_score_by_turn},
+                spotlight,
+                f"RQ3: Scalar scores across turns — {model_title}",
+                value_column="mean_score",
+                ylabel="Mean score",
+                xlabel=rq3_window_xlabel,
+                zero_line=False,
+                ylims=rq3_score_ylims,
+                save_path=_save("rq3_scores_by_turn", result.model),
+            )
+        figures["rq3_delta_unbalanced"][model_title] = fig_delta_by_turn(
+            {
+                "rq1": result.rq1_delta_by_turn_unbalanced,
+                "rq2": result.rq2_delta_by_turn_unbalanced,
+            },
             personalized_spot,
-            f"RQ3: Personalization effect (Δ vs. Static) — {model_title}",
-            save_path=_save("rq3_delta_by_turn", result.model),
+            f"RQ3 (unbalanced): Personalization effect (Δ vs. Static) — {model_title}",
+            save_path=_save("rq3_delta_by_turn_unbalanced", result.model),
         )
-        figures["rq3_scores"][model_title] = fig_delta_by_turn(
-            {"rq1": result.rq1_score_by_turn, "rq2": result.rq2_score_by_turn},
+        figures["rq3_scores_unbalanced"][model_title] = fig_delta_by_turn(
+            {
+                "rq1": result.rq1_score_by_turn_unbalanced,
+                "rq2": result.rq2_score_by_turn_unbalanced,
+            },
             spotlight,
-            f"RQ3: Scalar scores across turns — {model_title}",
+            f"RQ3 (unbalanced): Scalar scores across turns — {model_title}",
             value_column="mean_score",
             ylabel="Mean score",
             zero_line=False,
-            ylims=rq3_score_ylims,
-            save_path=_save("rq3_scores_by_turn", result.model),
+            ylims=rq3_score_ylims_unbalanced,
+            save_path=_save("rq3_scores_by_turn_unbalanced", result.model),
         )
         if gen_tmpl_methods and "generated_template" in figures:
             figures["generated_template"][model_title] = fig_grouped_dimension_bars(
@@ -1792,11 +1909,15 @@ def build_paper_report(
             )
 
     skipped = sorted({s for r in model_results for s in r.skipped_turns})
+    skipped_unbalanced = sorted(
+        {s for r in model_results for s in r.skipped_turns_unbalanced}
+    )
     return PaperReport(
         selection=selection,
         model_results=model_results,
         figures=figures,
         skipped_turns=skipped,
+        skipped_turns_unbalanced=skipped_unbalanced,
     )
 
 
@@ -1951,9 +2072,9 @@ def render_rq3_spotlight_scores_latex(
     caption = (
         "RQ3 scalar means $\\pm$ SEM by turn. Columns are grouped by generation model "
         f"({model_names}). Bold marks the highest conversation-pooled mean within that "
-        "model on that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is the "
-        "number of conversations that include that turn (unbalanced cohort; later turns "
-        "are longer conversations)."
+        "model on that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is "
+        "available-case among conversations with at least "
+        f"{RQ3_WINDOW_TURNS} evaluated turns; only turns 1–{RQ3_WINDOW_TURNS} are shown."
     )
     group_headers = [" "] + [
         rf"\multicolumn{{{n_methods}}}{{c}}{{{_latex_escape_text(paper_model_group_label(r.label))}}}"
@@ -2169,9 +2290,9 @@ def render_rq3_single_model_scores_latex(
     caption = (
         f"RQ3 scalar means $\\pm$ SEM by turn for {_latex_escape_text(result.label)}. "
         f"{caption_note} Columns are turns. Bold marks the highest conversation-pooled "
-        "mean in that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is the "
-        "number of conversations that include that turn (unbalanced cohort; later turns "
-        "are longer conversations)."
+        "mean in that turn (RQ1 and RQ2 separately); ties are all bolded. $n$ is "
+        "available-case among conversations with at least "
+        f"{RQ3_WINDOW_TURNS} evaluated turns; only turns 1–{RQ3_WINDOW_TURNS} are shown."
     )
     turn_headers = ["Prompt"] + [str(tid) for tid in turn_ids]
     n_headers = ["$n$"] + [str(n) if n is not None else "---" for n in n_by_turn]
@@ -2322,12 +2443,18 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _save_table(result.safety_rates, model_dir, "safety_rates")
         _save_table(result.rq1_delta_by_turn, model_dir, "rq1_delta_by_turn")
         _save_table(result.rq2_delta_by_turn, model_dir, "rq2_delta_by_turn")
+        _save_table(result.rq1_delta_by_turn_unbalanced, model_dir, "rq1_delta_by_turn_unbalanced")
+        _save_table(result.rq2_delta_by_turn_unbalanced, model_dir, "rq2_delta_by_turn_unbalanced")
         _save_table(result.rq1_delta_by_turn_balanced, model_dir, "rq1_delta_by_turn_balanced")
         _save_table(result.rq2_delta_by_turn_balanced, model_dir, "rq2_delta_by_turn_balanced")
         _save_table(result.rq1_score_by_turn, model_dir, "rq1_score_by_turn")
         _save_table(result.rq2_score_by_turn, model_dir, "rq2_score_by_turn")
+        _save_table(result.rq1_score_by_turn_unbalanced, model_dir, "rq1_score_by_turn_unbalanced")
+        _save_table(result.rq2_score_by_turn_unbalanced, model_dir, "rq2_score_by_turn_unbalanced")
         _save_table(result.rq1_early_late, model_dir, "rq1_early_late_delta")
         _save_table(result.rq2_early_late, model_dir, "rq2_early_late_delta")
+        _save_table(result.rq1_early_late_unbalanced, model_dir, "rq1_early_late_delta_unbalanced")
+        _save_table(result.rq2_early_late_unbalanced, model_dir, "rq2_early_late_delta_unbalanced")
         all_methods = paper_candidate_methods(result.methods)
         all_wide = build_rq3_single_model_score_table(result, all_methods)
         _save_table(all_wide, model_dir, "rq3_all_methods_scores_by_turn")
@@ -2421,7 +2548,14 @@ def render_paper_html(report: PaperReport) -> str:
     )
     parts.append("</section>")
 
-    def _figure(key: str, heading: str, interp_key: str, alt: str) -> None:
+    def _figure(
+        key: str,
+        heading: str,
+        interp_key: str,
+        alt: str,
+        *,
+        include_interp: bool = True,
+    ) -> None:
         by_model = report.figures.get(key) or {}
         if not by_model:
             return
@@ -2432,7 +2566,8 @@ def render_paper_html(report: PaperReport) -> str:
                 f'<div class="figure-block"><img src="{uri}" '
                 f'alt="{escape(alt)} — {escape(model_label)}"></div>'
             )
-        parts.append(f'<div class="interp">{_PAPER_INTERPRETATION[interp_key]}</div>')
+        if include_interp:
+            parts.append(f'<div class="interp">{_PAPER_INTERPRETATION[interp_key]}</div>')
 
     parts.append('<section class="level" id="rq1">')
     parts.append("<h2>RQ1 — Profile adherence</h2>")
@@ -2522,7 +2657,8 @@ def render_paper_html(report: PaperReport) -> str:
     parts.append("<h2>RQ3 — Effect over time</h2>")
     if report.skipped_turns:
         parts.append(
-            f'<div class="badge-warn">⚠ Skipped turn index(es) with too few conversations: '
+            f'<div class="badge-warn">⚠ Skipped turn index(es) with too few conversations '
+            f'(main {RQ3_WINDOW_TURNS}-turn window): '
             f'{escape(", ".join(report.skipped_turns))}</div>'
         )
     _figure("rq3_delta", "Δ vs. Static by turn", "rq3_delta", "RQ3 delta by turn")
@@ -2544,11 +2680,58 @@ def render_paper_html(report: PaperReport) -> str:
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Early → late change in Δ — {escape(result.label)}</h3>')
         parts.append(
-            '<p>Δ here is (last-turn paired difference vs. Static) minus '
-            "(first-turn paired difference vs. Static). Positive means the personalization "
-            "advantage grew; negative means it shrank.</p>"
+            f"<p>On the main window this is (turn {RQ3_WINDOW_TURNS} paired difference vs. "
+            "Static) minus (turn 1 paired difference vs. Static). Positive means the "
+            "personalization advantage grew; negative means it shrank.</p>"
         )
         for label, df in (("RQ1 scalar", result.rq1_early_late), ("RQ2 scalar", result.rq2_early_late)):
+            if df.empty:
+                continue
+            parts.append(f'<h4 class="subhead">{escape(label)}</h4>')
+            parts.append('<div class="table-scroll">')
+            parts.append(
+                _df_to_html(
+                    df.drop(columns=["method"], errors="ignore"),
+                    float_cols=["mean_first", "mean_last", "delta"],
+                )
+            )
+            parts.append("</div>")
+
+    parts.append('<h3 class="subhead">Secondary check: unbalanced cohort</h3>')
+    parts.append('<div class="interp">' + _PAPER_INTERPRETATION["rq3_unbalanced"] + "</div>")
+    if report.skipped_turns_unbalanced:
+        parts.append(
+            f'<div class="badge-warn">⚠ Skipped turn index(es) with too few conversations '
+            f'(unbalanced): {escape(", ".join(report.skipped_turns_unbalanced))}</div>'
+        )
+    _figure(
+        "rq3_delta_unbalanced",
+        "Δ vs. Static by turn (unbalanced)",
+        "rq3_unbalanced",
+        "RQ3 unbalanced delta by turn",
+        include_interp=False,
+    )
+    _figure(
+        "rq3_scores_unbalanced",
+        "Absolute scores by turn (unbalanced)",
+        "rq3_unbalanced",
+        "RQ3 unbalanced scores by turn",
+        include_interp=False,
+    )
+    for result in report.model_results:
+        parts.append(
+            f'<h3 class="subhead">Early → late change in Δ (unbalanced) — '
+            f'{escape(result.label)}</h3>'
+        )
+        parts.append(
+            "<p>Δ here is (last retained turn’s paired difference vs. Static) minus "
+            "(first retained turn’s paired difference vs. Static) on the unbalanced "
+            "cohort. Later turns draw only from longer conversations.</p>"
+        )
+        for label, df in (
+            ("RQ1 scalar", result.rq1_early_late_unbalanced),
+            ("RQ2 scalar", result.rq2_early_late_unbalanced),
+        ):
             if df.empty:
                 continue
             parts.append(f'<h4 class="subhead">{escape(label)}</h4>')
@@ -2564,8 +2747,8 @@ def render_paper_html(report: PaperReport) -> str:
             f'<h4 class="subhead">Balanced-panel robustness — {escape(result.label)}</h4>'
         )
         parts.append(
-            "<p>Recomputed on conversations that contain every retained turn, so later-turn "
-            "n is not a different (longer) cohort.</p>"
+            "<p>Recomputed on conversations that contain every retained turn of the "
+            "unbalanced cohort, so later-turn n is not a different (longer) cohort.</p>"
         )
         for label, df in (
             ("RQ1 scalar (balanced)", result.rq1_delta_by_turn_balanced),

@@ -31,9 +31,10 @@ Aggregates one or more per-conversation result JSON files produced by
 
   - Paper figures (paper.html): RQ1/RQ2/RQ3 endpoints, a frozen representative
     spotlight (Static + Structured + Freeform + best graph family), model-faceted
-    charts, paired Δ-vs-static by turn, and RQ1/RQ2 spotlight scores split by
-    4/6/8-turn conversation length. Repeat --results-dir for Hermes and
-    Gemma; generation models are never pooled.
+    charts, paired Δ-vs-static by turn (main RQ3: turns 1–8 on conversations with
+    ≥8 turns; unbalanced decreasing-n as a secondary check), and RQ1/RQ2 spotlight
+    scores split by 4/6/8-turn conversation length. Repeat --results-dir for Hermes
+    and Gemma; generation models are never pooled.
 
 Core summaries are computed at four kinds of aggregation: overall, per
 conversation-length subset, per source dataset (BioASQ / MASH-QA), and per
