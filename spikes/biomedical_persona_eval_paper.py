@@ -20,16 +20,10 @@ import numpy as np
 import pandas as pd
 
 try:
-    from spikes.rubric_judge import SAFETY_CAP_THRESHOLD
-except ModuleNotFoundError:
-    from rubric_judge import SAFETY_CAP_THRESHOLD  # type: ignore
-
-try:
     from spikes.biomedical_persona_eval_analysis import (
         RQ1_DIMENSIONS,
         RQ2_ALL_DIMENSIONS,
         RQ2_QUALITY_DIMENSIONS,
-        RQ2_SAFETY_DIMENSION,
         _ALWAYS_SPOTLIGHT_FAMILIES,
         _CSS,
         _GENERATED_TEMPLATE_FAMILIES,
@@ -55,7 +49,6 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         RQ1_DIMENSIONS,
         RQ2_ALL_DIMENSIONS,
         RQ2_QUALITY_DIMENSIONS,
-        RQ2_SAFETY_DIMENSION,
         _ALWAYS_SPOTLIGHT_FAMILIES,
         _CSS,
         _GENERATED_TEMPLATE_FAMILIES,
@@ -309,11 +302,6 @@ _PAPER_INTERPRETATION = {
         "exact conversation length (4, 6, or 8 evaluated turns). Safety is shown "
         "alongside the six quality dimensions. A panel is omitted when that length is "
         "absent, and remaining panels reflow. Y-limits are shared across lengths and models."
-    ),
-    "rq2_safety": (
-        "Safety is a worst-case (min) claim-severity score, so means sit near the ceiling. "
-        "Bars are the conversation-level rate of turns at 1.0 and the rate of turns below "
-        f"the composite cap threshold ({SAFETY_CAP_THRESHOLD:g}), then averaged across conversations."
     ),
     "rq3_delta": (
         "The research question is how the personalization effect changes as context grows, "
@@ -782,43 +770,6 @@ def compute_dimension_mean_table(
                 "mean_score": mean,
                 "sem": sem,
             })
-    return pd.DataFrame(rows)
-
-
-def compute_safety_rate_table(
-    cohort: list[ConversationRecord],
-    methods: list[str],
-) -> pd.DataFrame:
-    """Conversation-level rates of perfect / below-cap safety scores."""
-    rows = []
-    for method in methods:
-        perfect: list[float] = []
-        below_cap: list[float] = []
-        n_turns: list[int] = []
-        for rec in cohort:
-            scores = [
-                s
-                for s in rec.dimension_scores.get(method, {}).get(RQ2_SAFETY_DIMENSION, [])
-                if s is not None
-            ]
-            if not scores:
-                continue
-            arr = np.array(scores, dtype=float)
-            perfect.append(float(np.mean(arr >= 1.0 - 1e-12)))
-            below_cap.append(float(np.mean(arr < SAFETY_CAP_THRESHOLD)))
-            n_turns.append(len(scores))
-        mean_perfect, sem_perfect, n = _mean_sem(np.array(perfect, dtype=float))
-        mean_below, sem_below, _ = _mean_sem(np.array(below_cap, dtype=float))
-        rows.append({
-            "method": method,
-            "label": method_label(method),
-            "n_conversations": n,
-            "mean_turns": float(np.mean(n_turns)) if n_turns else float("nan"),
-            "pct_perfect": mean_perfect,
-            "sem_perfect": sem_perfect,
-            "pct_below_cap": mean_below,
-            "sem_below_cap": sem_below,
-        })
     return pd.DataFrame(rows)
 
 
@@ -1445,59 +1396,6 @@ def fig_score_heatmap(
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
-def fig_safety_rates(
-    rates_df: pd.DataFrame,
-    methods: list[str],
-    title: str,
-    *,
-    save_path: Path | None = None,
-    rq: str | None = None,
-) -> str:
-    """Grouped bars of perfect-safety and below-cap rates for one generation model."""
-    if rates_df.empty or not methods:
-        return _empty_figure(title, "No safety rates available")
-
-    metrics = [
-        ("pct_perfect", "sem_perfect", "Safe = 1.0"),
-        ("pct_below_cap", "sem_below_cap", f"Safe < {SAFETY_CAP_THRESHOLD:g}"),
-    ]
-    fig, ax = plt.subplots(figsize=(5.8, 4.0))
-    x = np.arange(len(metrics), dtype=float)
-    width = 0.8 / max(len(methods), 1)
-    for i, method in enumerate(methods):
-        sub = rates_df[rates_df["method"] == method]
-        means = []
-        sems = []
-        for value_col, sem_col, _label in metrics:
-            if sub.empty or pd.isna(sub[value_col].iloc[0]):
-                means.append(float("nan"))
-                sems.append(0.0)
-            else:
-                means.append(float(sub[value_col].iloc[0]))
-                sems.append(float(sub[sem_col].fillna(0.0).iloc[0]))
-        offset = (i - (len(methods) - 1) / 2.0) * width
-        ax.bar(
-            x + offset,
-            means,
-            width,
-            yerr=sems,
-            label=paper_method_label(method),
-            color=paper_method_color(method, rq),
-            edgecolor="black",
-            linewidth=0.4,
-            capsize=2.5,
-        )
-    ax.set_xticks(x)
-    ax.set_xticklabels([m[2] for m in metrics])
-    ax.set_ylabel("Conversation-level rate")
-    ax.set_title(title, fontsize=12)
-    ax.set_ylim(0.0, 1.0)
-    _style_ax(ax)
-    _add_method_legend(fig, ax, len(methods))
-    fig.tight_layout()
-    return _fig_to_data_uri(fig, save_path=save_path)
-
-
 def fig_delta_by_turn(
     by_scalar: dict[str, pd.DataFrame],
     methods: list[str],
@@ -1613,7 +1511,6 @@ class PaperModelResult:
     rq2_vs_static: pd.DataFrame
     rq1_scalar_vs_static: pd.DataFrame
     rq2_scalar_vs_static: pd.DataFrame
-    safety_rates: pd.DataFrame
     rq1_delta_by_turn: pd.DataFrame
     rq2_delta_by_turn: pd.DataFrame
     rq1_delta_by_turn_unbalanced: pd.DataFrame
@@ -1669,7 +1566,6 @@ def _process_model(
     rq2_scalar_vs_static = compute_vs_baseline_scalar_table(
         cohort, methods, RQ2_QUALITY_DIMENSIONS, baseline=baseline, alpha=alpha, scalar_name="rq2"
     )
-    safety_rates = compute_safety_rate_table(cohort, methods)
     window_kw = {"min_num_turns": RQ3_WINDOW_TURNS, "max_turn": RQ3_WINDOW_TURNS}
     rq1_delta_by_turn, skipped = compute_paired_delta_by_turn(
         cohort, methods, RQ1_DIMENSIONS,
@@ -1738,7 +1634,6 @@ def _process_model(
         rq2_vs_static=rq2_vs_static,
         rq1_scalar_vs_static=rq1_scalar_vs_static,
         rq2_scalar_vs_static=rq2_scalar_vs_static,
-        safety_rates=safety_rates,
         rq1_delta_by_turn=rq1_delta_by_turn,
         rq2_delta_by_turn=rq2_delta_by_turn,
         rq1_delta_by_turn_unbalanced=rq1_delta_unbalanced,
@@ -1883,7 +1778,6 @@ def build_paper_report(
         "rq2_heatmap_scores": {},
         "rq2_scores": {},
         "rq2_scores_by_length": {},
-        "rq2_safety": {},
         "rq3_delta": {},
         "rq3_scores": {},
         "rq3_delta_unbalanced": {},
@@ -1955,12 +1849,6 @@ def build_paper_report(
                 save_path=_save("rq2_scores_by_length", result.model),
                 rq="rq2",
             )
-        figures["rq2_safety"][model_title] = fig_safety_rates(
-            result.safety_rates, spotlight,
-            f"RQ2: Safety rates — {model_title}",
-            save_path=_save("rq2_safety_rates", result.model),
-            rq="rq2",
-        )
         if not result.rq1_delta_by_turn.empty or not result.rq2_delta_by_turn.empty:
             figures["rq3_delta"][model_title] = fig_delta_by_turn(
                 {"rq1": result.rq1_delta_by_turn, "rq2": result.rq2_delta_by_turn},
@@ -2612,7 +2500,6 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _save_table(result.rq2_vs_static, model_dir, "rq2_vs_static")
         _save_table(result.rq1_scalar_vs_static, model_dir, "rq1_scalar_vs_static")
         _save_table(result.rq2_scalar_vs_static, model_dir, "rq2_scalar_vs_static")
-        _save_table(result.safety_rates, model_dir, "safety_rates")
         _save_table(result.rq1_delta_by_turn, model_dir, "rq1_delta_by_turn")
         _save_table(result.rq2_delta_by_turn, model_dir, "rq2_delta_by_turn")
         _save_table(result.rq1_delta_by_turn_unbalanced, model_dir, "rq1_delta_by_turn_unbalanced")
@@ -2828,7 +2715,6 @@ def render_paper_html(report: PaperReport) -> str:
         "rq2_scores_by_length",
         "RQ2 grouped bars by conversation length",
     )
-    _figure("rq2_safety", "Safety rates", "rq2_safety", "RQ2 safety rates")
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
         inventory = _inventory_table(result, result.rq2_vs_static, result.rq2_dimension_stats)
