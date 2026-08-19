@@ -1,8 +1,8 @@
 """Paper-oriented figures and tables for biomedical_persona_eval_analysis.py.
 
 Builds RQ-grouped endpoints, a frozen representative-method spotlight, model-faceted
-charts, and paired Δ-vs-static-by-turn plots. The exploratory HTML report still shows
-every method; this module is the camera-ready subset.
+charts, paired Δ-vs-static-by-turn plots, and length-split spotlight score panels.
+The exploratory HTML report still shows every method; this module is the camera-ready subset.
 """
 
 from __future__ import annotations
@@ -78,6 +78,14 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
     )
 
 logger = logging.getLogger(__name__)
+
+# Exact conversation lengths shown as spotlight-score panels in RQ1 / RQ2.
+PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
+# Designed for a full-width paper row: ~2.2 in per panel so 9–11 pt type stays
+# legible when the combined figure is included at ~7 in wide.
+_LENGTH_PANEL_WIDTH_IN = 2.2
+_LENGTH_PANEL_HEIGHT_IN = 2.55
+_LENGTH_YLABEL_IN = 0.55
 
 # Compact axis/legend labels for paper figures (tables keep the full names).
 PAPER_DIMENSION_ABBREV: dict[str, str] = {
@@ -207,6 +215,12 @@ _PAPER_INTERPRETATION = {
         "are ±1 SEM across conversations. Static is the baseline; the other series are "
         "the frozen spotlight methods. Each generation model is a separate figure; scores are never pooled."
     ),
+    "rq1_scores_by_length": (
+        "Same aggregation and frozen spotlight as the pooled RQ1 score figure, split by "
+        "exact conversation length (4, 6, or 8 evaluated turns). A panel is omitted when "
+        "that length is absent, and remaining panels reflow. Y-limits are shared across "
+        "lengths and generation models. Scores are never pooled across models."
+    ),
     "rq1_delta": (
         "Paired per-conversation mean difference from Static. Positive values favor "
         "personalization. Error bars are ±1 SEM of the paired differences. Stars mark "
@@ -226,6 +240,12 @@ _PAPER_INTERPRETATION = {
     "rq2_scores": (
         "Same aggregation as RQ1, restricted to the frozen spotlight. Safety is shown "
         "alongside the six quality dimensions but is not part of the RQ2 quality scalar."
+    ),
+    "rq2_scores_by_length": (
+        "Same aggregation and frozen spotlight as the pooled RQ2 score figure, split by "
+        "exact conversation length (4, 6, or 8 evaluated turns). Safety is shown "
+        "alongside the six quality dimensions. A panel is omitted when that length is "
+        "absent, and remaining panels reflow. Y-limits are shared across lengths and models."
     ),
     "rq2_safety": (
         "Safety is a worst-case (min) claim-severity score, so means sit near the ceiling. "
@@ -258,6 +278,37 @@ _PAPER_INTERPRETATION = {
         "as the main adherence figure."
     ),
 }
+
+
+def split_cohort_by_length(
+    cohort: list[ConversationRecord],
+    lengths: tuple[int, ...] = PAPER_SPOTLIGHT_LENGTHS,
+) -> dict[int, list[ConversationRecord]]:
+    """Group conversations by exact evaluated-turn count, keeping only *lengths*."""
+    by_length: dict[int, list[ConversationRecord]] = {}
+    for rec in cohort:
+        if rec.num_turns in lengths:
+            by_length.setdefault(rec.num_turns, []).append(rec)
+    return {length: by_length[length] for length in lengths if length in by_length}
+
+
+def length_panel_title(length: int, n_conversations: int) -> str:
+    """Subplot label for a conversation-length spotlight panel."""
+    return f"{length}-turn (n={n_conversations})"
+
+
+def concat_length_stats(stats_by_length: dict[int, pd.DataFrame]) -> pd.DataFrame:
+    """Stack per-length dimension-stat frames with a ``num_turns`` column."""
+    frames: list[pd.DataFrame] = []
+    for length, df in sorted(stats_by_length.items()):
+        if df.empty:
+            continue
+        copy = df.copy()
+        copy.insert(0, "num_turns", length)
+        frames.append(copy)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
 
 
 def paper_candidate_methods(methods: Iterable[str]) -> list[str]:
@@ -880,7 +931,13 @@ def _style_ax(ax: plt.Axes) -> None:
     ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.7)
 
 
-def _add_method_legend(fig: plt.Figure, ax: plt.Axes, n_methods: int) -> None:
+def _add_method_legend(
+    fig: plt.Figure,
+    ax: plt.Axes,
+    n_methods: int,
+    *,
+    fontsize: float = 9,
+) -> None:
     handles, labels = ax.get_legend_handles_labels()
     if not handles:
         return
@@ -891,7 +948,7 @@ def _add_method_legend(fig: plt.Figure, ax: plt.Axes, n_methods: int) -> None:
         bbox_to_anchor=(0.5, -0.02),
         ncol=min(n_methods, 4),
         frameon=False,
-        fontsize=9,
+        fontsize=fontsize,
     )
 
 
@@ -981,21 +1038,15 @@ def _turn_value_ylim(
     return lo - 0.12 * span, hi + 0.12 * span
 
 
-def fig_grouped_dimension_bars(
+def _plot_grouped_score_bars(
+    ax: plt.Axes,
     stats_df: pd.DataFrame,
     methods: list[str],
     dimensions: list[str],
-    title: str,
     *,
-    ylabel: str,
-    ylim: tuple[float, float] | None = None,
-    save_path: Path | None = None,
-) -> str:
-    """Grouped bars of per-dimension means for one generation model."""
-    if stats_df.empty or not methods or not dimensions:
-        return _empty_figure(title, "No scores available")
-
-    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    legend_labels: bool = True,
+) -> None:
+    """Draw grouped mean±SEM bars onto *ax* (no titles, limits, or legend)."""
     x = np.arange(len(dimensions), dtype=float)
     width = 0.8 / max(len(methods), 1)
     for i, method in enumerate(methods):
@@ -1017,7 +1068,7 @@ def fig_grouped_dimension_bars(
             means,
             width,
             yerr=sems,
-            label=paper_method_label(method),
+            label=paper_method_label(method) if legend_labels else None,
             color=method_color(method),
             edgecolor="black",
             linewidth=0.4,
@@ -1025,12 +1076,98 @@ def fig_grouped_dimension_bars(
         )
     ax.set_xticks(x)
     ax.set_xticklabels([paper_dimension_label(d) for d in dimensions])
+
+
+def _length_score_panels(
+    stats_by_length: dict[int, pd.DataFrame],
+    n_by_length: dict[int, int],
+) -> list[tuple[str, pd.DataFrame]]:
+    """Build subplot payloads for present 4/6/8-turn cohorts (reflow missing)."""
+    panels: list[tuple[str, pd.DataFrame]] = []
+    for length in PAPER_SPOTLIGHT_LENGTHS:
+        n = n_by_length.get(length, 0)
+        stats = stats_by_length.get(length)
+        if n < 1 or stats is None or stats.empty:
+            continue
+        panels.append((length_panel_title(length, n), stats))
+    return panels
+
+
+def fig_grouped_dimension_bars(
+    stats_df: pd.DataFrame,
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    ylabel: str,
+    ylim: tuple[float, float] | None = None,
+    save_path: Path | None = None,
+) -> str:
+    """Grouped bars of per-dimension means for one generation model."""
+    if stats_df.empty or not methods or not dimensions:
+        return _empty_figure(title, "No scores available")
+
+    fig, ax = plt.subplots(figsize=(6.4, 4.2))
+    _plot_grouped_score_bars(ax, stats_df, methods, dimensions)
     ax.set_ylabel(ylabel)
     ax.set_title(title, fontsize=12)
     ax.set_ylim(*(ylim if ylim is not None else (0.0, 1.0)))
     _style_ax(ax)
     _add_method_legend(fig, ax, len(methods))
     fig.tight_layout()
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
+def fig_grouped_dimension_bars_by_length(
+    panels: list[tuple[str, pd.DataFrame]],
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    ylabel: str,
+    ylim: tuple[float, float] | None = None,
+    save_path: Path | None = None,
+) -> str:
+    """Side-by-side length panels of grouped spotlight scores, shared legend.
+
+    *panels* is an ordered list of ``(subplot_title, stats_df)``. Missing lengths
+    should already be omitted so the row reflows.
+    """
+    if not panels or not methods or not dimensions:
+        return _empty_figure(title, "No scores available")
+
+    n_panels = len(panels)
+    fig, axes = plt.subplots(
+        1,
+        n_panels,
+        figsize=(
+            _LENGTH_YLABEL_IN + _LENGTH_PANEL_WIDTH_IN * n_panels,
+            _LENGTH_PANEL_HEIGHT_IN,
+        ),
+        sharey=True,
+        squeeze=False,
+    )
+    axes_flat = axes[0]
+    y_limits = ylim if ylim is not None else (0.0, 1.0)
+    rotate_xticks = len(dimensions) > 4
+
+    for col, (panel_title, stats_df) in enumerate(panels):
+        ax = axes_flat[col]
+        _plot_grouped_score_bars(
+            ax, stats_df, methods, dimensions, legend_labels=(col == 0)
+        )
+        ax.set_title(panel_title, fontsize=10)
+        ax.set_ylim(*y_limits)
+        ax.tick_params(axis="both", labelsize=9)
+        if col == 0:
+            ax.set_ylabel(ylabel, fontsize=10)
+        if rotate_xticks:
+            plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
+        _style_ax(ax)
+
+    fig.suptitle(title, fontsize=11)
+    _add_method_legend(fig, axes_flat[0], len(methods), fontsize=10)
+    fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.90))
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
@@ -1358,6 +1495,9 @@ class PaperModelResult:
     rq2_score_by_turn: pd.DataFrame
     rq1_early_late: pd.DataFrame
     rq2_early_late: pd.DataFrame
+    rq1_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
+    rq2_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
+    n_conversations_by_length: dict[int, int] = field(default_factory=dict)
     skipped_turns: list[str] = field(default_factory=list)
 
 
@@ -1414,6 +1554,19 @@ def _process_model(
     rq2_score_by_turn, _ = compute_scalar_by_turn(
         cohort, methods, RQ2_QUALITY_DIMENSIONS, min_conversations=min_conversations
     )
+    length_cohorts = split_cohort_by_length(cohort)
+    n_conversations_by_length = {
+        length: len({rec.conversation_id for rec in recs})
+        for length, recs in length_cohorts.items()
+    }
+    rq1_dimension_stats_by_length = {
+        length: compute_dimension_mean_table(recs, methods, RQ1_DIMENSIONS)
+        for length, recs in length_cohorts.items()
+    }
+    rq2_dimension_stats_by_length = {
+        length: compute_dimension_mean_table(recs, methods, RQ2_ALL_DIMENSIONS)
+        for length, recs in length_cohorts.items()
+    }
     return PaperModelResult(
         model=model,
         label=short_model_label(model),
@@ -1434,6 +1587,9 @@ def _process_model(
         rq2_score_by_turn=rq2_score_by_turn,
         rq1_early_late=compute_early_late_scalar_deltas(rq1_delta_by_turn),
         rq2_early_late=compute_early_late_scalar_deltas(rq2_delta_by_turn),
+        rq1_dimension_stats_by_length=rq1_dimension_stats_by_length,
+        rq2_dimension_stats_by_length=rq2_dimension_stats_by_length,
+        n_conversations_by_length=n_conversations_by_length,
         skipped_turns=skipped,
     )
 
@@ -1488,6 +1644,16 @@ def build_paper_report(
     rq2_ylim = _score_ylim(
         [r.rq2_dimension_stats for r in model_results], spotlight, RQ2_ALL_DIMENSIONS
     )
+    rq1_length_ylim = _score_ylim(
+        [df for r in model_results for df in r.rq1_dimension_stats_by_length.values()],
+        spotlight,
+        RQ1_DIMENSIONS,
+    )
+    rq2_length_ylim = _score_ylim(
+        [df for r in model_results for df in r.rq2_dimension_stats_by_length.values()],
+        spotlight,
+        RQ2_ALL_DIMENSIONS,
+    )
     heatmap_vmax = _heatmap_vmax(
         [r.rq2_vs_static for r in model_results], all_personalized, RQ2_ALL_DIMENSIONS
     )
@@ -1523,10 +1689,12 @@ def build_paper_report(
 
     figures: dict[str, dict[str, str]] = {
         "rq1_scores": {},
+        "rq1_scores_by_length": {},
         "rq1_delta": {},
         "rq2_heatmap": {},
         "rq2_heatmap_scores": {},
         "rq2_scores": {},
+        "rq2_scores_by_length": {},
         "rq2_safety": {},
         "rq3_delta": {},
         "rq3_scores": {},
@@ -1543,6 +1711,17 @@ def build_paper_report(
             ylim=rq1_ylim,
             save_path=_save("rq1_scores_by_dimension", result.model),
         )
+        rq1_length_panels = _length_score_panels(
+            result.rq1_dimension_stats_by_length, result.n_conversations_by_length
+        )
+        if rq1_length_panels:
+            figures["rq1_scores_by_length"][model_title] = fig_grouped_dimension_bars_by_length(
+                rq1_length_panels, spotlight, RQ1_DIMENSIONS,
+                f"RQ1: Profile Adherence by Dimension — {model_title}",
+                ylabel="Mean score (conversation-level)",
+                ylim=rq1_length_ylim,
+                save_path=_save("rq1_scores_by_length", result.model),
+            )
         figures["rq1_delta"][model_title] = fig_grouped_delta_bars(
             result.rq1_vs_static, personalized_spot, RQ1_DIMENSIONS,
             f"RQ1: Paired Δ vs. Static — {model_title}",
@@ -1568,6 +1747,17 @@ def build_paper_report(
             ylim=rq2_ylim,
             save_path=_save("rq2_scores_spotlight", result.model),
         )
+        rq2_length_panels = _length_score_panels(
+            result.rq2_dimension_stats_by_length, result.n_conversations_by_length
+        )
+        if rq2_length_panels:
+            figures["rq2_scores_by_length"][model_title] = fig_grouped_dimension_bars_by_length(
+                rq2_length_panels, spotlight, RQ2_ALL_DIMENSIONS,
+                f"RQ2: Response Quality by Dimension — {model_title}",
+                ylabel="Mean score (conversation-level)",
+                ylim=rq2_length_ylim,
+                save_path=_save("rq2_scores_by_length", result.model),
+            )
         figures["rq2_safety"][model_title] = fig_safety_rates(
             result.safety_rates, spotlight,
             f"RQ2: Safety rates — {model_title}",
@@ -2119,6 +2309,12 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         model_dir = out_dir / result.label.replace("/", "_")
         _save_table(result.rq1_dimension_stats, model_dir, "rq1_dimension_stats")
         _save_table(result.rq2_dimension_stats, model_dir, "rq2_dimension_stats")
+        rq1_length = concat_length_stats(result.rq1_dimension_stats_by_length)
+        if not rq1_length.empty:
+            _save_table(rq1_length, model_dir, "rq1_dimension_stats_by_length")
+        rq2_length = concat_length_stats(result.rq2_dimension_stats_by_length)
+        if not rq2_length.empty:
+            _save_table(rq2_length, model_dir, "rq2_dimension_stats_by_length")
         _save_table(result.rq1_vs_static, model_dir, "rq1_vs_static")
         _save_table(result.rq2_vs_static, model_dir, "rq2_vs_static")
         _save_table(result.rq1_scalar_vs_static, model_dir, "rq1_scalar_vs_static")
@@ -2241,6 +2437,12 @@ def render_paper_html(report: PaperReport) -> str:
     parts.append('<section class="level" id="rq1">')
     parts.append("<h2>RQ1 — Profile adherence</h2>")
     _figure("rq1_scores", "Spotlight scores", "rq1_scores", "RQ1 grouped bars")
+    _figure(
+        "rq1_scores_by_length",
+        "Spotlight scores by conversation length",
+        "rq1_scores_by_length",
+        "RQ1 grouped bars by conversation length",
+    )
     _figure("rq1_delta", "Paired Δ vs. Static", "rq1_delta", "RQ1 delta bars")
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
@@ -2277,6 +2479,12 @@ def render_paper_html(report: PaperReport) -> str:
     _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ2 delta heatmap")
     _figure("rq2_heatmap_scores", "Score heatmap (all methods)", "rq2_heatmap_scores", "RQ2 score heatmap")
     _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
+    _figure(
+        "rq2_scores_by_length",
+        "Spotlight scores by conversation length",
+        "rq2_scores_by_length",
+        "RQ2 grouped bars by conversation length",
+    )
     _figure("rq2_safety", "Safety rates", "rq2_safety", "RQ2 safety rates")
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
