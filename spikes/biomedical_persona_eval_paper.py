@@ -85,6 +85,12 @@ PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
 RQ3_WINDOW_TURNS = 8
 # Per-dimension RQ3 spotlight tables: RQ1 profile dims, then RQ2 quality + safety.
 RQ3_TABLE_DIMENSIONS: list[str] = [*RQ1_DIMENSIONS, *RQ2_ALL_DIMENSIONS]
+# Absolute-score companion line plots for a subset of the per-dimension tables.
+RQ3_GRAPH_DIMENSIONS: tuple[str, ...] = (
+    "preference_alignment",
+    "completeness",
+    "context_grounding",
+)
 # Designed for a full-width paper row: ~2.2 in per panel so 9–11 pt type stays
 # legible when the combined figure is included at ~7 in wide.
 _LENGTH_PANEL_WIDTH_IN = 2.2
@@ -336,7 +342,9 @@ _PAPER_INTERPRETATION = {
         f"Same spotlight methods, generation-model grouping, and {RQ3_WINDOW_TURNS}-turn "
         "window as the scalar table above. Each table is one rubric dimension "
         "(absolute conversation-pooled mean ± SEM; not Δ vs. Static). "
-        "Bold is the highest mean within that model on that turn; ties are all bolded."
+        "Bold is the highest mean within that model on that turn; ties are all bolded. "
+        "Preference Alignment, Completeness, and Context Grounding also have companion "
+        "line plots of the same absolute scores (spotlight methods, RQ3 palette)."
     ),
     "rq3_unbalanced": (
         "Secondary check on the original unbalanced cohort: every conversation contributes "
@@ -1502,31 +1510,37 @@ def fig_delta_by_turn(
     ylims: dict[str, tuple[float, float]] | None = None,
     save_path: Path | None = None,
     rq: str | None = None,
+    panels: list[str] | None = None,
+    panel_labels: dict[str, str] | None = None,
 ) -> str:
-    """Turn-index lines for one generation model (RQ1 / RQ2 panels)."""
-    scalars = ["rq1", "rq2"]
-    scalar_labels = {
-        "rq1": "RQ1 scalar (profile adherence)",
-        "rq2": "RQ2 scalar (response quality)",
-    }
+    """Turn-index lines for one generation model (RQ1 / RQ2 panels by default)."""
+    if panels is None:
+        panels = ["rq1", "rq2"]
+    if panel_labels is None:
+        panel_labels = {
+            "rq1": "RQ1 scalar (profile adherence)",
+            "rq2": "RQ2 scalar (response quality)",
+        }
     if not methods:
         return _empty_figure(title, "No per-turn scores available")
 
     fig, axes = plt.subplots(
-        len(scalars),
+        len(panels),
         1,
-        figsize=(6.4, 3.5 * len(scalars) + 0.6),
+        figsize=(6.4, 3.5 * len(panels) + 0.6),
         sharex=False,
         squeeze=False,
     )
     dodge = 0.07
     axes_flat = axes[:, 0]
 
-    for row, scalar in enumerate(scalars):
+    for row, panel in enumerate(panels):
         ax = axes_flat[row]
-        df = by_scalar.get(scalar, pd.DataFrame())
+        df = by_scalar.get(panel, pd.DataFrame())
+        panel_title = panel_labels.get(panel, panel)
         if df.empty or value_column not in df.columns:
-            ax.set_title(scalar_labels[scalar], fontsize=10)
+            if len(panels) > 1:
+                ax.set_title(panel_title, fontsize=10)
             ax.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax.transAxes)
             continue
         turn_ids = sorted(df["turn_id"].unique().tolist(), key=_turn_id_sort_key)
@@ -1564,13 +1578,14 @@ def fig_delta_by_turn(
             ax.axhline(0, color="#333", linewidth=0.8)
         ax.set_xticks(x)
         ax.set_xticklabels([f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=8)
-        if ylims and scalar in ylims:
-            ax.set_ylim(*ylims[scalar])
+        if ylims and panel in ylims:
+            ax.set_ylim(*ylims[panel])
         elif panel_lows:
             lo, hi = min(panel_lows), max(panel_highs)
             span = max(hi - lo, 0.02)
             ax.set_ylim(lo - 0.12 * span, hi + 0.12 * span)
-        ax.set_title(scalar_labels[scalar], fontsize=10)
+        if len(panels) > 1:
+            ax.set_title(panel_title, fontsize=10)
         ax.set_ylabel(ylabel)
         _style_ax(ax)
 
@@ -1838,6 +1853,14 @@ def build_paper_report(
         f"Turn index (conversations with ≥{RQ3_WINDOW_TURNS} turns; "
         "n = available-case conversations)"
     )
+    rq3_dim_score_ylims = {
+        dim: _turn_value_ylim(
+            [r.dimension_score_by_turn.get(dim, pd.DataFrame()) for r in model_results],
+            spotlight,
+            "mean_score",
+        )
+        for dim in RQ3_GRAPH_DIMENSIONS
+    }
     gen_tmpl_methods: list[str] = []
     gen_tmpl_ylim: tuple[float, float] | None = None
     if selection.best_family:
@@ -1866,6 +1889,8 @@ def build_paper_report(
         "rq3_delta_unbalanced": {},
         "rq3_scores_unbalanced": {},
     }
+    for dim in RQ3_GRAPH_DIMENSIONS:
+        figures[f"rq3_scores_{dim}"] = {}
     if gen_tmpl_methods:
         figures["generated_template"] = {}
 
@@ -1982,6 +2007,25 @@ def build_paper_report(
             save_path=_save("rq3_scores_by_turn_unbalanced", result.model),
             rq="rq3",
         )
+        for dim in RQ3_GRAPH_DIMENSIONS:
+            dim_df = result.dimension_score_by_turn.get(dim, pd.DataFrame())
+            if dim_df.empty:
+                continue
+            dim_label = dimension_label(dim)
+            figures[f"rq3_scores_{dim}"][model_title] = fig_delta_by_turn(
+                {dim: dim_df},
+                spotlight,
+                f"RQ3: {dim_label} across turns — {model_title}",
+                value_column="mean_score",
+                ylabel="Mean score",
+                xlabel=rq3_window_xlabel,
+                zero_line=False,
+                ylims={dim: rq3_dim_score_ylims[dim]},
+                save_path=_save(f"rq3_scores_by_turn_{dim}", result.model),
+                rq="rq3",
+                panels=[dim],
+                panel_labels={dim: dim_label},
+            )
         if gen_tmpl_methods and "generated_template" in figures:
             figures["generated_template"][model_title] = fig_grouped_dimension_bars(
                 result.rq1_dimension_stats, gen_tmpl_methods, RQ1_DIMENSIONS,
@@ -2249,14 +2293,16 @@ def render_rq3_spotlight_scores_html(
         return ""
     n_methods = len(methods)
     n_cols = 1 + n_methods * len(results)
-    parts: list[str] = [
-        f'<h3 class="subhead">{escape(heading)}</h3>',
+    parts: list[str] = []
+    if heading:
+        parts.append(f'<h3 class="subhead">{escape(heading)}</h3>')
+    parts.extend([
         '<div class="table-scroll">',
         '<table class="data-table">',
         "<thead>",
         "<tr>",
         '<th rowspan="2">Turn (n)</th>',
-    ]
+    ])
     for result in results:
         parts.append(
             f'<th colspan="{n_methods}">{escape(paper_model_group_label(result.label))}</th>'
@@ -2832,11 +2878,22 @@ def render_paper_html(report: PaperReport) -> str:
         parts.append(html_table)
     parts.append('<div class="interp">' + _PAPER_INTERPRETATION["rq3_dimension_tables"] + "</div>")
     for dim in RQ3_TABLE_DIMENSIONS:
+        dim_label = dimension_label(dim)
+        by_model = report.figures.get(f"rq3_scores_{dim}") or {}
+        table_heading = "" if by_model else f"RQ3 {dim_label} by turn"
+        if by_model:
+            parts.append(f'<h3 class="subhead">RQ3 {escape(dim_label)}</h3>')
+            for model_label, uri in by_model.items():
+                parts.append(f'<h4 class="subhead">{escape(model_label)}</h4>')
+                parts.append(
+                    f'<div class="figure-block"><img src="{uri}" '
+                    f'alt="RQ3 {escape(dim_label)} by turn — {escape(model_label)}"></div>'
+                )
         dim_html = render_rq3_spotlight_scores_html(
             report.model_results,
             spotlight,
             blocks=_rq3_dimension_blocks(dim),
-            heading=f"RQ3 {dimension_label(dim)} by turn",
+            heading=table_heading,
         )
         if dim_html:
             parts.append(dim_html)
