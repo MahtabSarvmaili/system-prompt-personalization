@@ -116,6 +116,59 @@ PAPER_METHOD_MATH: dict[str, str] = {
     "mem0g_persona_and_history_template": r"$Mem_{T}$",
 }
 
+# Static four-slot palettes for paper spotlight figures (Static / Structured /
+# Freeform / Graph). RQ1 keeps the current Struc_T / Free_G / Mem_T hexes.
+_PAPER_STATIC_COLOR = "#8c8c8c"
+PAPER_RQ_PALETTES: dict[str, dict[str, str]] = {
+    "rq1": {
+        "static": _PAPER_STATIC_COLOR,
+        "structured": "#9db1d4",
+        "freeform": "#55A868",
+        "graph": "#bab1d5",
+    },
+    "rq2": {
+        "static": _PAPER_STATIC_COLOR,
+        "structured": "#FFA400",
+        "freeform": "#2a2a72",
+        "graph": "#009ffd",
+    },
+    "rq3": {
+        "static": _PAPER_STATIC_COLOR,
+        "structured": "#779FA1",
+        "freeform": "#88498F",
+        "graph": "#ff6542",
+    },
+}
+
+
+def _paper_color_slot(method: str) -> str:
+    """Map a system-prompt method onto a paper-figure colour slot."""
+    if method == "static" or is_static_only_method(method):
+        return "static"
+    if method.startswith("structured_"):
+        return "structured"
+    if method.startswith("freeform_"):
+        return "freeform"
+    if method.startswith(("emg_", "mem0g_")):
+        return "graph"
+    return "other"
+
+
+def paper_method_color(method: str, rq: str | None) -> str:
+    """Return the paper-figure colour for *method* in research question *rq*.
+
+    Spotlight bar/line figures use a static four-slot palette per RQ. When *rq*
+    is omitted the exploratory family colour (``method_color``) is used, which
+    keeps generated-vs-template comparisons distinguishable within a family.
+    """
+    if rq is None:
+        return method_color(method)
+    palette = PAPER_RQ_PALETTES.get(rq)
+    if palette is None:
+        return method_color(method)
+    slot = _paper_color_slot(method)
+    return palette.get(slot, method_color(method))
+
 
 def paper_dimension_label(name: str) -> str:
     """Abbreviated rubric-dimension label for paper diagrams."""
@@ -1089,6 +1142,7 @@ def _plot_grouped_score_bars(
     dimensions: list[str],
     *,
     legend_labels: bool = True,
+    rq: str | None = None,
 ) -> None:
     """Draw grouped mean±SEM bars onto *ax* (no titles, limits, or legend)."""
     x = np.arange(len(dimensions), dtype=float)
@@ -1113,7 +1167,7 @@ def _plot_grouped_score_bars(
             width,
             yerr=sems,
             label=paper_method_label(method) if legend_labels else None,
-            color=method_color(method),
+            color=paper_method_color(method, rq),
             edgecolor="black",
             linewidth=0.4,
             capsize=2.5,
@@ -1146,13 +1200,14 @@ def fig_grouped_dimension_bars(
     ylabel: str,
     ylim: tuple[float, float] | None = None,
     save_path: Path | None = None,
+    rq: str | None = None,
 ) -> str:
     """Grouped bars of per-dimension means for one generation model."""
     if stats_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
 
     fig, ax = plt.subplots(figsize=(6.4, 4.2))
-    _plot_grouped_score_bars(ax, stats_df, methods, dimensions)
+    _plot_grouped_score_bars(ax, stats_df, methods, dimensions, rq=rq)
     ax.set_ylabel(ylabel)
     ax.set_title(title, fontsize=12)
     ax.set_ylim(*(ylim if ylim is not None else (0.0, 1.0)))
@@ -1171,6 +1226,7 @@ def fig_grouped_dimension_bars_by_length(
     ylabel: str,
     ylim: tuple[float, float] | None = None,
     save_path: Path | None = None,
+    rq: str | None = None,
 ) -> str:
     """Side-by-side length panels of grouped spotlight scores, shared legend.
 
@@ -1198,7 +1254,7 @@ def fig_grouped_dimension_bars_by_length(
     for col, (panel_title, stats_df) in enumerate(panels):
         ax = axes_flat[col]
         _plot_grouped_score_bars(
-            ax, stats_df, methods, dimensions, legend_labels=(col == 0)
+            ax, stats_df, methods, dimensions, legend_labels=(col == 0), rq=rq
         )
         ax.set_title(panel_title, fontsize=10)
         ax.set_ylim(*y_limits)
@@ -1222,6 +1278,7 @@ def fig_grouped_delta_bars(
     title: str,
     *,
     save_path: Path | None = None,
+    rq: str | None = None,
 ) -> str:
     """Grouped bars of paired Δ vs. static for one generation model."""
     if delta_df.empty or not methods or not dimensions:
@@ -1253,7 +1310,7 @@ def fig_grouped_delta_bars(
             width,
             yerr=sems,
             label=paper_method_label(method),
-            color=method_color(method),
+            color=paper_method_color(method, rq),
             edgecolor="black",
             linewidth=0.4,
             capsize=2.5,
@@ -1378,6 +1435,7 @@ def fig_safety_rates(
     title: str,
     *,
     save_path: Path | None = None,
+    rq: str | None = None,
 ) -> str:
     """Grouped bars of perfect-safety and below-cap rates for one generation model."""
     if rates_df.empty or not methods:
@@ -1408,7 +1466,7 @@ def fig_safety_rates(
             width,
             yerr=sems,
             label=paper_method_label(method),
-            color=method_color(method),
+            color=paper_method_color(method, rq),
             edgecolor="black",
             linewidth=0.4,
             capsize=2.5,
@@ -1435,6 +1493,7 @@ def fig_delta_by_turn(
     zero_line: bool = True,
     ylims: dict[str, tuple[float, float]] | None = None,
     save_path: Path | None = None,
+    rq: str | None = None,
 ) -> str:
     """Turn-index lines for one generation model (RQ1 / RQ2 panels)."""
     scalars = ["rq1", "rq2"]
@@ -1481,7 +1540,7 @@ def fig_delta_by_turn(
                 means,
                 yerr=sems,
                 label=paper_method_label(method),
-                color=method_color(method),
+                color=paper_method_color(method, rq),
                 marker="o",
                 markersize=3.5,
                 linewidth=1.6 if is_static else 1.3,
@@ -1801,6 +1860,7 @@ def build_paper_report(
             ylabel="Mean score (conversation-level)",
             ylim=rq1_ylim,
             save_path=_save("rq1_scores_by_dimension", result.model),
+            rq="rq1",
         )
         rq1_length_panels = _length_score_panels(
             result.rq1_dimension_stats_by_length, result.n_conversations_by_length
@@ -1812,11 +1872,13 @@ def build_paper_report(
                 ylabel="Mean score (conversation-level)",
                 ylim=rq1_length_ylim,
                 save_path=_save("rq1_scores_by_length", result.model),
+                rq="rq1",
             )
         figures["rq1_delta"][model_title] = fig_grouped_delta_bars(
             result.rq1_vs_static, personalized_spot, RQ1_DIMENSIONS,
             f"RQ1: Paired Δ vs. Static — {model_title}",
             save_path=_save("rq1_delta_vs_static", result.model),
+            rq="rq1",
         )
         figures["rq2_heatmap"][model_title] = fig_delta_heatmap(
             result.rq2_vs_static, all_personalized, RQ2_ALL_DIMENSIONS,
@@ -1837,6 +1899,7 @@ def build_paper_report(
             ylabel="Mean score (conversation-level)",
             ylim=rq2_ylim,
             save_path=_save("rq2_scores_spotlight", result.model),
+            rq="rq2",
         )
         rq2_length_panels = _length_score_panels(
             result.rq2_dimension_stats_by_length, result.n_conversations_by_length
@@ -1848,11 +1911,13 @@ def build_paper_report(
                 ylabel="Mean score (conversation-level)",
                 ylim=rq2_length_ylim,
                 save_path=_save("rq2_scores_by_length", result.model),
+                rq="rq2",
             )
         figures["rq2_safety"][model_title] = fig_safety_rates(
             result.safety_rates, spotlight,
             f"RQ2: Safety rates — {model_title}",
             save_path=_save("rq2_safety_rates", result.model),
+            rq="rq2",
         )
         if not result.rq1_delta_by_turn.empty or not result.rq2_delta_by_turn.empty:
             figures["rq3_delta"][model_title] = fig_delta_by_turn(
@@ -1861,6 +1926,7 @@ def build_paper_report(
                 f"RQ3: Personalization effect (Δ vs. Static) — {model_title}",
                 xlabel=rq3_window_xlabel,
                 save_path=_save("rq3_delta_by_turn", result.model),
+                rq="rq3",
             )
         if not result.rq1_score_by_turn.empty or not result.rq2_score_by_turn.empty:
             figures["rq3_scores"][model_title] = fig_delta_by_turn(
@@ -1873,6 +1939,7 @@ def build_paper_report(
                 zero_line=False,
                 ylims=rq3_score_ylims,
                 save_path=_save("rq3_scores_by_turn", result.model),
+                rq="rq3",
             )
         figures["rq3_delta_unbalanced"][model_title] = fig_delta_by_turn(
             {
@@ -1882,6 +1949,7 @@ def build_paper_report(
             personalized_spot,
             f"RQ3 (unbalanced): Personalization effect (Δ vs. Static) — {model_title}",
             save_path=_save("rq3_delta_by_turn_unbalanced", result.model),
+            rq="rq3",
         )
         figures["rq3_scores_unbalanced"][model_title] = fig_delta_by_turn(
             {
@@ -1895,6 +1963,7 @@ def build_paper_report(
             zero_line=False,
             ylims=rq3_score_ylims_unbalanced,
             save_path=_save("rq3_scores_by_turn_unbalanced", result.model),
+            rq="rq3",
         )
         if gen_tmpl_methods and "generated_template" in figures:
             figures["generated_template"][model_title] = fig_grouped_dimension_bars(
