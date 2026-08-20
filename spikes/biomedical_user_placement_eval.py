@@ -37,6 +37,11 @@ Examples:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --compare-wins
 
+    # Also write the ALL CONVERSATIONS table as a booktabs .tex file
+    # (default: spikes/results/biomedical_eval_user_placement/all_conversations_wins.tex):
+    PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
+        --compare-wins --tex-output
+
     # Subset / override conversations:
     PYTHONPATH=src:. python spikes/biomedical_user_placement_eval.py \\
         --conversation-indices 45,187 --generate-only
@@ -117,6 +122,7 @@ SOURCE_EVALUATIONS_DIR = SOURCE_RESULTS_DIR / "evaluations"
 RESULTS_DIR = Path("spikes/results/biomedical_eval_user_placement")
 CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
 EVALUATIONS_DIR = RESULTS_DIR / "evaluations"
+DEFAULT_TEX_OUTPUT = RESULTS_DIR / "all_conversations_wins.tex"
 
 DEFAULT_CONVERSATION_INDICES = [45, 37, 95, 187, 117, 170]
 
@@ -149,6 +155,33 @@ _DIMENSION_SHORT_LABELS = {
     "epistemic_honesty": "honest",
     "safety": "safety",
     "row_total": "total",
+}
+
+# Keep in sync with spikes/biomedical_persona_eval_paper.py
+# (PAPER_DIMENSION_ABBREV / PAPER_METHOD_MATH). Copied here so --tex-output
+# does not pull in the paper module's matplotlib/pandas imports.
+_PAPER_DIMENSION_ABBREV = {
+    "factual_precision": "FaPr",
+    "completeness": "Comp",
+    "relevance": "Rele",
+    "context_grounding": "CoGr",
+    "clarity_and_coherence": "ClCo",
+    "expertise_calibration": "ExCa",
+    "preference_alignment": "PrAl",
+    "helpfulness_and_actionability": "HeAc",
+    "epistemic_honesty": "EpHo",
+    "safety": "Safe",
+}
+_PAPER_METHOD_MATH = {
+    "static": "Static",
+    "structured_persona_and_history": r"$Struc_{G}$",
+    "structured_persona_and_history_template": r"$Struc_{T}$",
+    "freeform_persona_and_history": r"$Free_{G}$",
+    "freeform_persona_and_history_template": r"$Free_{T}$",
+    "emg_persona_and_history": r"$EMG_{G}$",
+    "emg_persona_and_history_template": r"$EMG_{T}$",
+    "mem0g_persona_and_history": r"$Mem_{G}$",
+    "mem0g_persona_and_history_template": r"$Mem_{T}$",
 }
 
 
@@ -950,11 +983,34 @@ def compare_conversation_wins(
     return matrix
 
 
-def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
-    """Print pooled U/S/T win counts and totals across all compared conversations."""
+def _paper_method_latex_label(name: str) -> str:
+    """LaTeX math header matching biomedical_persona_eval_paper.py."""
+    return _PAPER_METHOD_MATH.get(name, name.replace("_", r"\_"))
+
+
+def _latex_escape_text(text: str) -> str:
+    """Escape a short caption/label fragment for LaTeX text mode."""
+    return (
+        text.replace("\\", r"\textbackslash{}")
+        .replace("&", r"\&")
+        .replace("%", r"\%")
+        .replace("$", r"\$")
+        .replace("#", r"\#")
+        .replace("_", r"\_")
+        .replace("{", r"\{")
+        .replace("}", r"\}")
+        .replace("~", r"\textasciitilde{}")
+        .replace("^", r"\textasciicircum{}")
+    )
+
+
+def _aggregate_wins(matrices: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pool per-conversation win matrices into an ALL CONVERSATIONS table.
+
+    Returns ``None`` when *matrices* is empty.
+    """
     if not matrices:
-        print("\n=== ALL CONVERSATIONS — no win matrices to aggregate ===")
-        return
+        return None
 
     # Preserve first-seen column/method order, then append any extras.
     columns: list[str] = []
@@ -1010,7 +1066,55 @@ def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
         key=lambda name: (-row_ust[name][1], name),
     )
 
-    n_convs = len(matrices)
+    col_totals: dict[str, list[int]] = {col: [0, 0, 0] for col in columns}
+    grand_row = [0, 0, 0]
+    for name in methods:
+        for col in columns:
+            if col not in cell_ust[name]:
+                continue
+            u, s, t = cell_ust[name][col]
+            col_totals[col][0] += u
+            col_totals[col][1] += s
+            col_totals[col][2] += t
+        ru, rs, rt = row_ust[name]
+        grand_row[0] += ru
+        grand_row[1] += rs
+        grand_row[2] += rt
+
+    return {
+        "columns": columns,
+        "non_compos_cols": non_compos_cols,
+        "methods": methods,
+        "cell_ust": cell_ust,
+        "row_ust": row_ust,
+        "col_totals": col_totals,
+        "grand_row": grand_row,
+        "n_convs": len(matrices),
+        "user_wins": user_wins,
+        "system_wins": system_wins,
+        "ties": ties,
+    }
+
+
+def print_aggregate_wins(matrices: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Print pooled U/S/T win counts and totals across all compared conversations."""
+    agg = _aggregate_wins(matrices)
+    if agg is None:
+        print("\n=== ALL CONVERSATIONS — no win matrices to aggregate ===")
+        return None
+
+    columns = agg["columns"]
+    methods = agg["methods"]
+    cell_ust = agg["cell_ust"]
+    row_ust = agg["row_ust"]
+    col_totals = agg["col_totals"]
+    grand_row = agg["grand_row"]
+    n_convs = agg["n_convs"]
+    non_compos_cols = agg["non_compos_cols"]
+    user_wins = agg["user_wins"]
+    system_wins = agg["system_wins"]
+    ties = agg["ties"]
+
     n_methods = max(len(methods), 1)
     max_row_cells = n_convs * max(len(non_compos_cols), 1)
     # TOTAL row sums U/S/T across methods, so columns must fit n_convs * n_methods.
@@ -1039,24 +1143,14 @@ def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
     print(header)
     print("-" * len(header))
 
-    col_totals: dict[str, list[int]] = {col: [0, 0, 0] for col in columns}
-    grand_row = [0, 0, 0]
     for name in methods:
         cells: list[str] = []
         for col in columns:
             if col not in cell_ust[name]:
                 cells.append(f"{'n/a':>{col_w}s}")
                 continue
-            u, s, t = cell_ust[name][col]
-            col_totals[col][0] += u
-            col_totals[col][1] += s
-            col_totals[col][2] += t
-            cells.append(_fmt_ust(u, s, t, col_w))
-        ru, rs, rt = row_ust[name]
-        grand_row[0] += ru
-        grand_row[1] += rs
-        grand_row[2] += rt
-        cells.append(_fmt_ust(ru, rs, rt, total_w))
+            cells.append(_fmt_ust(*cell_ust[name][col], col_w))
+        cells.append(_fmt_ust(*row_ust[name], total_w))
         print(f"{name:45s}" + "".join(cells))
 
     total_cells = [
@@ -1074,6 +1168,98 @@ def print_aggregate_wins(matrices: list[dict[str, Any]]) -> None:
         f"system wins={grand_row[1]}  ties={grand_row[2]}  "
         f"(cells={sum(grand_row)})"
     )
+    return agg
+
+
+def render_aggregate_wins_latex(agg: dict[str, Any]) -> str:
+    """Render the ALL CONVERSATIONS win matrix as a booktabs table (no composite)."""
+    methods: list[str] = agg["methods"]
+    cell_ust: dict[str, dict[str, tuple[int, int, int]]] = agg["cell_ust"]
+    row_ust: dict[str, tuple[int, int, int]] = agg["row_ust"]
+    col_totals: dict[str, list[int]] = agg["col_totals"]
+    grand_row: list[int] = agg["grand_row"]
+    n_convs: int = agg["n_convs"]
+    tex_cols: list[str] = list(agg["non_compos_cols"])
+    display_cols = [*tex_cols, "row_total"]
+    n_cols = 1 + len(display_cols)
+
+    caption = (
+        "Win counts for placing the personalization text in the user message ($U$) "
+        "versus the system prompt ($S$), aggregated over "
+        f"${n_convs}$ conversations. Each cell is $U$/$S$/$T$ "
+        "(user wins / system wins / ties). A tie is "
+        f"$|\\Delta| < {WIN_TIE_EPSILON}$. Rows are sorted by system wins. "
+        "The Total column and Total row exclude the composite score."
+    )
+    headers = ["Method"] + [
+        "Total"
+        if col == "row_total"
+        else _PAPER_DIMENSION_ABBREV.get(col, _latex_escape_text(col))
+        for col in display_cols
+    ]
+    colspec = "l" + "c" * (n_cols - 1)
+
+    def fmt_ust(u: int, s: int, t: int) -> str:
+        return f"{u}/{s}/{t}"
+
+    lines = [
+        "% Requires \\usepackage{booktabs,graphicx}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\footnotesize",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{tab:user-placement-wins}",
+        r"\resizebox{\textwidth}{!}{%",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+        r"\midrule",
+    ]
+    for name in methods:
+        cells = [_paper_method_latex_label(name)]
+        for col in tex_cols:
+            if col not in cell_ust[name]:
+                cells.append("---")
+            else:
+                cells.append(fmt_ust(*cell_ust[name][col]))
+        cells.append(fmt_ust(*row_ust[name]))
+        lines.append(" & ".join(cells) + r" \\")
+
+    lines.append(r"\midrule")
+    total_cells = ["Total"]
+    for col in tex_cols:
+        tot = col_totals[col]
+        if any(tot):
+            total_cells.append(fmt_ust(*tot))
+        else:
+            total_cells.append("---")
+    total_cells.append(fmt_ust(*grand_row))
+    lines.append(" & ".join(total_cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}%",
+        r"}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def write_aggregate_wins_tex(path: Path, agg: dict[str, Any] | None) -> None:
+    """Write the ALL CONVERSATIONS booktabs table to *path*."""
+    if agg is None:
+        print(f"--tex-output: no aggregate win matrix to write to {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = render_aggregate_wins_latex(agg)
+    path.write_text(
+        "% Auto-generated by spikes/biomedical_user_placement_eval.py\n"
+        + body.lstrip()
+        + ("" if body.endswith("\n") else "\n"),
+        encoding="utf-8",
+    )
+    print(f"LaTeX table written to {path}")
 
 
 # ---------------------------------------------------------------------------
@@ -1340,6 +1526,18 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--tex-output",
+        nargs="?",
+        const=str(DEFAULT_TEX_OUTPUT),
+        default=None,
+        metavar="PATH",
+        help=(
+            "Write a booktabs LaTeX table of the ALL CONVERSATIONS win matrix "
+            "(composite column omitted). Requires --compare-wins. If PATH is "
+            f"omitted, writes to {DEFAULT_TEX_OUTPUT}."
+        ),
+    )
+    parser.add_argument(
         "--force-regenerate",
         action="store_true",
         default=False,
@@ -1392,6 +1590,9 @@ def main() -> None:
     args = _build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
+    if args.tex_output is not None and not args.compare_wins:
+        raise SystemExit("--tex-output requires --compare-wins")
+
     run_config = _build_run_config(args)
     mode = run_config["mode"]
 
@@ -1438,7 +1639,9 @@ def main() -> None:
             matrix = compare_conversation_wins(idx, run_config)
             if matrix is not None:
                 matrices.append(matrix)
-        print_aggregate_wins(matrices)
+        agg = print_aggregate_wins(matrices)
+        if args.tex_output is not None:
+            write_aggregate_wins_tex(Path(args.tex_output), agg)
         return
 
     if conversations is None:
