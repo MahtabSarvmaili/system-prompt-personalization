@@ -30,11 +30,13 @@ try:
         _GENERATED_TEMPLATE_FAMILIES,
         _GRAPH_SPOTLIGHT_FAMILIES,
         ConversationRecord,
+        _box_score_limits,
         _df_to_html,
         _empty_figure,
         _fig_to_data_uri,
         _padded_score_limits,
         _turn_id_sort_key,
+        AxisConfig,
         build_dimension_matrix,
         dimension_label,
         holm_bonferroni,
@@ -55,11 +57,13 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         _GENERATED_TEMPLATE_FAMILIES,
         _GRAPH_SPOTLIGHT_FAMILIES,
         ConversationRecord,
+        _box_score_limits,
         _df_to_html,
         _empty_figure,
         _fig_to_data_uri,
         _padded_score_limits,
         _turn_id_sort_key,
+        AxisConfig,
         build_dimension_matrix,
         dimension_label,
         holm_bonferroni,
@@ -343,6 +347,14 @@ _PAPER_INTERPRETATION = {
         "Rows are all ten metrics (RQ1 profile-adherence, then RQ2 quality and safety). "
         "Static is included as the first column. Colormap limits are shared across models "
         "so the two images remain comparable."
+    ),
+    "dimension_distributions": (
+        "Faceted horizontal box plots of per-conversation mean scores on each rubric "
+        "dimension (turns averaged first). All nine system prompts are shown in canonical "
+        "order (Static, then Structured, Freeform, EMG, and Mem0g, generated before "
+        "template). Box = IQR, whiskers = 1.5×IQR, triangles = mean. Each panel auto-zooms "
+        "to its own whiskers. Each generation model is a separate figure; scores are never "
+        "pooled."
     ),
     "rq2_scores": (
         "Same aggregation as RQ1, restricted to the frozen spotlight. Safety is shown "
@@ -1559,6 +1571,102 @@ def fig_score_heatmap(
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
+def fig_faceted_dimension_boxes(
+    dimension_matrices: dict[str, pd.DataFrame],
+    methods: list[str],
+    dimensions: list[str],
+    title: str,
+    *,
+    save_path: Path | None = None,
+) -> str:
+    """Faceted horizontal box plots of per-conversation dimension scores.
+
+    Methods stay in canonical paper order with shorthand y-labels. Each panel
+    auto-zooms to its IQR whiskers. Dimension titles use full rubric names.
+    """
+    if not methods or not dimensions:
+        return _empty_figure(title, "No dimension scores available")
+
+    n_cols = 2
+    n_rows = max(1, math.ceil(len(dimensions) / n_cols))
+    fig, axes = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(12.0, 1.95 * n_rows + 1.0),
+        sharex=False,
+    )
+    axes_flat = np.asarray(axes).ravel()
+    always_zoom = AxisConfig(auto_zoom=True)
+
+    last_i = -1
+    for i, dim in enumerate(dimensions):
+        last_i = i
+        ax = axes_flat[i]
+        matrix = dimension_matrices.get(dim)
+        data: list[np.ndarray] = []
+        present_methods: list[str] = []
+        if matrix is not None and not matrix.empty:
+            for method in methods:
+                if method not in matrix.columns:
+                    continue
+                values = matrix[method].dropna().to_numpy(dtype=float)
+                if len(values) == 0:
+                    continue
+                data.append(values)
+                present_methods.append(method)
+
+        if not present_methods:
+            ax.axis("off")
+            ax.set_title(dimension_label(dim), fontsize=10, pad=4)
+            ax.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax.transAxes)
+            continue
+
+        y_pos = np.arange(len(present_methods))
+        parts = ax.boxplot(
+            data,
+            positions=y_pos,
+            vert=False,
+            widths=0.55,
+            patch_artist=True,
+            showmeans=True,
+            meanprops={
+                "marker": "^",
+                "markerfacecolor": "black",
+                "markeredgecolor": "black",
+                "markersize": 5,
+            },
+            flierprops={"marker": "o", "markersize": 2.5, "alpha": 0.5},
+        )
+        for patch, method in zip(parts["boxes"], present_methods):
+            patch.set_facecolor(method_color(method))
+            patch.set_alpha(0.85)
+            patch.set_edgecolor("black")
+            patch.set_linewidth(0.5)
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels([paper_method_label(m) for m in present_methods], fontsize=7.5)
+        ax.invert_yaxis()
+        ax.set_xlim(*_box_score_limits(data, always_zoom))
+        ax.set_title(dimension_label(dim), fontsize=10, pad=4)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.tick_params(axis="x", labelsize=8)
+        ax.grid(axis="x", linestyle=":", linewidth=0.5, alpha=0.7)
+        if i % n_cols != 0:
+            ax.set_yticklabels([])
+
+    for j in range(last_i + 1, len(axes_flat)):
+        axes_flat[j].axis("off")
+
+    fig.suptitle(title, fontsize=12)
+    fig.supxlabel(
+        "Per-conversation mean score  ·  box = IQR, whiskers = 1.5×IQR, △ = mean",
+        fontsize=9,
+    )
+    fig.tight_layout()
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
 def fig_delta_by_turn(
     by_scalar: dict[str, pd.DataFrame],
     methods: list[str],
@@ -2034,6 +2142,7 @@ def build_paper_report(
         "rq1_delta": {},
         "rq2_heatmap": {},
         "rq2_heatmap_scores": {},
+        "dimension_distributions": {},
         "rq2_scores": {},
         "rq2_scores_by_length": {},
         "rq3_delta": {},
@@ -2106,6 +2215,18 @@ def build_paper_report(
             vmin=heatmap_score_limits[0],
             vmax=heatmap_score_limits[1],
             save_path=_save("rq2_score_heatmap_all_methods", result.model),
+        )
+        dist_methods = paper_candidate_methods(result.methods)
+        dist_cohort = model_cohorts[result.model]
+        figures["dimension_distributions"][model_title] = fig_faceted_dimension_boxes(
+            {
+                dim: build_dimension_matrix(dist_cohort, dist_methods, dim)
+                for dim in PAPER_HEATMAP_DIMENSIONS
+            },
+            dist_methods,
+            PAPER_HEATMAP_DIMENSIONS,
+            f"Rubric Dimension Score Distributions — {model_title}",
+            save_path=_save("dimension_score_distributions", result.model),
         )
         figures["rq2_scores"][model_title] = fig_grouped_dimension_bars(
             result.rq2_dimension_stats, spotlight, RQ2_ALL_DIMENSIONS,
@@ -3151,6 +3272,12 @@ def render_paper_html(report: PaperReport) -> str:
     parts.append("<h2>RQ2 — Response quality</h2>")
     _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ1&2 delta heatmap")
     _figure("rq2_heatmap_scores", "Score heatmap (all methods)", "rq2_heatmap_scores", "RQ1&2 score heatmap")
+    _figure(
+        "dimension_distributions",
+        "Rubric dimension score distributions",
+        "dimension_distributions",
+        "Rubric dimension score distributions",
+    )
     _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
     _figure(
         "rq2_scores_by_length",
