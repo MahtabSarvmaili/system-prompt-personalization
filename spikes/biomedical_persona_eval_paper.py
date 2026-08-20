@@ -98,6 +98,10 @@ _RQ3_TURN_SCALE = 1.5
 _RQ3_TURN_WIDTH_IN = 6.4 / _RQ3_TURN_SCALE
 _RQ3_TURN_PANEL_HEIGHT_IN = 3.5 / _RQ3_TURN_SCALE
 _RQ3_TURN_PAD_IN = 0.6 / _RQ3_TURN_SCALE
+# Fixed margin added around the tight bbox on every side. Kept small since the
+# tight bbox already hugs actual content — a wide suptitle still gets the room it
+# needs; this only trims the leftover margin beyond whatever is widest.
+_RQ3_TURN_PAD_INCHES = 0.02
 # Raster density raised in step with the shrink so the PNGs keep their pixel
 # dimensions and stay sharp when LaTeX scales them back up.
 _RQ3_TURN_DPI = round(200 * _RQ3_TURN_SCALE)
@@ -1444,9 +1448,11 @@ def fig_delta_by_turn(
     Carries no legend: use :func:`fig_method_legend` to emit a standalone one, so a
     row of these figures can share a single legend on the page.
 
-    In the balanced window every turn draws on the same conversations, so ``n`` is
-    stated once in the x-axis label and the ticks are bare turn numbers. Cohorts that
-    shrink across turns (the unbalanced figures) keep a per-tick ``n`` instead.
+    In the balanced window every turn draws on the same conversations, so the axis
+    label is trimmed to ``"Turn index (n = N)"`` and the ticks are bare turn numbers
+    — the window/cohort description lives in the figure's caption, not the image.
+    Cohorts that shrink across turns (the unbalanced figures) keep a per-tick ``n``
+    on the ticks instead and drop the axis-label note, since it would be misleading.
     """
     if panels is None:
         panels = ["rq1", "rq2"]
@@ -1546,18 +1552,15 @@ def fig_delta_by_turn(
         _style_ax(ax)
 
     fig.suptitle(title, fontsize=12)
-    n_note = (
-        f"n = {shared_n} available-case conversations"
-        if shared_n is not None
-        else "n = available-case conversations per turn"
-    )
-    fig.supxlabel(f"{xlabel}; {n_note}", fontsize=9)
-    fig.tight_layout()
+    axis_label = f"{xlabel} (n = {shared_n})" if shared_n is not None else xlabel
+    fig.supxlabel(axis_label, fontsize=9, y=0.0)
+    fig.tight_layout(pad=0.5)
     return _fig_to_data_uri(
         fig,
         save_path=save_path,
         dpi=_RQ3_TURN_DPI,
         inline_dpi=_RQ3_TURN_INLINE_DPI,
+        pad_inches=_RQ3_TURN_PAD_INCHES,
     )
 
 
@@ -1862,7 +1865,6 @@ def build_paper_report(
             [r.rq2_score_by_turn_unbalanced for r in model_results], spotlight, "mean_score"
         ),
     }
-    rq3_window_xlabel = f"Turn index (conversations with ≥{RQ3_WINDOW_TURNS} turns)"
     rq3_dim_score_ylims = {
         dim: _turn_value_ylim(
             [r.dimension_score_by_turn.get(dim, pd.DataFrame()) for r in model_results],
@@ -1985,7 +1987,6 @@ def build_paper_report(
                 {"rq1": result.rq1_delta_by_turn, "rq2": result.rq2_delta_by_turn},
                 personalized_spot,
                 f"RQ3: Personalization effect (Δ vs. Static) — {model_title}",
-                xlabel=rq3_window_xlabel,
                 save_path=_save("rq3_delta_by_turn", result.model),
                 rq="rq3",
             )
@@ -1996,7 +1997,6 @@ def build_paper_report(
                 f"RQ3: Scalar scores across turns — {model_title}",
                 value_column="mean_score",
                 ylabel="Mean score",
-                xlabel=rq3_window_xlabel,
                 zero_line=False,
                 ylims=rq3_score_ylims,
                 save_path=_save("rq3_scores_by_turn", result.model),
@@ -2037,7 +2037,6 @@ def build_paper_report(
                 f"RQ3: {dim_label} across turns — {model_title}",
                 value_column="mean_score",
                 ylabel="Mean score",
-                xlabel=rq3_window_xlabel,
                 zero_line=False,
                 ylims={dim: rq3_dim_score_ylims[dim]},
                 save_path=_save(f"rq3_scores_by_turn_{dim}", result.model),

@@ -1580,12 +1580,20 @@ def _fig_to_data_uri(
     save_path: Path | None = None,
     dpi: int = 200,
     inline_dpi: int = 150,
+    pad_inches: float = 0.1,
 ) -> str:
+    """Rasterize *fig* with ``bbox_inches="tight"``.
+
+    The tight bbox already crops to the actual rendered content, so whichever
+    element is widest (an axes or a long title/label) sets the horizontal extent;
+    ``pad_inches`` only controls the fixed margin added beyond that content on
+    every side, not how much of the canvas each element gets to keep.
+    """
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, format="png", dpi=dpi, bbox_inches="tight")
+        fig.savefig(save_path, format="png", dpi=dpi, bbox_inches="tight", pad_inches=pad_inches)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=inline_dpi, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=inline_dpi, bbox_inches="tight", pad_inches=pad_inches)
     plt.close(fig)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
