@@ -304,6 +304,39 @@ def _format_mean_pm_sem(
     return text
 
 
+def _format_signed_pm_sem(
+    mean: float,
+    sem: float,
+    *,
+    latex: bool = False,
+) -> str:
+    """Signed mean ± SEM (for paired Δ cells)."""
+    if pd.isna(mean) or pd.isna(sem):
+        return "---" if latex else "—"
+    if latex:
+        return f"{mean:+.3f} $\\pm$ {sem:.3f}"
+    return f"{mean:+.3f} ± {sem:.3f}"
+
+
+def _format_p_adj(p: float, *, latex: bool = False, star: bool = False) -> str:
+    """Holm-adjusted p-value; stars mark significance at 0.05."""
+    if pd.isna(p):
+        return "---" if latex else "—"
+    if p < 0.001:
+        text = "$<0.001$" if latex else "<0.001"
+    else:
+        text = f"{p:.3f}"
+    if star:
+        return rf"{text}$^*$" if latex else f"{text}*"
+    return text
+
+
+def _format_rank_biserial(value: float, *, latex: bool = False) -> str:
+    if pd.isna(value):
+        return "---" if latex else "—"
+    return f"{value:+.3f}"
+
+
 _PAPER_INTERPRETATION = {
     "selection": (
         "Spotlight methods are frozen once, then reused in every main-text figure. "
@@ -2992,6 +3025,7 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     spotlight = [m for m in report.selection.spotlight if m]
     all_method_tex: list[str] = []
     appendix_dim_tex: list[str] = []
+    inventory_tex: list[str] = []
     for result in report.model_results:
         model_dir = out_dir / result.label.replace("/", "_")
         _save_table(result.rq1_dimension_stats, model_dir, "rq1_dimension_stats")
@@ -3030,6 +3064,31 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _save_table(result.rq1_early_late_unbalanced, model_dir, "rq1_early_late_delta_unbalanced")
         _save_table(result.rq2_early_late_unbalanced, model_dir, "rq2_early_late_delta_unbalanced")
         all_methods = paper_candidate_methods(result.methods)
+        slug = paper_model_slug(result.label).lower()
+        for rq_key, name, dims, vs_df, stats_df in (
+            ("rq1", "rq1_inventory", RQ1_DIMENSIONS, result.rq1_vs_static, result.rq1_dimension_stats),
+            ("rq2", "rq2_inventory", RQ2_ALL_DIMENSIONS, result.rq2_vs_static, result.rq2_dimension_stats),
+        ):
+            inventory = _inventory_table(
+                vs_df, stats_df, methods=all_methods, dimensions=dims,
+            )
+            if inventory.empty:
+                continue
+            _save_table(inventory, model_dir, name)
+            inv_tex = render_inventory_latex(
+                result,
+                inventory,
+                rq=rq_key,
+                dimensions=dims,
+                methods=all_methods,
+                label=f"tab:{name.replace('_', '-')}-{slug}",
+            )
+            if not inv_tex:
+                continue
+            _write_tex(model_dir / f"{name}.tex", inv_tex)
+            inventory_tex.append(f"% --- {result.label} / {rq_key.upper()} ---")
+            inventory_tex.append(inv_tex.rstrip())
+            inventory_tex.append("")
         all_wide = build_rq3_single_model_score_table(result, all_methods)
         _save_table(all_wide, model_dir, "rq3_all_methods_scores_by_turn")
         all_tex = render_rq3_single_model_scores_latex(
@@ -3044,7 +3103,6 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         all_method_tex.append(f"% --- {result.label} ---")
         all_method_tex.append(all_tex.rstrip())
         all_method_tex.append("")
-        slug = paper_model_slug(result.label).lower()
         for rq_key, name, blocks in (
             ("rq1", "rq3_all_methods_rq1_dimensions_by_turn", _RQ3_RQ1_DIMENSION_BLOCKS),
             ("rq2", "rq3_all_methods_rq2_dimensions_by_turn", _RQ3_RQ2_DIMENSION_BLOCKS),
@@ -3140,19 +3198,142 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
             out_dir / "rq3_all_methods_dimension_scores_by_turn.tex",
             "\n".join(appendix_dim_tex).rstrip() + "\n",
         )
+    if inventory_tex:
+        _write_tex(
+            out_dir / "rq1_rq2_inventories.tex",
+            "\n".join(inventory_tex).rstrip() + "\n",
+        )
 
 
-def _inventory_table(result: PaperModelResult, vs_static: pd.DataFrame, stats: pd.DataFrame) -> pd.DataFrame:
-    """Join means with Δ vs. static for the full-method inventory table."""
-    merged = stats.merge(
-        vs_static[[
-            "dimension", "method", "mean_delta", "sem_delta", "rank_biserial",
-            "p_value", "p_adj", "significant", "n_paired", "low_power",
-        ]],
-        on=["dimension", "method"],
-        how="left",
+def _inventory_table(
+    vs_static: pd.DataFrame,
+    stats: pd.DataFrame,
+    *,
+    methods: list[str],
+    dimensions: list[str],
+) -> pd.DataFrame:
+    """Join means with Δ vs. static; rows follow *dimensions* then canonical *methods*."""
+    if stats.empty:
+        return pd.DataFrame()
+    delta_cols = [
+        "dimension", "method", "mean_delta", "sem_delta", "rank_biserial",
+        "p_value", "p_adj", "significant", "n_paired", "low_power",
+    ]
+    if vs_static.empty or not set(delta_cols).issubset(vs_static.columns):
+        merged = stats.copy()
+        for col in delta_cols:
+            if col not in merged.columns:
+                merged[col] = pd.NA
+    else:
+        merged = stats.merge(vs_static[delta_cols], on=["dimension", "method"], how="left")
+    dim_rank = {dim: i for i, dim in enumerate(dimensions)}
+    method_rank = {method: i for i, method in enumerate(methods)}
+    merged = merged[
+        merged["dimension"].isin(dim_rank) & merged["method"].isin(method_rank)
+    ].copy()
+    if merged.empty:
+        return merged
+    merged["_d"] = merged["dimension"].map(dim_rank)
+    merged["_m"] = merged["method"].map(method_rank)
+    return (
+        merged.sort_values(["_d", "_m"], kind="mergesort")
+        .drop(columns=["_d", "_m"])
+        .reset_index(drop=True)
     )
-    return merged.sort_values(["dimension", "mean_score"], ascending=[True, False]).reset_index(drop=True)
+
+
+def render_inventory_latex(
+    result: PaperModelResult,
+    inventory: pd.DataFrame,
+    *,
+    rq: str,
+    dimensions: list[str],
+    methods: list[str],
+    label: str,
+) -> str:
+    """One-model booktabs inventory: dimension blocks, canonical method rows."""
+    if inventory.empty or not methods or not dimensions:
+        return ""
+    n_tests = int(inventory["p_adj"].notna().sum()) if "p_adj" in inventory.columns else 0
+    if rq == "rq1":
+        rq_phrase = "RQ1 profile-adherence"
+        extra = ""
+    else:
+        rq_phrase = "RQ2 quality and safety"
+        extra = (
+            " Safety is included as its own block and is not part of the RQ2 quality scalar."
+        )
+    caption = (
+        f"{rq_phrase} inventory for {_latex_escape_text(result.label)}. "
+        "Rows are all nine system prompts (Static and the eight personalized methods) "
+        "within each dimension, in canonical order. Mean $\\pm$ SEM is the "
+        "conversation-level score. $\\Delta$ is the paired mean difference vs.\\ Static; "
+        "$r_{rb}$ is the rank-biserial effect size of that paired difference. "
+        "$p_{\\mathrm{adj}}$ is Holm-adjusted within this table "
+        f"({n_tests} tests: personalized methods $\\times$ dimensions). "
+        "$^*$ marks $p_{\\mathrm{adj}} < 0.05$. $n$ is conversations contributing to "
+        f"the mean.{extra}"
+    )
+    n_cols = 6
+    colspec = "lccccc"
+    headers = [
+        "Prompt",
+        "$n$",
+        r"Mean $\pm$ SEM",
+        r"$\Delta$ vs.\ Static",
+        r"$r_{rb}$",
+        r"$p_{\mathrm{adj}}$",
+    ]
+    lines = [
+        "% Requires \\usepackage{booktabs,graphicx}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\scriptsize",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{" + label + "}",
+        r"\resizebox{\linewidth}{!}{%",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    wrote_body = False
+    for dim in dimensions:
+        block = inventory[inventory["dimension"] == dim]
+        if block.empty:
+            continue
+        wrote_body = True
+        lines.append(r"\midrule")
+        lines.append(
+            rf"\multicolumn{{{n_cols}}}{{l}}{{\textit{{{_latex_escape_text(dimension_label(dim))}}}}} \\"
+        )
+        for method in methods:
+            sub = block[block["method"] == method]
+            if sub.empty:
+                continue
+            row = sub.iloc[0]
+            n_val = row["n_conversations"] if "n_conversations" in sub.columns else pd.NA
+            n_cell = "---" if pd.isna(n_val) else str(int(n_val))
+            sig = bool(row["significant"]) if pd.notna(row.get("significant", pd.NA)) else False
+            cells = [
+                paper_method_latex_label(method),
+                n_cell,
+                _format_mean_pm_sem(row["mean_score"], row["sem"], latex=True),
+                _format_signed_pm_sem(row["mean_delta"], row["sem_delta"], latex=True),
+                _format_rank_biserial(row["rank_biserial"], latex=True),
+                _format_p_adj(row["p_adj"], latex=True, star=sig),
+            ]
+            lines.append(" & ".join(cells) + r" \\")
+    if not wrote_body:
+        return ""
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def render_paper_html(report: PaperReport) -> str:
@@ -3240,7 +3421,12 @@ def render_paper_html(report: PaperReport) -> str:
     _figure("rq1_delta", "Paired Δ vs. Static", "rq1_delta", "RQ1 delta bars")
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
-        inventory = _inventory_table(result, result.rq1_vs_static, result.rq1_dimension_stats)
+        inventory = _inventory_table(
+            result.rq1_vs_static,
+            result.rq1_dimension_stats,
+            methods=paper_candidate_methods(result.methods),
+            dimensions=RQ1_DIMENSIONS,
+        )
         display = inventory.drop(columns=["method", "dimension"], errors="ignore")
         parts.append('<div class="table-scroll">')
         parts.append(
@@ -3287,7 +3473,12 @@ def render_paper_html(report: PaperReport) -> str:
     )
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
-        inventory = _inventory_table(result, result.rq2_vs_static, result.rq2_dimension_stats)
+        inventory = _inventory_table(
+            result.rq2_vs_static,
+            result.rq2_dimension_stats,
+            methods=paper_candidate_methods(result.methods),
+            dimensions=RQ2_ALL_DIMENSIONS,
+        )
         display = inventory.drop(columns=["method", "dimension"], errors="ignore")
         parts.append('<div class="table-scroll">')
         parts.append(
