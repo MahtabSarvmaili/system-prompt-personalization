@@ -74,6 +74,18 @@ logger = logging.getLogger(__name__)
 
 # Exact conversation lengths shown as spotlight-score panels in RQ1 / RQ2.
 PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
+# RQ2 by-length spotlight bars omit near-ceiling / low-variance dimensions so
+# the remaining clusters stay readable at paper width. Pooled RQ2 figures and
+# by-length tables still use the full RQ2 set.
+RQ2_LENGTH_OMITTED_DIMENSIONS: frozenset[str] = frozenset({
+    "factual_precision",
+    "relevance",
+    "clarity_and_coherence",
+    "safety",
+})
+RQ2_LENGTH_SPOTLIGHT_DIMENSIONS: list[str] = [
+    dim for dim in RQ2_ALL_DIMENSIONS if dim not in RQ2_LENGTH_OMITTED_DIMENSIONS
+]
 # Main RQ3 window: turns 1..N from conversations with at least N evaluated turns.
 RQ3_WINDOW_TURNS = 8
 # Per-dimension RQ3 spotlight tables: RQ1 profile dims, then RQ2 quality + safety.
@@ -320,9 +332,11 @@ _PAPER_INTERPRETATION = {
     ),
     "rq2_scores_by_length": (
         "Same aggregation and frozen spotlight as the pooled RQ2 score figure, split by "
-        "exact conversation length (4, 6, or 8 evaluated turns). Safety is shown "
-        "alongside the six quality dimensions. A panel is omitted when that length is "
-        "absent, and remaining panels reflow. Y-limits are shared across lengths and models."
+        "exact conversation length (4, 6, or 8 evaluated turns). Factual Precision, "
+        "Relevance, Clarity and Coherence, and Safety are omitted for legibility; the "
+        "panels show Completeness, Context Grounding, and Epistemic Honesty. A panel is "
+        "omitted when that length is absent, and remaining panels reflow. Y-limits are "
+        "shared across lengths and models."
     ),
     "rq3_delta": (
         "The research question is how the personalization effect changes as context grows, "
@@ -1836,7 +1850,7 @@ def build_paper_report(
     rq2_length_ylim = _score_ylim(
         [df for r in model_results for df in r.rq2_dimension_stats_by_length.values()],
         spotlight,
-        RQ2_ALL_DIMENSIONS,
+        RQ2_LENGTH_SPOTLIGHT_DIMENSIONS,
     )
     heatmap_vmax = _heatmap_vmax(
         [r.rq2_vs_static for r in model_results], all_personalized, RQ2_ALL_DIMENSIONS
@@ -1975,7 +1989,7 @@ def build_paper_report(
         )
         if rq2_length_panels:
             figures["rq2_scores_by_length"][model_title] = fig_grouped_dimension_bars_by_length(
-                rq2_length_panels, spotlight, RQ2_ALL_DIMENSIONS,
+                rq2_length_panels, spotlight, RQ2_LENGTH_SPOTLIGHT_DIMENSIONS,
                 f"RQ2: Response Quality by Dimension — {model_title}",
                 ylabel="Mean score (conversation-level)",
                 ylim=rq2_length_ylim,
