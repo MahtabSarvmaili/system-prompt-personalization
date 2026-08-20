@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -74,6 +75,14 @@ logger = logging.getLogger(__name__)
 
 # Exact conversation lengths shown as spotlight-score panels in RQ1 / RQ2.
 PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
+# 4-turn conversations outnumber 6- and 8-turn ones. Length-split spotlight
+# figures (and their companion tables) draw a fixed-size random subset from the
+# intersection of 4-turn conversation_ids across generation models, so every
+# model shows the same conversations and the 4-turn panel is not over-weighted.
+# Seed is constant so the same inputs yield the same subset on every run.
+# Sampling is over sorted conversation_ids, not record order.
+PAPER_4TURN_LENGTH_SAMPLE_N = 22
+PAPER_4TURN_LENGTH_SAMPLE_SEED = 20260820
 # RQ2 by-length spotlight bars omit near-ceiling / low-variance dimensions so
 # the remaining clusters stay readable at paper width. Pooled RQ2 figures and
 # by-length tables still use the full RQ2 set.
@@ -306,9 +315,14 @@ _PAPER_INTERPRETATION = {
     ),
     "rq1_scores_by_length": (
         "Same aggregation and frozen spotlight as the pooled RQ1 score figure, split by "
-        "exact conversation length (4, 6, or 8 evaluated turns). A panel is omitted when "
-        "that length is absent, and remaining panels reflow. Y-limits are shared across "
-        "lengths and generation models. Scores are never pooled across models."
+        "exact conversation length (4, 6, or 8 evaluated turns). The 4-turn panel uses "
+        "conversations shared by every generation model. When that intersection has more "
+        f"than {PAPER_4TURN_LENGTH_SAMPLE_N} conversations, a random subsample of "
+        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}) "
+        "so the shortest cohort does not dominate and every model shows the same IDs. "
+        "A panel is omitted when that length is absent, and remaining panels reflow. "
+        "Y-limits are shared across lengths and generation models. Scores are never "
+        "pooled across models."
     ),
     "rq1_delta": (
         "Paired per-conversation mean difference from Static. Positive values favor "
@@ -334,9 +348,13 @@ _PAPER_INTERPRETATION = {
         "Same aggregation and frozen spotlight as the pooled RQ2 score figure, split by "
         "exact conversation length (4, 6, or 8 evaluated turns). Factual Precision, "
         "Relevance, Clarity and Coherence, and Safety are omitted for legibility; the "
-        "panels show Completeness, Context Grounding, and Epistemic Honesty. A panel is "
-        "omitted when that length is absent, and remaining panels reflow. Y-limits are "
-        "shared across lengths and models."
+        "panels show Completeness, Context Grounding, and Epistemic Honesty. The 4-turn "
+        "panel uses conversations shared by every generation model. When that intersection "
+        f"has more than {PAPER_4TURN_LENGTH_SAMPLE_N} conversations, a random subsample of "
+        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}) "
+        "so the shortest cohort does not dominate and every model shows the same IDs. "
+        "A panel is omitted when that length is absent, and remaining panels reflow. "
+        "Y-limits are shared across lengths and models."
     ),
     "rq3_delta": (
         "The research question is how the personalization effect changes as context grows, "
@@ -404,6 +422,81 @@ def split_cohort_by_length(
         if rec.num_turns in lengths:
             by_length.setdefault(rec.num_turns, []).append(rec)
     return {length: by_length[length] for length in lengths if length in by_length}
+
+
+def four_turn_conversation_ids(cohort: list[ConversationRecord]) -> set[str]:
+    """Unique conversation_ids with exactly four evaluated turns."""
+    return {rec.conversation_id for rec in cohort if rec.num_turns == 4}
+
+
+def sample_conversation_ids(
+    ids: Iterable[str],
+    *,
+    n: int,
+    seed: int,
+) -> set[str]:
+    """Draw *n* IDs with a fixed RNG seed, or return all IDs when there are fewer.
+
+    IDs are sorted before sampling so discovery order cannot change the draw.
+    """
+    unique = sorted(set(ids))
+    if len(unique) <= n:
+        return set(unique)
+    return set(random.Random(seed).sample(unique, n))
+
+
+def select_shared_4turn_sample(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    *,
+    n: int = PAPER_4TURN_LENGTH_SAMPLE_N,
+    seed: int = PAPER_4TURN_LENGTH_SAMPLE_SEED,
+) -> set[str]:
+    """Conversation_ids kept in every model's 4-turn length-split spotlight panel.
+
+    The pool is the intersection of 4-turn IDs across generation models, so
+    Hermes and Gemma (etc.) show the same conversations. When the intersection
+    is larger than *n*, a seeded random subset is drawn.
+    """
+    id_sets = [four_turn_conversation_ids(cohort) for cohort in model_cohorts.values()]
+    if not id_sets:
+        return set()
+    shared = id_sets[0].intersection(*id_sets[1:])
+    if not shared:
+        if any(id_sets):
+            logger.info(
+                "No 4-turn conversations shared across generation models; "
+                "omitting 4-turn length-split panels."
+            )
+        return set()
+    chosen = sample_conversation_ids(shared, n=n, seed=seed)
+    if len(shared) > n:
+        logger.info(
+            "Shared 4-turn length-split subsample: %d of %d conversations "
+            "from the cross-model intersection (seed=%d)",
+            len(chosen),
+            len(shared),
+            seed,
+        )
+    elif len(model_cohorts) > 1:
+        logger.info(
+            "Using all %d 4-turn conversations shared across generation models",
+            len(chosen),
+        )
+    return chosen
+
+
+def apply_length_figure_subsampling(
+    length_cohorts: dict[int, list[ConversationRecord]],
+    keep_ids: set[str],
+) -> dict[int, list[ConversationRecord]]:
+    """Restrict the 4-turn length-split cohort to the shared sampled IDs."""
+    recs = length_cohorts.get(4)
+    if recs is None:
+        return length_cohorts
+    sampled = [rec for rec in recs if rec.conversation_id in keep_ids]
+    if not sampled:
+        return {length: recs for length, recs in length_cohorts.items() if length != 4}
+    return {**length_cohorts, 4: sampled}
 
 
 def length_panel_title(length: int, n_conversations: int) -> str:
@@ -1678,6 +1771,7 @@ def _process_model(
     baseline: str,
     alpha: float,
     min_conversations: int,
+    four_turn_keep_ids: set[str],
 ) -> PaperModelResult:
     methods = paper_candidate_methods({m for rec in cohort for m in rec.methods})
     n_conversations = len({rec.conversation_id for rec in cohort})
@@ -1739,7 +1833,9 @@ def _process_model(
         )[0]
         for dim in RQ3_TABLE_DIMENSIONS
     }
-    length_cohorts = split_cohort_by_length(cohort)
+    length_cohorts = apply_length_figure_subsampling(
+        split_cohort_by_length(cohort), four_turn_keep_ids
+    )
     n_conversations_by_length = {
         length: len({rec.conversation_id for rec in recs})
         for length, recs in length_cohorts.items()
@@ -1802,6 +1898,7 @@ def build_paper_report(
     selection = select_representative_methods(
         model_cohorts, baseline=baseline, freeze_model=freeze_model
     )
+    four_turn_keep_ids = select_shared_4turn_sample(model_cohorts)
     model_results = [
         _process_model(
             model,
@@ -1809,6 +1906,7 @@ def build_paper_report(
             baseline=baseline,
             alpha=alpha,
             min_conversations=min_conversations,
+            four_turn_keep_ids=four_turn_keep_ids,
         )
         for model, cohort in model_cohorts.items()
     ]
