@@ -2190,6 +2190,13 @@ _RQ3_SCORE_TABLE_BLOCKS: tuple[tuple[str, str, str], ...] = (
 _RQ3_COMBINED_DIMENSION_BLOCKS: tuple[tuple[str, str, str], ...] = tuple(
     (dim, dimension_label(dim), dim) for dim in RQ3_GRAPH_DIMENSIONS
 )
+# Appendix: all-method, single-model tables split by research question.
+_RQ3_RQ1_DIMENSION_BLOCKS: tuple[tuple[str, str, str], ...] = tuple(
+    (dim, dimension_label(dim), dim) for dim in RQ1_DIMENSIONS
+)
+_RQ3_RQ2_DIMENSION_BLOCKS: tuple[tuple[str, str, str], ...] = tuple(
+    (dim, dimension_label(dim), dim) for dim in RQ2_ALL_DIMENSIONS
+)
 
 
 def _score_by_turn_ids(df: pd.DataFrame) -> list[str]:
@@ -2561,6 +2568,41 @@ def _rq3_combined_dimension_caption(
     )
 
 
+def _rq3_appendix_all_methods_dimension_caption(
+    result: PaperModelResult,
+    *,
+    rq: str,
+    blocks: tuple[tuple[str, str, str], ...],
+    shared_n: int | None = None,
+) -> str:
+    """Caption for a one-model, all-prompt, stacked-dimension appendix table."""
+    metrics = ", ".join(
+        _latex_escape_text(dimension_label(dim)) for dim, _h, _a in blocks
+    )
+    n_note = (
+        "is shared by every turn and dimension, so it is stated once in the header"
+        if shared_n is not None
+        else "is reported per turn"
+    )
+    if rq == "rq1":
+        rq_phrase = "RQ1 profile-adherence"
+        extra = ""
+    else:
+        rq_phrase = "RQ2 quality and safety"
+        extra = (
+            " Safety is shown as its own block and is not part of the RQ2 quality scalar."
+        )
+    return (
+        f"{rq_phrase} means $\\pm$ SEM by turn for {_latex_escape_text(result.label)}. "
+        f"Metrics are {metrics}. Columns are all nine system prompts (Static and the "
+        "eight personalized methods). Bold marks the highest conversation-pooled mean "
+        "on that turn, computed separately within each dimension block; ties are all "
+        f"bolded. $n$ is available-case among conversations with at least "
+        f"{RQ3_WINDOW_TURNS} evaluated turns and {n_note}; only turns "
+        f"1–{RQ3_WINDOW_TURNS} are shown.{extra}"
+    )
+
+
 def _rq3_method_column(method: str) -> str:
     return paper_method_plain_abbrev(method)
 
@@ -2795,6 +2837,7 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     _save_table(report.selection.justification, out_dir, "spotlight_selection")
     spotlight = [m for m in report.selection.spotlight if m]
     all_method_tex: list[str] = []
+    appendix_dim_tex: list[str] = []
     for result in report.model_results:
         model_dir = out_dir / result.label.replace("/", "_")
         _save_table(result.rq1_dimension_stats, model_dir, "rq1_dimension_stats")
@@ -2847,6 +2890,34 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         all_method_tex.append(f"% --- {result.label} ---")
         all_method_tex.append(all_tex.rstrip())
         all_method_tex.append("")
+        slug = paper_model_slug(result.label).lower()
+        for rq_key, name, blocks in (
+            ("rq1", "rq3_all_methods_rq1_dimensions_by_turn", _RQ3_RQ1_DIMENSION_BLOCKS),
+            ("rq2", "rq3_all_methods_rq2_dimensions_by_turn", _RQ3_RQ2_DIMENSION_BLOCKS),
+        ):
+            dim_wide = build_rq3_spotlight_score_table(
+                [result], all_methods, blocks=blocks, id_column="dimension",
+            )
+            if dim_wide.empty:
+                continue
+            _save_table(dim_wide, model_dir, name)
+            shared_n = _rq3_uniform_n([result], all_methods, blocks)
+            rq_tex = render_rq3_spotlight_scores_latex(
+                [result],
+                all_methods,
+                blocks=blocks,
+                caption=_rq3_appendix_all_methods_dimension_caption(
+                    result, rq=rq_key, blocks=blocks, shared_n=shared_n,
+                ),
+                label=f"tab:{name.replace('_', '-')}-{slug}",
+                n_in_header=True,
+            )
+            if not rq_tex:
+                continue
+            _write_tex(model_dir / f"{name}.tex", rq_tex)
+            appendix_dim_tex.append(f"% --- {result.label} / {rq_key.upper()} ---")
+            appendix_dim_tex.append(rq_tex.rstrip())
+            appendix_dim_tex.append("")
     wide = build_rq3_spotlight_score_table(report.model_results, spotlight)
     _save_table(wide, out_dir, "rq3_spotlight_scores_by_turn")
     _write_tex(
@@ -2909,6 +2980,11 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
         _write_tex(
             out_dir / "rq3_all_methods_scores_by_turn.tex",
             "\n".join(all_method_tex).rstrip() + "\n",
+        )
+    if appendix_dim_tex:
+        _write_tex(
+            out_dir / "rq3_all_methods_dimension_scores_by_turn.tex",
+            "\n".join(appendix_dim_tex).rstrip() + "\n",
         )
 
 
