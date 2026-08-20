@@ -1574,12 +1574,18 @@ def aggregate_pairwise_win_rates(
 # ---------------------------------------------------------------------------
 
 
-def _fig_to_data_uri(fig: plt.Figure, *, save_path: Path | None = None) -> str:
+def _fig_to_data_uri(
+    fig: plt.Figure,
+    *,
+    save_path: Path | None = None,
+    dpi: int = 200,
+    inline_dpi: int = 150,
+) -> str:
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, format="png", dpi=200, bbox_inches="tight")
+        fig.savefig(save_path, format="png", dpi=dpi, bbox_inches="tight")
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=inline_dpi, bbox_inches="tight")
     plt.close(fig)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"

@@ -90,6 +90,23 @@ _LENGTH_PANEL_WIDTH_IN = 2.2
 _LENGTH_PANEL_HEIGHT_IN = 2.55
 _LENGTH_YLABEL_IN = 0.55
 
+# RQ3 turn-index canvas, shrunk from the original 6.4 x (3.5n + 0.6) inches while
+# type sizes stay put, so the unchanged 8–12 pt labels print larger once the figure
+# is placed at a fixed column width. Still ~1.9x roomier per panel than the
+# by-length panels above, which would squash these line plots.
+_RQ3_TURN_SCALE = 1.5
+_RQ3_TURN_WIDTH_IN = 6.4 / _RQ3_TURN_SCALE
+_RQ3_TURN_PANEL_HEIGHT_IN = 3.5 / _RQ3_TURN_SCALE
+_RQ3_TURN_PAD_IN = 0.6 / _RQ3_TURN_SCALE
+# Raster density raised in step with the shrink so the PNGs keep their pixel
+# dimensions and stay sharp when LaTeX scales them back up.
+_RQ3_TURN_DPI = round(200 * _RQ3_TURN_SCALE)
+_RQ3_TURN_INLINE_DPI = round(150 * _RQ3_TURN_SCALE)
+# Standalone method legends span the text width so one can head a row of figures.
+_RQ3_LEGEND_WIDTH_IN = 7.0
+# Key used in the figures map for images that do not vary by generation model.
+SHARED_FIGURE_KEY = "shared"
+
 # Compact axis/legend labels for paper figures (tables keep the full names).
 PAPER_DIMENSION_ABBREV: dict[str, str] = {
     "factual_precision": "FaPr",
@@ -1414,7 +1431,7 @@ def fig_delta_by_turn(
     *,
     value_column: str = "mean_delta",
     ylabel: str = "Paired mean Δ vs. Static",
-    xlabel: str = "Turn index (n = conversations with that turn)",
+    xlabel: str = "Turn index",
     zero_line: bool = True,
     ylims: dict[str, tuple[float, float]] | None = None,
     save_path: Path | None = None,
@@ -1422,7 +1439,15 @@ def fig_delta_by_turn(
     panels: list[str] | None = None,
     panel_labels: dict[str, str] | None = None,
 ) -> str:
-    """Turn-index lines for one generation model (RQ1 / RQ2 panels by default)."""
+    """Turn-index lines for one generation model (RQ1 / RQ2 panels by default).
+
+    Carries no legend: use :func:`fig_method_legend` to emit a standalone one, so a
+    row of these figures can share a single legend on the page.
+
+    In the balanced window every turn draws on the same conversations, so ``n`` is
+    stated once in the x-axis label and the ticks are bare turn numbers. Cohorts that
+    shrink across turns (the unbalanced figures) keep a per-tick ``n`` instead.
+    """
     if panels is None:
         panels = ["rq1", "rq2"]
     if panel_labels is None:
@@ -1433,10 +1458,27 @@ def fig_delta_by_turn(
     if not methods:
         return _empty_figure(title, "No per-turn scores available")
 
+    def _turn_cohorts(panel: str) -> dict[str, int]:
+        df = by_scalar.get(panel, pd.DataFrame())
+        if df.empty or value_column not in df.columns or "n_turn_cohort" not in df.columns:
+            return {}
+        sizes: dict[str, int] = {}
+        for tid, sub in df.groupby("turn_id"):
+            largest = sub["n_turn_cohort"].max()
+            if pd.notna(largest):
+                sizes[str(tid)] = int(largest)
+        return sizes
+
+    cohort_sizes = {n for panel in panels for n in _turn_cohorts(panel).values()}
+    shared_n = cohort_sizes.pop() if len(cohort_sizes) == 1 else None
+
     fig, axes = plt.subplots(
         len(panels),
         1,
-        figsize=(6.4, 3.5 * len(panels) + 0.6),
+        figsize=(
+            _RQ3_TURN_WIDTH_IN,
+            _RQ3_TURN_PANEL_HEIGHT_IN * len(panels) + _RQ3_TURN_PAD_IN,
+        ),
         sharex=False,
         squeeze=False,
     )
@@ -1486,7 +1528,12 @@ def fig_delta_by_turn(
         if zero_line:
             ax.axhline(0, color="#333", linewidth=0.8)
         ax.set_xticks(x)
-        ax.set_xticklabels([f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=8)
+        if shared_n is not None:
+            ax.set_xticklabels([str(tid) for tid in turn_ids], fontsize=8)
+        else:
+            ax.set_xticklabels(
+                [f"{tid}\n(n={n_by_turn[tid]})" for tid in turn_ids], fontsize=8
+            )
         if ylims and panel in ylims:
             ax.set_ylim(*ylims[panel])
         elif panel_lows:
@@ -1499,10 +1546,64 @@ def fig_delta_by_turn(
         _style_ax(ax)
 
     fig.suptitle(title, fontsize=12)
-    fig.supxlabel(xlabel, fontsize=9)
-    _add_method_legend(fig, axes_flat[0], len(methods))
+    n_note = (
+        f"n = {shared_n} available-case conversations"
+        if shared_n is not None
+        else "n = available-case conversations per turn"
+    )
+    fig.supxlabel(f"{xlabel}; {n_note}", fontsize=9)
     fig.tight_layout()
-    return _fig_to_data_uri(fig, save_path=save_path)
+    return _fig_to_data_uri(
+        fig,
+        save_path=save_path,
+        dpi=_RQ3_TURN_DPI,
+        inline_dpi=_RQ3_TURN_INLINE_DPI,
+    )
+
+
+def fig_method_legend(
+    methods: list[str],
+    *,
+    rq: str | None = None,
+    save_path: Path | None = None,
+) -> str:
+    """Legend-only image matching the turn-index line styling.
+
+    Emitted separately from the plots so several figures placed side by side on a
+    page can share one legend. Entries are spread across the text width in a single
+    row; ``bbox_inches="tight"`` then trims the surrounding blank height.
+    """
+    if not methods:
+        return _empty_figure("Method legend", "No methods available")
+    fig = plt.figure(figsize=(_RQ3_LEGEND_WIDTH_IN, 0.35))
+    handles = [
+        plt.Line2D(
+            [],
+            [],
+            color=paper_method_color(method, rq),
+            marker="o",
+            markersize=3.5,
+            linewidth=1.6 if method == "static" else 1.3,
+            label=paper_method_label(method),
+        )
+        for method in methods
+    ]
+    fig.legend(
+        handles,
+        [h.get_label() for h in handles],
+        loc="center",
+        bbox_to_anchor=(0.0, 0.0, 1.0, 1.0),
+        mode="expand",
+        ncol=len(methods),
+        frameon=False,
+        fontsize=9,
+    )
+    return _fig_to_data_uri(
+        fig,
+        save_path=save_path,
+        dpi=_RQ3_TURN_DPI,
+        inline_dpi=_RQ3_TURN_INLINE_DPI,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1712,6 +1813,12 @@ def build_paper_report(
             return None
         return figure_dir / f"{name}_{paper_model_slug(model)}.png"
 
+    def _save_shared(name: str) -> Path | None:
+        """Path for a figure that is identical across generation models."""
+        if figure_dir is None:
+            return None
+        return figure_dir / f"{name}.png"
+
     rq1_ylim = _score_ylim(
         [r.rq1_dimension_stats for r in model_results], spotlight, RQ1_DIMENSIONS
     )
@@ -1755,10 +1862,7 @@ def build_paper_report(
             [r.rq2_score_by_turn_unbalanced for r in model_results], spotlight, "mean_score"
         ),
     }
-    rq3_window_xlabel = (
-        f"Turn index (conversations with ≥{RQ3_WINDOW_TURNS} turns; "
-        "n = available-case conversations)"
-    )
+    rq3_window_xlabel = f"Turn index (conversations with ≥{RQ3_WINDOW_TURNS} turns)"
     rq3_dim_score_ylims = {
         dim: _turn_value_ylim(
             [r.dimension_score_by_turn.get(dim, pd.DataFrame()) for r in model_results],
@@ -1798,6 +1902,22 @@ def build_paper_report(
         figures[f"rq3_scores_{dim}"] = {}
     if gen_tmpl_methods:
         figures["generated_template"] = {}
+
+    # The RQ3 turn-index plots carry no legend of their own. Two are needed because
+    # the score panels include Static while the Δ panels use it as the reference and
+    # never draw it; neither depends on the generation model, so they are built once.
+    if spotlight:
+        figures["rq3_legend_scores"] = {
+            SHARED_FIGURE_KEY: fig_method_legend(
+                spotlight, rq="rq3", save_path=_save_shared("rq3_legend_scores")
+            )
+        }
+    if personalized_spot:
+        figures["rq3_legend_delta"] = {
+            SHARED_FIGURE_KEY: fig_method_legend(
+                personalized_spot, rq="rq3", save_path=_save_shared("rq3_legend_delta")
+            )
+        }
 
     for result in model_results:
         model_title = result.label
@@ -2858,6 +2978,31 @@ def render_paper_html(report: PaperReport) -> str:
             f'(main {RQ3_WINDOW_TURNS}-turn window): '
             f'{escape(", ".join(report.skipped_turns))}</div>'
         )
+    def _shared_legend(key: str, caption: str) -> None:
+        uri = (report.figures.get(key) or {}).get(SHARED_FIGURE_KEY)
+        if not uri:
+            return
+        parts.append(
+            f'<div class="figure-block"><img src="{uri}" alt="{escape(caption)}">'
+            f'<p class="interp">{escape(caption)}</p></div>'
+        )
+
+    parts.append('<h3 class="subhead">Method legends</h3>')
+    parts.append(
+        '<div class="interp">'
+        "The RQ3 turn-index figures below are exported without a legend so a row of "
+        "them can share one on the page. Static is the reference in the Δ figures and "
+        "is not drawn there, so those use the second legend."
+        "</div>"
+    )
+    _shared_legend(
+        "rq3_legend_scores",
+        "Legend for the absolute-score and per-dimension figures (includes Static).",
+    )
+    _shared_legend(
+        "rq3_legend_delta",
+        "Legend for the Δ vs. Static figures (Static omitted; it is the reference).",
+    )
     _figure("rq3_delta", "Δ vs. Static by turn", "rq3_delta", "RQ3 delta by turn")
     _figure("rq3_scores", "Absolute scores by turn", "rq3_scores", "RQ3 scores by turn")
     parts.append('<div class="interp">' + _PAPER_INTERPRETATION["rq3_scores_table"] + "</div>")
