@@ -99,6 +99,8 @@ RQ2_LENGTH_SPOTLIGHT_DIMENSIONS: list[str] = [
 RQ3_WINDOW_TURNS = 8
 # Per-dimension RQ3 spotlight tables: RQ1 profile dims, then RQ2 quality + safety.
 RQ3_TABLE_DIMENSIONS: list[str] = [*RQ1_DIMENSIONS, *RQ2_ALL_DIMENSIONS]
+# RQ2 heatmaps show the full rubric, not only the RQ2 quality + safety rows.
+PAPER_HEATMAP_DIMENSIONS: list[str] = RQ3_TABLE_DIMENSIONS
 # Absolute-score companion line plots for a subset of the per-dimension tables.
 RQ3_GRAPH_DIMENSIONS: tuple[str, ...] = (
     "preference_alignment",
@@ -331,12 +333,14 @@ _PAPER_INTERPRETATION = {
         "methods × 3 dimensions)."
     ),
     "rq2_heatmap": (
-        "Cell color is the paired mean difference from Static on that quality dimension. "
-        "Every personalized method is shown so a quality regression cannot hide in the "
+        "Cell color is the paired mean difference from Static on that rubric dimension. "
+        "Rows are all ten metrics (RQ1 profile-adherence, then RQ2 quality and safety). "
+        "Every personalized method is shown so a regression cannot hide in the "
         "spotlight subset. Diverging colormap is centered at zero."
     ),
     "rq2_heatmap_scores": (
-        "Cell color is the conversation-level mean score (0–1) on that quality dimension. "
+        "Cell color is the conversation-level mean score (0–1) on that rubric dimension. "
+        "Rows are all ten metrics (RQ1 profile-adherence, then RQ2 quality and safety). "
         "Static is included as the first column. Colormap limits are shared across models "
         "so the two images remain comparable."
     ),
@@ -1442,6 +1446,20 @@ def fig_grouped_delta_bars(
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
+def _contrasting_text_color(rgba: tuple[float, ...]) -> str:
+    """White or black based on Rec. 709 luminance of a colormap RGBA sample."""
+    r, g, b = rgba[0], rgba[1], rgba[2]
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "white" if luminance < 0.5 else "black"
+
+
+def _heatmap_cell_text_color(im: Any, value: float) -> str:
+    """Text color that contrasts with the heatmap cell behind *value*."""
+    if math.isnan(value):
+        return "black"
+    return _contrasting_text_color(im.cmap(im.norm(value)))
+
+
 def fig_delta_heatmap(
     delta_df: pd.DataFrame,
     methods: list[str],
@@ -1479,7 +1497,10 @@ def fig_delta_heatmap(
         for j in range(len(methods)):
             value = matrix[i, j]
             text = f"{value:+.2f}" if not math.isnan(value) else "—"
-            ax.text(j, i, text, ha="center", va="center", fontsize=7, color="black")
+            ax.text(
+                j, i, text, ha="center", va="center", fontsize=7,
+                color=_heatmap_cell_text_color(im, value),
+            )
     fig.colorbar(im, ax=ax, shrink=0.8, label="Paired mean Δ vs. Static")
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
@@ -1529,7 +1550,10 @@ def fig_score_heatmap(
         for j in range(len(methods)):
             value = matrix[i, j]
             text = f"{value:.2f}" if not math.isnan(value) else "—"
-            ax.text(j, i, text, ha="center", va="center", fontsize=7, color="black")
+            ax.text(
+                j, i, text, ha="center", va="center", fontsize=7,
+                color=_heatmap_cell_text_color(im, value),
+            )
     fig.colorbar(im, ax=ax, shrink=0.8, label="Mean score")
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
@@ -1951,15 +1975,20 @@ def build_paper_report(
         RQ2_LENGTH_SPOTLIGHT_DIMENSIONS,
     )
     heatmap_vmax = _heatmap_vmax(
-        [r.rq2_vs_static for r in model_results], all_personalized, RQ2_ALL_DIMENSIONS
+        [pd.concat([r.rq1_vs_static, r.rq2_vs_static], ignore_index=True) for r in model_results],
+        all_personalized,
+        PAPER_HEATMAP_DIMENSIONS,
     )
     heatmap_methods = order_methods(
         {baseline, *all_personalized} if baseline else all_personalized
     )
     heatmap_score_limits = _score_heatmap_limits(
-        [r.rq2_dimension_stats for r in model_results],
+        [
+            pd.concat([r.rq1_dimension_stats, r.rq2_dimension_stats], ignore_index=True)
+            for r in model_results
+        ],
         heatmap_methods,
-        RQ2_ALL_DIMENSIONS,
+        PAPER_HEATMAP_DIMENSIONS,
     )
     rq3_score_ylims = {
         "rq1": _turn_value_ylim(
@@ -2062,14 +2091,18 @@ def build_paper_report(
             rq="rq1",
         )
         figures["rq2_heatmap"][model_title] = fig_delta_heatmap(
-            result.rq2_vs_static, all_personalized, RQ2_ALL_DIMENSIONS,
-            f"RQ2: Quality Δ vs. Static — {model_title}",
+            pd.concat([result.rq1_vs_static, result.rq2_vs_static], ignore_index=True),
+            all_personalized,
+            PAPER_HEATMAP_DIMENSIONS,
+            f"RQ1&2: Δ vs. Static by Dimension — {model_title}",
             vmax=heatmap_vmax,
             save_path=_save("rq2_delta_heatmap_all_methods", result.model),
         )
         figures["rq2_heatmap_scores"][model_title] = fig_score_heatmap(
-            result.rq2_dimension_stats, heatmap_methods, RQ2_ALL_DIMENSIONS,
-            f"RQ2: Quality scores — {model_title}",
+            pd.concat([result.rq1_dimension_stats, result.rq2_dimension_stats], ignore_index=True),
+            heatmap_methods,
+            PAPER_HEATMAP_DIMENSIONS,
+            f"RQ1&2: Scores by Dimension — {model_title}",
             vmin=heatmap_score_limits[0],
             vmax=heatmap_score_limits[1],
             save_path=_save("rq2_score_heatmap_all_methods", result.model),
@@ -3116,8 +3149,8 @@ def render_paper_html(report: PaperReport) -> str:
 
     parts.append('<section class="level" id="rq2">')
     parts.append("<h2>RQ2 — Response quality</h2>")
-    _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ2 delta heatmap")
-    _figure("rq2_heatmap_scores", "Score heatmap (all methods)", "rq2_heatmap_scores", "RQ2 score heatmap")
+    _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ1&2 delta heatmap")
+    _figure("rq2_heatmap_scores", "Score heatmap (all methods)", "rq2_heatmap_scores", "RQ1&2 score heatmap")
     _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
     _figure(
         "rq2_scores_by_length",
