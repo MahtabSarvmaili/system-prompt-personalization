@@ -88,12 +88,21 @@ logger = logging.getLogger(__name__)
 # Exact conversation lengths shown as spotlight-score panels in RQ1 / RQ2.
 PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
 # 4-turn conversations outnumber 6- and 8-turn ones. Length-split spotlight
-# figures (and their companion tables) draw a fixed-size random subset from the
-# intersection of 4-turn conversation_ids across generation models, so every
-# model shows the same conversations and the 4-turn panel is not over-weighted.
-# The draw is stratified ~half BioASQ / ~half MASH-QA. Seed is constant so the
-# same inputs yield the same subset on every run. Sampling is over sorted
-# conversation_ids within each dataset, not record order.
+# figures (and their companion tables) draw from the intersection of 4-turn
+# conversation_ids across generation models, so every model shows the same
+# conversations and the 4-turn panel is not over-weighted.
+#
+# The pool is restricted to BioASQ because MASH-QA is almost entirely 4-turn:
+# every 6- and 8-turn conversation is BioASQ, so admitting MASH-QA here would
+# make the 4-turn panel differ from the others in source dataset as well as in
+# length, and length is the variable those panels are meant to isolate. When no
+# conversation from these datasets is shared, the draw falls back to the whole
+# intersection, stratified across datasets.
+PAPER_4TURN_LENGTH_SAMPLE_DATASETS: tuple[str, ...] = ("BioASQ",)
+# Cap on the 4-turn panel. The eligible pool is usually smaller than this, in
+# which case every shared conversation is kept and no random draw happens. The
+# seed is constant so the same inputs yield the same subset on every run;
+# sampling is over sorted conversation_ids, not record order.
 PAPER_4TURN_LENGTH_SAMPLE_N = 22
 PAPER_4TURN_LENGTH_SAMPLE_SEED = 12345
 # RQ2 by-length spotlight bars omit near-ceiling / low-variance dimensions so
@@ -359,6 +368,65 @@ def _format_rank_biserial(value: float, *, latex: bool = False) -> str:
     return f"{value:+.3f}"
 
 
+def four_turn_sample_pool(
+    shared_ids: Iterable[str],
+    datasets: tuple[str, ...] = PAPER_4TURN_LENGTH_SAMPLE_DATASETS,
+) -> tuple[set[str], bool]:
+    """The 4-turn IDs eligible for the length-figure panel, and whether restricted.
+
+    Restricts *shared_ids* to *datasets* when any of them are present, so the
+    4-turn panel matches the longer panels' source dataset. Falls back to the
+    unrestricted set (second element False) when the restriction would empty
+    the pool.
+    """
+    ids = set(shared_ids)
+    if not datasets:
+        return ids, False
+    preferred = {cid for cid in ids if infer_dataset(cid) in datasets}
+    if preferred:
+        return preferred, True
+    return ids, False
+
+
+def four_turn_dataset_scope() -> str:
+    """Prose for the dataset restriction on the 4-turn length-figure panel."""
+    datasets = PAPER_4TURN_LENGTH_SAMPLE_DATASETS
+    if not datasets:
+        return "across source datasets"
+    if len(datasets) == 1:
+        return f"{datasets[0]} only"
+    return " and ".join([", ".join(datasets[:-1]), datasets[-1]]) + " only"
+
+
+def four_turn_sample_rule() -> str:
+    """How the 4-turn length-figure cohort is chosen, without realized counts."""
+    return (
+        f"The 4-turn panel uses conversations shared by every generation model, "
+        f"{four_turn_dataset_scope()}, so that it matches the longer panels' source "
+        f"dataset and length is the only thing that changes across panels. It is "
+        f"capped at {PAPER_4TURN_LENGTH_SAMPLE_N} conversations (seed "
+        f"{PAPER_4TURN_LENGTH_SAMPLE_SEED}) so the shortest cohort cannot dominate; "
+        f"below that cap every shared conversation is kept."
+    )
+
+
+def four_turn_sample_description(
+    pool_n: int,
+    sample_n: int,
+    seed: int = PAPER_4TURN_LENGTH_SAMPLE_SEED,
+) -> str:
+    """Noun phrase for the realized 4-turn cohort, for captions and prose."""
+    scope = four_turn_dataset_scope()
+    if pool_n and sample_n < pool_n:
+        return (
+            f"a seeded random subsample of {sample_n} of the {pool_n} 4-turn "
+            f"conversations shared across generation models ({scope}; seed {seed})"
+        )
+    return (
+        f"all {sample_n} 4-turn conversations shared across generation models ({scope})"
+    )
+
+
 _PAPER_INTERPRETATION = {
     "selection": (
         "Spotlight methods are frozen once, then reused in every main-text figure. "
@@ -376,12 +444,9 @@ _PAPER_INTERPRETATION = {
     ),
     "rq1_scores_by_length": (
         "Same aggregation and frozen spotlight as the pooled RQ1 score figure, split by "
-        "exact conversation length (4, 6, or 8 evaluated turns). The 4-turn panel uses "
-        "conversations shared by every generation model. When that intersection has more "
-        f"than {PAPER_4TURN_LENGTH_SAMPLE_N} conversations, a random subsample of "
-        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}), "
-        "stratified about half BioASQ and half MASH-QA, so the shortest cohort does not "
-        "dominate and every model shows the same IDs. "
+        "exact conversation length (4, 6, or 8 evaluated turns). "
+        + four_turn_sample_rule()
+        + " Every model therefore shows the same IDs. "
         "A panel is omitted when that length is absent, and remaining panels reflow. "
         "Y-limits are shared across lengths and generation models. Scores are never "
         "pooled across models."
@@ -420,12 +485,9 @@ _PAPER_INTERPRETATION = {
         "Same aggregation and frozen spotlight as the pooled RQ2 score figure, split by "
         "exact conversation length (4, 6, or 8 evaluated turns). Factual Precision, "
         "Relevance, Clarity and Coherence, and Safety are omitted for legibility; the "
-        "panels show Completeness, Context Grounding, and Epistemic Honesty. The 4-turn "
-        "panel uses conversations shared by every generation model. When that intersection "
-        f"has more than {PAPER_4TURN_LENGTH_SAMPLE_N} conversations, a random subsample of "
-        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}), "
-        "stratified about half BioASQ and half MASH-QA, so the shortest cohort does not "
-        "dominate and every model shows the same IDs. "
+        "panels show Completeness, Context Grounding, and Epistemic Honesty. "
+        + four_turn_sample_rule()
+        + " Every model therefore shows the same IDs. "
         "A panel is omitted when that length is absent, and remaining panels reflow. "
         "Y-limits are shared across lengths and models."
     ),
@@ -484,14 +546,13 @@ _PAPER_INTERPRETATION = {
     ),
     "cohort": (
         "Unique conversations per generation model (same conversation_id is counted once). "
-        "The 4-turn length-split figures use a seeded subsample drawn from the cross-model "
-        f"intersection ({PAPER_4TURN_LENGTH_SAMPLE_N} conversations, seed "
-        f"{PAPER_4TURN_LENGTH_SAMPLE_SEED}), stratified about half BioASQ and half MASH-QA, "
-        "when that pool is larger. The 6- and 8-turn panels use every conversation of that "
-        "length. Trimmed turns are trailing QA turns dropped to fit the context window. "
+        + four_turn_sample_rule()
+        + " The 6- and 8-turn panels use every conversation of that length. Trimmed turns "
+        "are trailing QA turns dropped to fit the context window. "
         "The subsample check compares conversation-level RQ1 / RQ2 scalars on all 4-turn "
-        "conversations versus the figure subsample (Static, and the unweighted mean across "
-        "all nine prompts)."
+        "conversations versus the figure cohort (Static, and the unweighted mean across "
+        "all nine prompts), so restricting the panel to one dataset can be checked for "
+        "score drift rather than assumed harmless."
     ),
     "dataset": (
         "Composition of the evaluated conversations, split by source dataset. Turn counts "
@@ -505,9 +566,11 @@ _PAPER_INTERPRETATION = {
     ),
     "dataset_length": (
         "Evaluated conversations by exact turn count and source dataset. This is the "
-        "table to read before any length-split result: the two datasets do not span the "
-        "same lengths, so conversation length and source dataset are partly confounded "
-        "outside the seeded 4-turn subsample."
+        "table to read before any length-split result: the datasets do not span the same "
+        "lengths, since MASH-QA is almost entirely 4-turn while every longer conversation "
+        "is BioASQ. That is why the length-split figures restrict the 4-turn panel to "
+        f"{four_turn_dataset_scope()}, leaving length as the only thing that changes "
+        "across panels."
     ),
     "dataset_turn_budget": (
         f"How the prompt grows across a conversation, on the RQ3 cohort (at least "
@@ -569,6 +632,10 @@ def sample_conversation_ids_by_dataset(
 ) -> set[str]:
     """Draw *n* IDs, aiming for half BioASQ and half MASH-QA.
 
+    Only the fallback path for the 4-turn length-figure cohort, used when
+    ``PAPER_4TURN_LENGTH_SAMPLE_DATASETS`` matches nothing in the pool; the
+    normal path restricts to one dataset and needs no strata.
+
     IDs are sorted within each dataset before sampling. Unknown-prefix IDs are
     omitted from the strata. If one dataset has fewer than its target, leftover
     slots are filled from the other (then from any remaining IDs).
@@ -616,9 +683,11 @@ def select_shared_4turn_sample(
     """Conversation_ids kept in every model's 4-turn length-split spotlight panel.
 
     The pool is the intersection of 4-turn IDs across generation models, so
-    Hermes and Gemma (etc.) show the same conversations. When the intersection
-    is larger than *n*, a seeded random subset is drawn, stratified about half
-    BioASQ and half MASH-QA.
+    Hermes and Gemma (etc.) show the same conversations, restricted to
+    ``PAPER_4TURN_LENGTH_SAMPLE_DATASETS`` so the panel matches the 6- and
+    8-turn panels' source dataset. Only when that pool exceeds *n* is a seeded
+    random subset drawn; the fallback pool (no conversation from those datasets
+    is shared) is drawn dataset-stratified instead.
     """
     id_sets = [four_turn_conversation_ids(cohort) for cohort in model_cohorts.values()]
     if not id_sets:
@@ -631,23 +700,40 @@ def select_shared_4turn_sample(
                 "omitting 4-turn length-split panels."
             )
         return set()
-    chosen = sample_conversation_ids_by_dataset(shared, n=n, seed=seed)
+    pool, restricted = four_turn_sample_pool(shared)
+    if restricted:
+        logger.info(
+            "4-turn length-split pool restricted to %s: %d of %d shared conversations.",
+            ", ".join(PAPER_4TURN_LENGTH_SAMPLE_DATASETS),
+            len(pool),
+            len(shared),
+        )
+        chosen = sample_conversation_ids(pool, n=n, seed=seed)
+    else:
+        if PAPER_4TURN_LENGTH_SAMPLE_DATASETS:
+            logger.warning(
+                "No shared 4-turn conversation came from %s; falling back to a "
+                "dataset-stratified draw over all %d shared conversations.",
+                ", ".join(PAPER_4TURN_LENGTH_SAMPLE_DATASETS),
+                len(shared),
+            )
+        chosen = sample_conversation_ids_by_dataset(pool, n=n, seed=seed)
     n_bio = sum(1 for cid in chosen if infer_dataset(cid) == "BioASQ")
     n_mash = sum(1 for cid in chosen if infer_dataset(cid) == "MASH-QA")
-    if len(shared) > n:
+    if len(pool) > n:
         logger.info(
-            "Shared 4-turn length-split subsample: %d of %d conversations "
-            "from the cross-model intersection (seed=%d; BioASQ=%d, MASH-QA=%d)",
+            "Shared 4-turn length-split subsample: %d of %d eligible conversations "
+            "(seed=%d; BioASQ=%d, MASH-QA=%d)",
             len(chosen),
-            len(shared),
+            len(pool),
             seed,
             n_bio,
             n_mash,
         )
     elif len(model_cohorts) > 1:
         logger.info(
-            "Using all %d 4-turn conversations shared across generation models "
-            "(BioASQ=%d, MASH-QA=%d)",
+            "Using all %d eligible 4-turn conversations shared across generation "
+            "models (BioASQ=%d, MASH-QA=%d)",
             len(chosen),
             n_bio,
             n_mash,
@@ -679,8 +765,19 @@ class CohortInventory:
     length_figure_ids: pd.DataFrame = field(default_factory=pd.DataFrame)
     subsample_check: pd.DataFrame = field(default_factory=pd.DataFrame)
     intersection_n: int = 0
+    # Eligible 4-turn pool: the cross-model intersection after the source-dataset
+    # restriction. Equal to sample_n whenever the pool fits under the cap, which
+    # is what tells the captions no random draw took place.
+    pool_n: int = 0
     sample_n: int = 0
     sample_seed: int = PAPER_4TURN_LENGTH_SAMPLE_SEED
+
+    @property
+    def four_turn_description(self) -> str:
+        """Noun phrase describing the realized 4-turn length-figure cohort."""
+        return four_turn_sample_description(
+            self.pool_n, self.sample_n, self.sample_seed
+        )
 
 
 def unique_conversations(cohort: list[ConversationRecord]) -> list[ConversationRecord]:
@@ -747,6 +844,7 @@ def build_cohort_inventory(
         rec.num_turns for convs in unique_by_model.values() for rec in convs
     })
     intersection = four_turn_intersection_ids(model_cohorts)
+    eligible_pool, _ = four_turn_sample_pool(intersection)
 
     count_rows: list[dict[str, Any]] = []
     check_rows: list[dict[str, Any]] = []
@@ -852,7 +950,8 @@ def build_cohort_inventory(
     ]
 
     # Conversations used in RQ1 / RQ2 length-split spotlight figures.
-    # Length 4: shared subsample. Lengths 6 and 8: every conversation of that length.
+    # Length 4: the shared, dataset-restricted cohort. Lengths 6 and 8: every
+    # conversation of that length.
     model_labels = {
         model: short_model_label(model) for model in unique_by_model
     }
@@ -875,6 +974,13 @@ def build_cohort_inventory(
 
     length_count_rows: list[dict[str, Any]] = []
     length_id_rows: list[dict[str, Any]] = []
+    if len(keep_ids) < len(eligible_pool):
+        four_turn_note = (
+            f"seeded subsample of the {four_turn_dataset_scope()} shared pool "
+            f"(seed={PAPER_4TURN_LENGTH_SAMPLE_SEED})"
+        )
+    else:
+        four_turn_note = f"all shared conversations of this length, {four_turn_dataset_scope()}"
     for length in PAPER_SPOTLIGHT_LENGTHS:
         all_ids = sorted({
             cid for ids in length_id_sets[length].values() for cid in ids
@@ -892,8 +998,7 @@ def build_cohort_inventory(
                 "dataset": "All",
                 "n": len(ids),
                 "note": (
-                    f"seeded subsample (seed={PAPER_4TURN_LENGTH_SAMPLE_SEED})"
-                    if length == 4
+                    four_turn_note if length == 4
                     else "all conversations of this length"
                 ),
             })
@@ -905,8 +1010,7 @@ def build_cohort_inventory(
                     "dataset": name,
                     "n": by_dataset.get(name, 0),
                     "note": (
-                        f"seeded subsample (seed={PAPER_4TURN_LENGTH_SAMPLE_SEED})"
-                        if length == 4
+                        four_turn_note if length == 4
                         else "all conversations of this length"
                     ),
                 })
@@ -927,6 +1031,7 @@ def build_cohort_inventory(
         length_figure_ids=pd.DataFrame(length_id_rows),
         subsample_check=pd.DataFrame(check_rows),
         intersection_n=len(intersection),
+        pool_n=len(eligible_pool),
         sample_n=len(keep_ids),
         sample_seed=PAPER_4TURN_LENGTH_SAMPLE_SEED,
     )
@@ -4238,9 +4343,11 @@ def render_inventory_latex(
         cohort_note = ""
     elif num_turns == 4:
         cohort_note = (
-            f" Restricted to the {num_turns}-turn length-figure subsample "
-            f"($n={result.n_conversations_by_length.get(num_turns, '?')}$; "
-            f"seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}, about half BioASQ and half MASH-QA)."
+            f" Restricted to the {num_turns}-turn length-figure cohort "
+            f"($n={result.n_conversations_by_length.get(num_turns, '?')}$): "
+            f"conversations shared by every generation model, "
+            f"{four_turn_dataset_scope()}, so the panel matches the longer panels' "
+            "source dataset."
         )
     else:
         cohort_note = (
@@ -4373,9 +4480,10 @@ def render_cohort_counts_latex(inventory: CohortInventory) -> str:
     colspec = "l" + "c" * len(models)
     caption = (
         "Unique conversations per generation model. The 4-turn length-split figures use "
-        f"{inventory.sample_n} conversations drawn from a cross-model intersection of "
-        f"{inventory.intersection_n} (seed {inventory.sample_seed}), stratified about "
-        "half BioASQ and half MASH-QA, when that pool is larger. "
+        f"{inventory.four_turn_description}, of the {inventory.intersection_n} 4-turn "
+        f"conversations in the cross-model intersection; restricting that panel by "
+        "source dataset keeps it comparable with the 6- and 8-turn panels, which "
+        "contain no MASH-QA conversations. "
         r"Trimmed turns are trailing QA turns dropped to fit the context window. "
         f"The RQ3 window is conversations with at least {RQ3_WINDOW_TURNS} evaluated turns."
     )
@@ -4419,10 +4527,9 @@ def render_four_turn_ids_latex(inventory: CohortInventory) -> str:
     if sampled.empty:
         return ""
     caption = (
-        "Conversation IDs included in the 4-turn length-split spotlight figures. "
-        f"Drawn from {inventory.intersection_n} 4-turn conversations shared across "
-        f"generation models (seed {inventory.sample_seed}), stratified about half "
-        "BioASQ and half MASH-QA."
+        "Conversation IDs included in the 4-turn length-split spotlight figures: "
+        f"{inventory.four_turn_description}, out of the {inventory.intersection_n} "
+        "in the cross-model intersection before that restriction."
     )
     lines = [
         "% Requires \\usepackage{booktabs}",
@@ -4464,9 +4571,9 @@ def render_length_figure_counts_latex(inventory: CohortInventory) -> str:
     colspec = "ll" + "c" * len(models)
     caption = (
         "Conversations used in the RQ1 / RQ2 spotlight-by-length figures. "
-        f"The 4-turn panel is a seeded subsample of {inventory.sample_n} conversations "
-        f"(seed {inventory.sample_seed}, about half BioASQ and half MASH-QA). "
-        "The 6- and 8-turn panels include every conversation of that length."
+        f"The 4-turn panel is {inventory.four_turn_description}. "
+        "The 6- and 8-turn panels include every conversation of that length, all of "
+        "which are BioASQ, so all three panels draw on the same source dataset."
     )
     headers = ["Turns", "Dataset"] + [_latex_escape_text(name) for name in models]
     lines = [
@@ -4507,9 +4614,8 @@ def render_length_figure_ids_latex(inventory: CohortInventory) -> str:
     caption = (
         "Conversation IDs used in the RQ1 / RQ2 spotlight-by-length figures. "
         "A check mark means that generation model includes the conversation in the "
-        f"corresponding length panel. The 4-turn IDs are the shared subsample "
-        f"(seed {inventory.sample_seed}); 6- and 8-turn IDs are every conversation "
-        "of that length."
+        f"corresponding length panel. The 4-turn IDs are {inventory.four_turn_description}; "
+        "6- and 8-turn IDs are every conversation of that length."
     )
     headers = ["Turns", "Conversation ID", "Dataset"] + [
         _latex_escape_text(col) for col in model_cols
@@ -4555,10 +4661,12 @@ def render_four_turn_subsample_check_latex(inventory: CohortInventory) -> str:
     if check.empty:
         return ""
     caption = (
-        "4-turn subsample check: conversation-level RQ1 (profile) and RQ2 (quality) "
-        "scalar means on all 4-turn conversations versus the length-figure subsample. "
-        "Static is the unpersonalized baseline; All methods is the unweighted mean of "
-        "the nine system-prompt means. $\\Delta$ is subsample minus full."
+        "4-turn cohort check: conversation-level RQ1 (profile) and RQ2 (quality) scalar "
+        "means on all 4-turn conversations versus the length-figure cohort, which is "
+        f"{four_turn_dataset_scope()}. A large $\\Delta$ here would mean the panel's "
+        "scores reflect that restriction rather than conversation length. Static is the "
+        "unpersonalized baseline; All methods is the unweighted mean of the nine "
+        "system-prompt means. $\\Delta$ is cohort minus full."
     )
     n_cols = 9
     lines = [
@@ -5265,9 +5373,9 @@ def render_paper_html(report: PaperReport) -> str:
         if not inventory.length_figure_counts.empty:
             parts.append('<h3 class="subhead">RQ1 / RQ2 length-figure cohorts</h3>')
             parts.append(
-                "<p>Conversations used in the spotlight-by-length panels. "
-                "4-turn is the seeded BioASQ/MASH-QA subsample; 6- and 8-turn use every "
-                "conversation of that length.</p>"
+                "<p>Conversations used in the spotlight-by-length panels. The 4-turn "
+                f"panel is {escape(inventory.four_turn_description)}; 6- and 8-turn use "
+                "every conversation of that length, all of which are BioASQ.</p>"
             )
             counts = inventory.length_figure_counts
             models = list(dict.fromkeys(counts["label"].tolist()))
@@ -5302,12 +5410,12 @@ def render_paper_html(report: PaperReport) -> str:
             sampled_ids = sampled_ids.sort_values(["dataset", "conversation_id"]).drop(
                 columns=["sampled"], errors="ignore"
             )
-            parts.append('<h3 class="subhead">4-turn figure subsample</h3>')
+            parts.append('<h3 class="subhead">4-turn figure cohort</h3>')
             parts.append('<div class="table-scroll">')
             parts.append(_df_to_html(sampled_ids))
             parts.append("</div>")
         if not inventory.subsample_check.empty:
-            parts.append('<h3 class="subhead">4-turn subsample vs. full pool</h3>')
+            parts.append('<h3 class="subhead">4-turn figure cohort vs. all 4-turn</h3>')
             parts.append('<div class="table-scroll">')
             parts.append(
                 _df_to_html(
