@@ -468,10 +468,11 @@ _PAPER_INTERPRETATION = {
         "The 4-turn length-split figures use a seeded subsample drawn from the cross-model "
         f"intersection ({PAPER_4TURN_LENGTH_SAMPLE_N} conversations, seed "
         f"{PAPER_4TURN_LENGTH_SAMPLE_SEED}), stratified about half BioASQ and half MASH-QA, "
-        "when that pool is larger. Trimmed turns are "
-        "trailing QA turns dropped to fit the context window. The subsample check compares "
-        "conversation-level RQ1 / RQ2 scalars on all 4-turn conversations versus the "
-        "figure subsample (Static, and the unweighted mean across all nine prompts)."
+        "when that pool is larger. The 6- and 8-turn panels use every conversation of that "
+        "length. Trimmed turns are trailing QA turns dropped to fit the context window. "
+        "The subsample check compares conversation-level RQ1 / RQ2 scalars on all 4-turn "
+        "conversations versus the figure subsample (Static, and the unweighted mean across "
+        "all nine prompts)."
     ),
 }
 
@@ -623,6 +624,8 @@ class CohortInventory:
 
     counts: pd.DataFrame = field(default_factory=pd.DataFrame)
     four_turn_ids: pd.DataFrame = field(default_factory=pd.DataFrame)
+    length_figure_counts: pd.DataFrame = field(default_factory=pd.DataFrame)
+    length_figure_ids: pd.DataFrame = field(default_factory=pd.DataFrame)
     subsample_check: pd.DataFrame = field(default_factory=pd.DataFrame)
     intersection_n: int = 0
     sample_n: int = 0
@@ -796,9 +799,81 @@ def build_cohort_inventory(
         }
         for cid in sorted(intersection)
     ]
+
+    # Conversations used in RQ1 / RQ2 length-split spotlight figures.
+    # Length 4: shared subsample. Lengths 6 and 8: every conversation of that length.
+    model_labels = {
+        model: short_model_label(model) for model in unique_by_model
+    }
+    length_id_sets: dict[int, dict[str, set[str]]] = {
+        length: {} for length in PAPER_SPOTLIGHT_LENGTHS
+    }
+    for model, convs in unique_by_model.items():
+        for length in PAPER_SPOTLIGHT_LENGTHS:
+            if length == 4:
+                ids = {
+                    rec.conversation_id
+                    for rec in convs
+                    if rec.num_turns == 4 and rec.conversation_id in keep_ids
+                }
+            else:
+                ids = {
+                    rec.conversation_id for rec in convs if rec.num_turns == length
+                }
+            length_id_sets[length][model] = ids
+
+    length_count_rows: list[dict[str, Any]] = []
+    length_id_rows: list[dict[str, Any]] = []
+    for length in PAPER_SPOTLIGHT_LENGTHS:
+        all_ids = sorted({
+            cid for ids in length_id_sets[length].values() for cid in ids
+        })
+        for model, label in model_labels.items():
+            ids = length_id_sets[length][model]
+            by_dataset = {name: 0 for name in datasets}
+            for cid in ids:
+                ds = _dataset_of(model_cohorts, cid)
+                by_dataset[ds] = by_dataset.get(ds, 0) + 1
+            length_count_rows.append({
+                "num_turns": length,
+                "model": model,
+                "label": label,
+                "dataset": "All",
+                "n": len(ids),
+                "note": (
+                    f"seeded subsample (seed={PAPER_4TURN_LENGTH_SAMPLE_SEED})"
+                    if length == 4
+                    else "all conversations of this length"
+                ),
+            })
+            for name in datasets:
+                length_count_rows.append({
+                    "num_turns": length,
+                    "model": model,
+                    "label": label,
+                    "dataset": name,
+                    "n": by_dataset.get(name, 0),
+                    "note": (
+                        f"seeded subsample (seed={PAPER_4TURN_LENGTH_SAMPLE_SEED})"
+                        if length == 4
+                        else "all conversations of this length"
+                    ),
+                })
+        for cid in all_ids:
+            row: dict[str, Any] = {
+                "num_turns": length,
+                "conversation_id": cid,
+                "dataset": _dataset_of(model_cohorts, cid),
+            }
+            for model, label in model_labels.items():
+                row[label] = cid in length_id_sets[length][model]
+            length_id_rows.append(row)
+
     return CohortInventory(
         counts=pd.DataFrame(count_rows),
         four_turn_ids=pd.DataFrame(id_rows),
+        length_figure_counts=pd.DataFrame(length_count_rows),
+        length_figure_ids=pd.DataFrame(length_id_rows),
         subsample_check=pd.DataFrame(check_rows),
         intersection_n=len(intersection),
         sample_n=len(keep_ids),
@@ -2173,6 +2248,8 @@ class PaperModelResult:
     dimension_score_by_turn: dict[str, pd.DataFrame] = field(default_factory=dict)
     rq1_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
     rq2_dimension_stats_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
+    rq1_vs_static_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
+    rq2_vs_static_by_length: dict[int, pd.DataFrame] = field(default_factory=dict)
     n_conversations_by_length: dict[int, int] = field(default_factory=dict)
     skipped_turns: list[str] = field(default_factory=list)
     skipped_turns_unbalanced: list[str] = field(default_factory=list)
@@ -2272,6 +2349,18 @@ def _process_model(
         length: compute_dimension_mean_table(recs, methods, RQ2_ALL_DIMENSIONS)
         for length, recs in length_cohorts.items()
     }
+    rq1_vs_static_by_length = {
+        length: compute_vs_baseline_table(
+            recs, methods, RQ1_DIMENSIONS, baseline=baseline, alpha=alpha
+        )
+        for length, recs in length_cohorts.items()
+    }
+    rq2_vs_static_by_length = {
+        length: compute_vs_baseline_table(
+            recs, methods, RQ2_ALL_DIMENSIONS, baseline=baseline, alpha=alpha
+        )
+        for length, recs in length_cohorts.items()
+    }
     return PaperModelResult(
         model=model,
         label=short_model_label(model),
@@ -2300,6 +2389,8 @@ def _process_model(
         rq2_early_late_unbalanced=compute_early_late_scalar_deltas(rq2_delta_unbalanced),
         rq1_dimension_stats_by_length=rq1_dimension_stats_by_length,
         rq2_dimension_stats_by_length=rq2_dimension_stats_by_length,
+        rq1_vs_static_by_length=rq1_vs_static_by_length,
+        rq2_vs_static_by_length=rq2_vs_static_by_length,
         n_conversations_by_length=n_conversations_by_length,
         skipped_turns=skipped,
         skipped_turns_unbalanced=skipped_unbalanced,
@@ -3290,6 +3381,7 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     all_method_tex: list[str] = []
     appendix_dim_tex: list[str] = []
     inventory_tex: list[str] = []
+    inventory_by_length_tex: list[str] = []
     for result in report.model_results:
         model_dir = out_dir / result.label.replace("/", "_")
         _save_table(result.rq1_dimension_stats, model_dir, "rq1_dimension_stats")
@@ -3353,6 +3445,53 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
             inventory_tex.append(f"% --- {result.label} / {rq_key.upper()} ---")
             inventory_tex.append(inv_tex.rstrip())
             inventory_tex.append("")
+        for length in PAPER_SPOTLIGHT_LENGTHS:
+            for rq_key, name_prefix, dims, vs_by_len, stats_by_len in (
+                (
+                    "rq1",
+                    "rq1_inventory",
+                    RQ1_DIMENSIONS,
+                    result.rq1_vs_static_by_length,
+                    result.rq1_dimension_stats_by_length,
+                ),
+                (
+                    "rq2",
+                    "rq2_inventory",
+                    RQ2_ALL_DIMENSIONS,
+                    result.rq2_vs_static_by_length,
+                    result.rq2_dimension_stats_by_length,
+                ),
+            ):
+                stats_df = stats_by_len.get(length)
+                vs_df = vs_by_len.get(length)
+                if stats_df is None or stats_df.empty:
+                    continue
+                if vs_df is None:
+                    vs_df = pd.DataFrame()
+                inventory = _inventory_table(
+                    vs_df, stats_df, methods=all_methods, dimensions=dims,
+                )
+                if inventory.empty:
+                    continue
+                name = f"{name_prefix}_{length}turn"
+                _save_table(inventory, model_dir, name)
+                inv_tex = render_inventory_latex(
+                    result,
+                    inventory,
+                    rq=rq_key,
+                    dimensions=dims,
+                    methods=all_methods,
+                    label=f"tab:{name.replace('_', '-')}-{slug}",
+                    num_turns=length,
+                )
+                if not inv_tex:
+                    continue
+                _write_tex(model_dir / f"{name}.tex", inv_tex)
+                inventory_by_length_tex.append(
+                    f"% --- {result.label} / {rq_key.upper()} / {length}-turn ---"
+                )
+                inventory_by_length_tex.append(inv_tex.rstrip())
+                inventory_by_length_tex.append("")
         all_wide = build_rq3_single_model_score_table(result, all_methods)
         _save_table(all_wide, model_dir, "rq3_all_methods_scores_by_turn")
         all_tex = render_rq3_single_model_scores_latex(
@@ -3467,6 +3606,11 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
             out_dir / "rq1_rq2_inventories.tex",
             "\n".join(inventory_tex).rstrip() + "\n",
         )
+    if inventory_by_length_tex:
+        _write_tex(
+            out_dir / "rq1_rq2_inventories_by_length.tex",
+            "\n".join(inventory_by_length_tex).rstrip() + "\n",
+        )
 
 
 def _inventory_table(
@@ -3514,6 +3658,7 @@ def render_inventory_latex(
     dimensions: list[str],
     methods: list[str],
     label: str,
+    num_turns: int | None = None,
 ) -> str:
     """One-model booktabs inventory: dimension blocks, canonical method rows."""
     if inventory.empty or not methods or not dimensions:
@@ -3527,6 +3672,20 @@ def render_inventory_latex(
         extra = (
             " Safety is included as its own block and is not part of the RQ2 quality scalar."
         )
+    if num_turns is None:
+        cohort_note = ""
+    elif num_turns == 4:
+        cohort_note = (
+            f" Restricted to the {num_turns}-turn length-figure subsample "
+            f"($n={result.n_conversations_by_length.get(num_turns, '?')}$; "
+            f"seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}, about half BioASQ and half MASH-QA)."
+        )
+    else:
+        cohort_note = (
+            f" Restricted to conversations with exactly {num_turns} evaluated turns "
+            f"($n={result.n_conversations_by_length.get(num_turns, '?')}$), matching the "
+            "RQ1 / RQ2 spotlight-by-length panels."
+        )
     caption = (
         f"{rq_phrase} inventory for {_latex_escape_text(result.label)}. "
         "Rows are all nine system prompts (Static and the eight personalized methods) "
@@ -3536,7 +3695,7 @@ def render_inventory_latex(
         "$p_{\\mathrm{adj}}$ is Holm-adjusted within this table "
         f"({n_tests} tests: personalized methods $\\times$ dimensions). "
         "$^*$ marks $p_{\\mathrm{adj}} < 0.05$. $n$ is conversations contributing to "
-        f"the mean.{extra}"
+        f"the mean.{cohort_note}{extra}"
     )
     n_cols = 6
     colspec = "lccccc"
@@ -3729,6 +3888,106 @@ def render_four_turn_ids_latex(inventory: CohortInventory) -> str:
     return "\n".join(lines)
 
 
+def render_length_figure_counts_latex(inventory: CohortInventory) -> str:
+    counts = inventory.length_figure_counts
+    if counts.empty:
+        return ""
+    models = list(dict.fromkeys(counts["label"].tolist()))
+    datasets = list(dict.fromkeys(counts["dataset"].tolist()))
+    lengths = sorted({int(v) for v in counts["num_turns"].tolist()})
+    lookup = {
+        (int(row["num_turns"]), str(row["label"]), str(row["dataset"])): int(row["n"])
+        for _, row in counts.iterrows()
+    }
+    colspec = "ll" + "c" * len(models)
+    caption = (
+        "Conversations used in the RQ1 / RQ2 spotlight-by-length figures. "
+        f"The 4-turn panel is a seeded subsample of {inventory.sample_n} conversations "
+        f"(seed {inventory.sample_seed}, about half BioASQ and half MASH-QA). "
+        "The 6- and 8-turn panels include every conversation of that length."
+    )
+    headers = ["Turns", "Dataset"] + [_latex_escape_text(name) for name in models]
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\caption{" + caption + "}",
+        r"\label{tab:length-figure-cohort}",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    for length in lengths:
+        lines.append(r"\midrule")
+        for dataset in datasets:
+            cells = [str(length), _latex_escape_text(dataset)]
+            for name in models:
+                cells.append(str(lookup.get((length, name, dataset), 0)))
+            lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_length_figure_ids_latex(inventory: CohortInventory) -> str:
+    ids = inventory.length_figure_ids
+    if ids.empty:
+        return ""
+    model_cols = [
+        col for col in ids.columns
+        if col not in {"num_turns", "conversation_id", "dataset"}
+    ]
+    caption = (
+        "Conversation IDs used in the RQ1 / RQ2 spotlight-by-length figures. "
+        "A check mark means that generation model includes the conversation in the "
+        f"corresponding length panel. The 4-turn IDs are the shared subsample "
+        f"(seed {inventory.sample_seed}); 6- and 8-turn IDs are every conversation "
+        "of that length."
+    )
+    headers = ["Turns", "Conversation ID", "Dataset"] + [
+        _latex_escape_text(col) for col in model_cols
+    ]
+    colspec = "lll" + "c" * len(model_cols)
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\footnotesize",
+        r"\caption{" + caption + "}",
+        r"\label{tab:length-figure-ids}",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    last_length: int | None = None
+    ordered = ids.sort_values(["num_turns", "dataset", "conversation_id"])
+    for _, row in ordered.iterrows():
+        length = int(row["num_turns"])
+        if last_length is not None and length != last_length:
+            lines.append(r"\midrule")
+        last_length = length
+        cells = [
+            str(length),
+            _latex_escape_text(str(row["conversation_id"])),
+            _latex_escape_text(str(row["dataset"])),
+        ]
+        for col in model_cols:
+            cells.append("Y" if bool(row[col]) else "---")
+        lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def render_four_turn_subsample_check_latex(inventory: CohortInventory) -> str:
     check = inventory.subsample_check
     if check.empty:
@@ -3781,16 +4040,28 @@ def render_four_turn_subsample_check_latex(inventory: CohortInventory) -> str:
 
 
 def _save_cohort_inventory(inventory: CohortInventory, out_dir: Path) -> None:
-    if inventory.counts.empty and inventory.four_turn_ids.empty and inventory.subsample_check.empty:
+    if (
+        inventory.counts.empty
+        and inventory.four_turn_ids.empty
+        and inventory.length_figure_counts.empty
+        and inventory.length_figure_ids.empty
+        and inventory.subsample_check.empty
+    ):
         return
     if not inventory.counts.empty:
         _save_table(inventory.counts, out_dir, "cohort_counts")
     if not inventory.four_turn_ids.empty:
         _save_table(inventory.four_turn_ids, out_dir, "four_turn_sample_ids")
+    if not inventory.length_figure_counts.empty:
+        _save_table(inventory.length_figure_counts, out_dir, "length_figure_cohort_counts")
+    if not inventory.length_figure_ids.empty:
+        _save_table(inventory.length_figure_ids, out_dir, "length_figure_cohort_ids")
     if not inventory.subsample_check.empty:
         _save_table(inventory.subsample_check, out_dir, "four_turn_subsample_check")
     parts = [
         render_cohort_counts_latex(inventory),
+        render_length_figure_counts_latex(inventory),
+        render_length_figure_ids_latex(inventory),
         render_four_turn_ids_latex(inventory),
         render_four_turn_subsample_check_latex(inventory),
     ]
@@ -3872,6 +4143,39 @@ def render_paper_html(report: PaperReport) -> str:
         parts.append('<div class="table-scroll">')
         parts.append(_df_to_html(pd.DataFrame(wide_rows)))
         parts.append("</div>")
+        if not inventory.length_figure_counts.empty:
+            parts.append('<h3 class="subhead">RQ1 / RQ2 length-figure cohorts</h3>')
+            parts.append(
+                "<p>Conversations used in the spotlight-by-length panels. "
+                "4-turn is the seeded BioASQ/MASH-QA subsample; 6- and 8-turn use every "
+                "conversation of that length.</p>"
+            )
+            counts = inventory.length_figure_counts
+            models = list(dict.fromkeys(counts["label"].tolist()))
+            datasets = list(dict.fromkeys(counts["dataset"].tolist()))
+            lengths = sorted({int(v) for v in counts["num_turns"].tolist()})
+            lookup = {
+                (int(row["num_turns"]), str(row["label"]), str(row["dataset"])): int(row["n"])
+                for _, row in counts.iterrows()
+            }
+            wide_rows = []
+            for length in lengths:
+                for dataset in datasets:
+                    wide_row: dict[str, Any] = {"Turns": length, "Dataset": dataset}
+                    for name in models:
+                        wide_row[name] = lookup.get((length, name, dataset), 0)
+                    wide_rows.append(wide_row)
+            parts.append('<div class="table-scroll">')
+            parts.append(_df_to_html(pd.DataFrame(wide_rows)))
+            parts.append("</div>")
+        if not inventory.length_figure_ids.empty:
+            parts.append('<h3 class="subhead">Length-figure conversation IDs</h3>')
+            display_ids = inventory.length_figure_ids.sort_values(
+                ["num_turns", "dataset", "conversation_id"]
+            )
+            parts.append('<div class="table-scroll">')
+            parts.append(_df_to_html(display_ids))
+            parts.append("</div>")
         if not inventory.four_turn_ids.empty:
             sampled_ids = inventory.four_turn_ids
             if "sampled" in sampled_ids.columns:
