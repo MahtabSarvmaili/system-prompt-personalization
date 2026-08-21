@@ -40,6 +40,7 @@ try:
         build_dimension_matrix,
         dimension_label,
         holm_bonferroni,
+        infer_dataset,
         is_static_only_method,
         method_color,
         method_label,
@@ -67,6 +68,7 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         build_dimension_matrix,
         dimension_label,
         holm_bonferroni,
+        infer_dataset,
         is_static_only_method,
         method_color,
         method_label,
@@ -83,10 +85,11 @@ PAPER_SPOTLIGHT_LENGTHS: tuple[int, ...] = (4, 6, 8)
 # figures (and their companion tables) draw a fixed-size random subset from the
 # intersection of 4-turn conversation_ids across generation models, so every
 # model shows the same conversations and the 4-turn panel is not over-weighted.
-# Seed is constant so the same inputs yield the same subset on every run.
-# Sampling is over sorted conversation_ids, not record order.
+# The draw is stratified ~half BioASQ / ~half MASH-QA. Seed is constant so the
+# same inputs yield the same subset on every run. Sampling is over sorted
+# conversation_ids within each dataset, not record order.
 PAPER_4TURN_LENGTH_SAMPLE_N = 22
-PAPER_4TURN_LENGTH_SAMPLE_SEED = 20260820
+PAPER_4TURN_LENGTH_SAMPLE_SEED = 12345
 # RQ2 by-length spotlight bars omit near-ceiling / low-variance dimensions so
 # the remaining clusters stay readable at paper width. Pooled RQ2 figures and
 # by-length tables still use the full RQ2 set.
@@ -357,8 +360,9 @@ _PAPER_INTERPRETATION = {
         "exact conversation length (4, 6, or 8 evaluated turns). The 4-turn panel uses "
         "conversations shared by every generation model. When that intersection has more "
         f"than {PAPER_4TURN_LENGTH_SAMPLE_N} conversations, a random subsample of "
-        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}) "
-        "so the shortest cohort does not dominate and every model shows the same IDs. "
+        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}), "
+        "stratified about half BioASQ and half MASH-QA, so the shortest cohort does not "
+        "dominate and every model shows the same IDs. "
         "A panel is omitted when that length is absent, and remaining panels reflow. "
         "Y-limits are shared across lengths and generation models. Scores are never "
         "pooled across models."
@@ -400,8 +404,9 @@ _PAPER_INTERPRETATION = {
         "panels show Completeness, Context Grounding, and Epistemic Honesty. The 4-turn "
         "panel uses conversations shared by every generation model. When that intersection "
         f"has more than {PAPER_4TURN_LENGTH_SAMPLE_N} conversations, a random subsample of "
-        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}) "
-        "so the shortest cohort does not dominate and every model shows the same IDs. "
+        f"{PAPER_4TURN_LENGTH_SAMPLE_N} is drawn (seed {PAPER_4TURN_LENGTH_SAMPLE_SEED}), "
+        "stratified about half BioASQ and half MASH-QA, so the shortest cohort does not "
+        "dominate and every model shows the same IDs. "
         "A panel is omitted when that length is absent, and remaining panels reflow. "
         "Y-limits are shared across lengths and models."
     ),
@@ -458,6 +463,16 @@ _PAPER_INTERPRETATION = {
         "absolute RQ1 Δ vs. Static, plus the Static baseline. Same three RQ1 dimensions "
         "as the main adherence figure."
     ),
+    "cohort": (
+        "Unique conversations per generation model (same conversation_id is counted once). "
+        "The 4-turn length-split figures use a seeded subsample drawn from the cross-model "
+        f"intersection ({PAPER_4TURN_LENGTH_SAMPLE_N} conversations, seed "
+        f"{PAPER_4TURN_LENGTH_SAMPLE_SEED}), stratified about half BioASQ and half MASH-QA, "
+        "when that pool is larger. Trimmed turns are "
+        "trailing QA turns dropped to fit the context window. The subsample check compares "
+        "conversation-level RQ1 / RQ2 scalars on all 4-turn conversations versus the "
+        "figure subsample (Static, and the unweighted mean across all nine prompts)."
+    ),
 }
 
 
@@ -494,6 +509,52 @@ def sample_conversation_ids(
     return set(random.Random(seed).sample(unique, n))
 
 
+def sample_conversation_ids_by_dataset(
+    ids: Iterable[str],
+    *,
+    n: int,
+    seed: int,
+) -> set[str]:
+    """Draw *n* IDs, aiming for half BioASQ and half MASH-QA.
+
+    IDs are sorted within each dataset before sampling. Unknown-prefix IDs are
+    omitted from the strata. If one dataset has fewer than its target, leftover
+    slots are filled from the other (then from any remaining IDs).
+    """
+    unique = sorted(set(ids))
+    if len(unique) <= n:
+        return set(unique)
+    by_dataset: dict[str, list[str]] = {"BioASQ": [], "MASH-QA": []}
+    unknown: list[str] = []
+    for cid in unique:
+        label = infer_dataset(cid)
+        if label in by_dataset:
+            by_dataset[label].append(cid)
+        else:
+            unknown.append(cid)
+    n_bio = n // 2
+    n_mash = n - n_bio
+    rng = random.Random(seed)
+    chosen: set[str] = set()
+    for label, target in (("BioASQ", n_bio), ("MASH-QA", n_mash)):
+        pool = by_dataset[label]
+        take = min(target, len(pool))
+        if take:
+            chosen.update(rng.sample(pool, take))
+    remaining = n - len(chosen)
+    if remaining > 0:
+        leftovers = [
+            cid
+            for label in ("BioASQ", "MASH-QA")
+            for cid in by_dataset[label]
+            if cid not in chosen
+        ]
+        leftovers.extend(cid for cid in unknown if cid not in chosen)
+        if leftovers:
+            chosen.update(rng.sample(leftovers, min(remaining, len(leftovers))))
+    return chosen
+
+
 def select_shared_4turn_sample(
     model_cohorts: dict[str, list[ConversationRecord]],
     *,
@@ -504,7 +565,8 @@ def select_shared_4turn_sample(
 
     The pool is the intersection of 4-turn IDs across generation models, so
     Hermes and Gemma (etc.) show the same conversations. When the intersection
-    is larger than *n*, a seeded random subset is drawn.
+    is larger than *n*, a seeded random subset is drawn, stratified about half
+    BioASQ and half MASH-QA.
     """
     id_sets = [four_turn_conversation_ids(cohort) for cohort in model_cohorts.values()]
     if not id_sets:
@@ -517,19 +579,26 @@ def select_shared_4turn_sample(
                 "omitting 4-turn length-split panels."
             )
         return set()
-    chosen = sample_conversation_ids(shared, n=n, seed=seed)
+    chosen = sample_conversation_ids_by_dataset(shared, n=n, seed=seed)
+    n_bio = sum(1 for cid in chosen if infer_dataset(cid) == "BioASQ")
+    n_mash = sum(1 for cid in chosen if infer_dataset(cid) == "MASH-QA")
     if len(shared) > n:
         logger.info(
             "Shared 4-turn length-split subsample: %d of %d conversations "
-            "from the cross-model intersection (seed=%d)",
+            "from the cross-model intersection (seed=%d; BioASQ=%d, MASH-QA=%d)",
             len(chosen),
             len(shared),
             seed,
+            n_bio,
+            n_mash,
         )
     elif len(model_cohorts) > 1:
         logger.info(
-            "Using all %d 4-turn conversations shared across generation models",
+            "Using all %d 4-turn conversations shared across generation models "
+            "(BioASQ=%d, MASH-QA=%d)",
             len(chosen),
+            n_bio,
+            n_mash,
         )
     return chosen
 
@@ -546,6 +615,195 @@ def apply_length_figure_subsampling(
     if not sampled:
         return {length: recs for length, recs in length_cohorts.items() if length != 4}
     return {**length_cohorts, 4: sampled}
+
+
+@dataclass
+class CohortInventory:
+    """Appendix snapshot of who is in each generation-model cohort."""
+
+    counts: pd.DataFrame = field(default_factory=pd.DataFrame)
+    four_turn_ids: pd.DataFrame = field(default_factory=pd.DataFrame)
+    subsample_check: pd.DataFrame = field(default_factory=pd.DataFrame)
+    intersection_n: int = 0
+    sample_n: int = 0
+    sample_seed: int = PAPER_4TURN_LENGTH_SAMPLE_SEED
+
+
+def unique_conversations(cohort: list[ConversationRecord]) -> list[ConversationRecord]:
+    """One record per conversation_id, keeping the first occurrence."""
+    by_id: dict[str, ConversationRecord] = {}
+    for rec in cohort:
+        by_id.setdefault(rec.conversation_id, rec)
+    return list(by_id.values())
+
+
+def four_turn_intersection_ids(
+    model_cohorts: dict[str, list[ConversationRecord]],
+) -> set[str]:
+    """4-turn conversation_ids present in every generation-model cohort."""
+    id_sets = [four_turn_conversation_ids(cohort) for cohort in model_cohorts.values()]
+    if not id_sets:
+        return set()
+    return id_sets[0].intersection(*id_sets[1:])
+
+
+def _dataset_of(model_cohorts: dict[str, list[ConversationRecord]], conversation_id: str) -> str:
+    for cohort in model_cohorts.values():
+        for rec in cohort:
+            if rec.conversation_id == conversation_id:
+                return rec.dataset
+    return "Unknown"
+
+
+def _unweighted_method_mean(matrix: pd.DataFrame, methods: list[str]) -> float:
+    means: list[float] = []
+    for method in methods:
+        if method not in matrix.columns:
+            continue
+        values = matrix[method].dropna()
+        if len(values):
+            means.append(float(values.mean()))
+    return float(np.mean(means)) if means else float("nan")
+
+
+def _static_mean_sem(
+    matrix: pd.DataFrame, method: str
+) -> tuple[float, float, int]:
+    if method not in matrix.columns:
+        return float("nan"), float("nan"), 0
+    values = matrix[method].dropna().to_numpy(dtype=float)
+    return _mean_sem(values)
+
+
+def build_cohort_inventory(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    keep_ids: set[str],
+    *,
+    baseline: str = "static",
+) -> CohortInventory:
+    """Counts, sampled 4-turn IDs, and full-vs-subsample scalar check."""
+    unique_by_model: dict[str, list[ConversationRecord]] = {
+        model: unique_conversations(cohort) for model, cohort in model_cohorts.items()
+    }
+    datasets = sorted(
+        {rec.dataset for convs in unique_by_model.values() for rec in convs},
+        key=lambda name: (name == "Unknown", name.lower()),
+    )
+    lengths = sorted({
+        rec.num_turns for convs in unique_by_model.values() for rec in convs
+    })
+    intersection = four_turn_intersection_ids(model_cohorts)
+
+    count_rows: list[dict[str, Any]] = []
+    check_rows: list[dict[str, Any]] = []
+
+    def _add_count(model: str, label: str, category: str, item: str, row_label: str, value: float) -> None:
+        count_rows.append({
+            "model": model,
+            "label": label,
+            "category": category,
+            "item": str(item),
+            "row_label": row_label,
+            "value": value,
+        })
+
+    for model, convs in unique_by_model.items():
+        label = short_model_label(model)
+        methods = paper_candidate_methods(
+            {m for rec in model_cohorts[model] for m in rec.methods}
+        )
+        n_total = len(convs)
+        _add_count(model, label, "total", "all", "Conversations", n_total)
+        by_dataset = {name: 0 for name in datasets}
+        by_length: dict[int, int] = {length: 0 for length in lengths}
+        n_trimmed = 0
+        trim_values: list[int] = []
+        n_rq3 = 0
+        n_fig_4 = 0
+        for rec in convs:
+            by_dataset[rec.dataset] = by_dataset.get(rec.dataset, 0) + 1
+            by_length[rec.num_turns] = by_length.get(rec.num_turns, 0) + 1
+            trim_values.append(rec.trimmed_turns)
+            if rec.trimmed_turns > 0:
+                n_trimmed += 1
+            if rec.num_turns >= RQ3_WINDOW_TURNS:
+                n_rq3 += 1
+            if rec.num_turns == 4 and rec.conversation_id in keep_ids:
+                n_fig_4 += 1
+        for name in datasets:
+            _add_count(model, label, "dataset", name, name, by_dataset.get(name, 0))
+        for length in lengths:
+            _add_count(
+                model, label, "length", str(length), f"{length}-turn (all)",
+                by_length.get(length, 0),
+            )
+            if length == 4:
+                _add_count(
+                    model, label, "length_figure", "4", "4-turn (length figures)", n_fig_4,
+                )
+        _add_count(
+            model, label, "rq3", "ge_8",
+            f"≥{RQ3_WINDOW_TURNS}-turn (RQ3 window)", n_rq3,
+        )
+        _add_count(model, label, "trim", "n_trimmed", "Trimmed (trimmed_turns>0)", n_trimmed)
+        mean_trim = float(np.mean(trim_values)) if trim_values else 0.0
+        max_trim = float(max(trim_values)) if trim_values else 0.0
+        _add_count(model, label, "trim", "mean_trimmed", "Mean trimmed turns", mean_trim)
+        _add_count(model, label, "trim", "max_trimmed", "Max trimmed turns", max_trim)
+
+        four_full = [rec for rec in convs if rec.num_turns == 4]
+        four_sub = [rec for rec in four_full if rec.conversation_id in keep_ids]
+        rq1_full = build_rq_scalar_matrix(four_full, methods, RQ1_DIMENSIONS)
+        rq1_sub = build_rq_scalar_matrix(four_sub, methods, RQ1_DIMENSIONS)
+        rq2_full = build_rq_scalar_matrix(four_full, methods, RQ2_QUALITY_DIMENSIONS)
+        rq2_sub = build_rq_scalar_matrix(four_sub, methods, RQ2_QUALITY_DIMENSIONS)
+        s1_full, s1_full_sem, _ = _static_mean_sem(rq1_full, baseline)
+        s1_sub, s1_sub_sem, _ = _static_mean_sem(rq1_sub, baseline)
+        s2_full, s2_full_sem, _ = _static_mean_sem(rq2_full, baseline)
+        s2_sub, s2_sub_sem, _ = _static_mean_sem(rq2_sub, baseline)
+        a1_full = _unweighted_method_mean(rq1_full, methods)
+        a1_sub = _unweighted_method_mean(rq1_sub, methods)
+        a2_full = _unweighted_method_mean(rq2_full, methods)
+        a2_sub = _unweighted_method_mean(rq2_sub, methods)
+        check_rows.append({
+            "model": model,
+            "label": label,
+            "n_full": len(four_full),
+            "n_sub": len(four_sub),
+            "rq1_static_full": s1_full,
+            "rq1_static_full_sem": s1_full_sem,
+            "rq1_static_sub": s1_sub,
+            "rq1_static_sub_sem": s1_sub_sem,
+            "rq1_static_delta": s1_sub - s1_full if not (pd.isna(s1_sub) or pd.isna(s1_full)) else float("nan"),
+            "rq2_static_full": s2_full,
+            "rq2_static_full_sem": s2_full_sem,
+            "rq2_static_sub": s2_sub,
+            "rq2_static_sub_sem": s2_sub_sem,
+            "rq2_static_delta": s2_sub - s2_full if not (pd.isna(s2_sub) or pd.isna(s2_full)) else float("nan"),
+            "rq1_all_full": a1_full,
+            "rq1_all_sub": a1_sub,
+            "rq1_all_delta": a1_sub - a1_full if not (pd.isna(a1_sub) or pd.isna(a1_full)) else float("nan"),
+            "rq2_all_full": a2_full,
+            "rq2_all_sub": a2_sub,
+            "rq2_all_delta": a2_sub - a2_full if not (pd.isna(a2_sub) or pd.isna(a2_full)) else float("nan"),
+        })
+
+    id_rows = [
+        {
+            "conversation_id": cid,
+            "dataset": _dataset_of(model_cohorts, cid),
+            "sampled": cid in keep_ids,
+        }
+        for cid in sorted(intersection)
+    ]
+    return CohortInventory(
+        counts=pd.DataFrame(count_rows),
+        four_turn_ids=pd.DataFrame(id_rows),
+        subsample_check=pd.DataFrame(check_rows),
+        intersection_n=len(intersection),
+        sample_n=len(keep_ids),
+        sample_seed=PAPER_4TURN_LENGTH_SAMPLE_SEED,
+    )
 
 
 def length_panel_title(length: int, n_conversations: int) -> str:
@@ -1927,6 +2185,7 @@ class PaperReport:
     figures: dict[str, dict[str, str]]
     skipped_turns: list[str]
     skipped_turns_unbalanced: list[str] = field(default_factory=list)
+    cohort_inventory: CohortInventory = field(default_factory=CohortInventory)
 
 
 def _process_model(
@@ -2064,6 +2323,9 @@ def build_paper_report(
         model_cohorts, baseline=baseline, freeze_model=freeze_model
     )
     four_turn_keep_ids = select_shared_4turn_sample(model_cohorts)
+    cohort_inventory = build_cohort_inventory(
+        model_cohorts, four_turn_keep_ids, baseline=baseline,
+    )
     model_results = [
         _process_model(
             model,
@@ -2365,6 +2627,7 @@ def build_paper_report(
         figures=figures,
         skipped_turns=skipped,
         skipped_turns_unbalanced=skipped_unbalanced,
+        cohort_inventory=cohort_inventory,
     )
 
 
@@ -3022,6 +3285,7 @@ def _save_table(df: pd.DataFrame, out_dir: Path, name: str) -> None:
 def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     out_dir = tables_root / "paper"
     _save_table(report.selection.justification, out_dir, "spotlight_selection")
+    _save_cohort_inventory(report.cohort_inventory, out_dir)
     spotlight = [m for m in report.selection.spotlight if m]
     all_method_tex: list[str] = []
     appendix_dim_tex: list[str] = []
@@ -3336,6 +3600,205 @@ def render_inventory_latex(
     return "\n".join(lines)
 
 
+def _format_count_value(value: float, *, latex: bool = False) -> str:
+    if pd.isna(value):
+        return "---" if latex else "—"
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{value:.2f}"
+
+
+def _format_signed_delta(value: float, *, latex: bool = False) -> str:
+    if pd.isna(value):
+        return "---" if latex else "—"
+    return f"{value:+.3f}"
+
+
+def _format_mean_or_nan(value: float, *, latex: bool = False) -> str:
+    if pd.isna(value):
+        return "---" if latex else "—"
+    return f"{value:.3f}"
+
+
+def _cohort_count_row_order(counts: pd.DataFrame) -> list[tuple[str, str, str]]:
+    seen: list[tuple[str, str, str]] = []
+    keys: set[tuple[str, str]] = set()
+    for _, row in counts.iterrows():
+        key = (str(row["category"]), str(row["item"]))
+        if key in keys:
+            continue
+        keys.add(key)
+        seen.append((key[0], key[1], str(row["row_label"])))
+    return seen
+
+
+def _cohort_count_latex_label(category: str, item: str, row_label: str) -> str:
+    if category == "rq3" and item == "ge_8":
+        return rf"$\geq${RQ3_WINDOW_TURNS}-turn (RQ3 window)"
+    if category == "trim" and item == "n_trimmed":
+        return r"Trimmed (\texttt{trimmed\_turns}$>$0)"
+    return _latex_escape_text(row_label)
+
+
+def render_cohort_counts_latex(inventory: CohortInventory) -> str:
+    counts = inventory.counts
+    if counts.empty:
+        return ""
+    models = list(dict.fromkeys(counts["label"].tolist()))
+    order = _cohort_count_row_order(counts)
+    lookup: dict[tuple[str, str, str], float] = {}
+    for _, row in counts.iterrows():
+        lookup[(str(row["label"]), str(row["category"]), str(row["item"]))] = float(row["value"])
+    colspec = "l" + "c" * len(models)
+    caption = (
+        "Unique conversations per generation model. The 4-turn length-split figures use "
+        f"{inventory.sample_n} conversations drawn from a cross-model intersection of "
+        f"{inventory.intersection_n} (seed {inventory.sample_seed}), stratified about "
+        "half BioASQ and half MASH-QA, when that pool is larger. "
+        r"Trimmed turns are trailing QA turns dropped to fit the context window. "
+        f"The RQ3 window is conversations with at least {RQ3_WINDOW_TURNS} evaluated turns."
+    )
+    headers = ["Cohort"] + [_latex_escape_text(name) for name in models]
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\caption{" + caption + "}",
+        r"\label{tab:cohort-counts}",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+        r"\midrule",
+    ]
+    last_category = ""
+    for category, item, row_label in order:
+        if last_category and category != last_category:
+            lines.append(r"\midrule")
+        last_category = category
+        cells = [_cohort_count_latex_label(category, item, row_label)]
+        for name in models:
+            value = lookup.get((name, category, item), 0.0)
+            cells.append(_format_count_value(value, latex=True))
+        lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_four_turn_ids_latex(inventory: CohortInventory) -> str:
+    ids = inventory.four_turn_ids
+    if ids.empty:
+        return ""
+    sampled = ids[ids["sampled"]] if "sampled" in ids.columns else ids
+    if sampled.empty:
+        return ""
+    caption = (
+        "Conversation IDs included in the 4-turn length-split spotlight figures. "
+        f"Drawn from {inventory.intersection_n} 4-turn conversations shared across "
+        f"generation models (seed {inventory.sample_seed}), stratified about half "
+        "BioASQ and half MASH-QA."
+    )
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\caption{" + caption + "}",
+        r"\label{tab:four-turn-sample-ids}",
+        r"\begin{tabular}{ll}",
+        r"\toprule",
+        r"Conversation ID & Dataset \\",
+        r"\midrule",
+    ]
+    for _, row in sampled.sort_values(["dataset", "conversation_id"]).iterrows():
+        lines.append(
+            f"{_latex_escape_text(str(row['conversation_id']))} & "
+            f"{_latex_escape_text(str(row['dataset']))} \\\\"
+        )
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_four_turn_subsample_check_latex(inventory: CohortInventory) -> str:
+    check = inventory.subsample_check
+    if check.empty:
+        return ""
+    caption = (
+        "4-turn subsample check: conversation-level RQ1 (profile) and RQ2 (quality) "
+        "scalar means on all 4-turn conversations versus the length-figure subsample. "
+        "Static is the unpersonalized baseline; All methods is the unweighted mean of "
+        "the nine system-prompt means. $\\Delta$ is subsample minus full."
+    )
+    n_cols = 9
+    lines = [
+        "% Requires \\usepackage{booktabs,graphicx}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\scriptsize",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{tab:four-turn-subsample-check}",
+        r"\resizebox{\linewidth}{!}{%",
+        rf"\begin{{tabular}}{{l{'c' * (n_cols - 1)}}}",
+        r"\toprule",
+        r"Model & $n$ & $n_{\mathrm{sub}}$ & RQ1 full & RQ1 sub & RQ1 $\Delta$ "
+        r"& RQ2 full & RQ2 sub & RQ2 $\Delta$ \\",
+    ]
+    for heading, prefix in (("Static", "static"), ("All methods", "all")):
+        lines.append(r"\midrule")
+        lines.append(rf"\multicolumn{{{n_cols}}}{{l}}{{\textit{{{heading}}}}} \\")
+        for _, row in check.iterrows():
+            cells = [
+                _latex_escape_text(str(row["label"])),
+                str(int(row["n_full"])),
+                str(int(row["n_sub"])),
+                _format_mean_or_nan(row[f"rq1_{prefix}_full"], latex=True),
+                _format_mean_or_nan(row[f"rq1_{prefix}_sub"], latex=True),
+                _format_signed_delta(row[f"rq1_{prefix}_delta"], latex=True),
+                _format_mean_or_nan(row[f"rq2_{prefix}_full"], latex=True),
+                _format_mean_or_nan(row[f"rq2_{prefix}_sub"], latex=True),
+                _format_signed_delta(row[f"rq2_{prefix}_delta"], latex=True),
+            ]
+            lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _save_cohort_inventory(inventory: CohortInventory, out_dir: Path) -> None:
+    if inventory.counts.empty and inventory.four_turn_ids.empty and inventory.subsample_check.empty:
+        return
+    if not inventory.counts.empty:
+        _save_table(inventory.counts, out_dir, "cohort_counts")
+    if not inventory.four_turn_ids.empty:
+        _save_table(inventory.four_turn_ids, out_dir, "four_turn_sample_ids")
+    if not inventory.subsample_check.empty:
+        _save_table(inventory.subsample_check, out_dir, "four_turn_subsample_check")
+    parts = [
+        render_cohort_counts_latex(inventory),
+        render_four_turn_ids_latex(inventory),
+        render_four_turn_subsample_check_latex(inventory),
+    ]
+    body = "\n".join(part.rstrip() for part in parts if part)
+    if body:
+        _write_tex(out_dir / "cohort_inventory.tex", body + "\n")
+
+
 def render_paper_html(report: PaperReport) -> str:
     selection = report.selection
     spotlight_labels = ", ".join(method_label(m) for m in selection.spotlight)
@@ -3387,6 +3850,53 @@ def render_paper_html(report: PaperReport) -> str:
         r"$Mem_{G/T}$ Mem0g.</p>"
     )
     parts.append("</section>")
+
+    inventory = report.cohort_inventory
+    if not inventory.counts.empty:
+        parts.append('<section class="level" id="cohort">')
+        parts.append("<h2>Cohort inventory</h2>")
+        parts.append(f'<div class="interp">{_PAPER_INTERPRETATION["cohort"]}</div>')
+        order = _cohort_count_row_order(inventory.counts)
+        models = list(dict.fromkeys(inventory.counts["label"].tolist()))
+        lookup = {
+            (str(row["label"]), str(row["category"]), str(row["item"])): float(row["value"])
+            for _, row in inventory.counts.iterrows()
+        }
+        wide_rows: list[dict[str, Any]] = []
+        for category, item, row_label in order:
+            wide_row: dict[str, Any] = {"Cohort": row_label}
+            for name in models:
+                wide_row[name] = _format_count_value(lookup.get((name, category, item), 0.0))
+            wide_rows.append(wide_row)
+        parts.append('<h3 class="subhead">Conversation counts</h3>')
+        parts.append('<div class="table-scroll">')
+        parts.append(_df_to_html(pd.DataFrame(wide_rows)))
+        parts.append("</div>")
+        if not inventory.four_turn_ids.empty:
+            sampled_ids = inventory.four_turn_ids
+            if "sampled" in sampled_ids.columns:
+                sampled_ids = sampled_ids[sampled_ids["sampled"]]
+            sampled_ids = sampled_ids.sort_values(["dataset", "conversation_id"]).drop(
+                columns=["sampled"], errors="ignore"
+            )
+            parts.append('<h3 class="subhead">4-turn figure subsample</h3>')
+            parts.append('<div class="table-scroll">')
+            parts.append(_df_to_html(sampled_ids))
+            parts.append("</div>")
+        if not inventory.subsample_check.empty:
+            parts.append('<h3 class="subhead">4-turn subsample vs. full pool</h3>')
+            parts.append('<div class="table-scroll">')
+            parts.append(
+                _df_to_html(
+                    inventory.subsample_check.drop(columns=["model"], errors="ignore"),
+                    float_cols=[
+                        col for col in inventory.subsample_check.columns
+                        if col not in {"model", "label", "n_full", "n_sub"}
+                    ],
+                )
+            )
+            parts.append("</div>")
+        parts.append("</section>")
 
     def _figure(
         key: str,
