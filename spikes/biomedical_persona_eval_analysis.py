@@ -3206,6 +3206,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip the paper report and write only the exploratory HTML report.",
     )
     parser.add_argument(
+        "--dataset-source",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help=(
+            "Generation input JSONL used for the paper's dataset tables. Result files "
+            "keep only the retrieved-document count, so the context text is read back "
+            "from here to report context token counts. Defaults to the 'input' path "
+            "recorded in the result files' config, then "
+            "spikes/biomedical/biomedical-reference.jsonl. When none of those resolve, "
+            "the context-token columns are omitted."
+        ),
+    )
+    parser.add_argument(
         "--freeze-model",
         default=None,
         metavar="MODEL",
@@ -3313,6 +3327,7 @@ def main() -> None:
             min_conversations=args.min_conversations_per_group,
             freeze_model=freeze_model,
             figure_dir=output_dir / "figures" / "paper",
+            dataset_source=args.dataset_source,
         )
         paper_path = write_paper_report(paper_report, output_dir)
         print(f"Paper report written to {paper_path}")

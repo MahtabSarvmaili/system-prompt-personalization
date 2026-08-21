@@ -7,9 +7,11 @@ The exploratory HTML report still shows every method; this module is the camera-
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import random
+import statistics
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -30,7 +32,9 @@ try:
         _GENERATED_TEMPLATE_FAMILIES,
         _GRAPH_SPOTLIGHT_FAMILIES,
         ConversationRecord,
+        _TOKEN_ENCODING_NAME,
         _box_score_limits,
+        _count_tokens,
         _df_to_html,
         _empty_figure,
         _fig_to_data_uri,
@@ -58,7 +62,9 @@ except ModuleNotFoundError:  # Supports direct execution from the spikes directo
         _GENERATED_TEMPLATE_FAMILIES,
         _GRAPH_SPOTLIGHT_FAMILIES,
         ConversationRecord,
+        _TOKEN_ENCODING_NAME,
         _box_score_limits,
+        _count_tokens,
         _df_to_html,
         _empty_figure,
         _fig_to_data_uri,
@@ -104,6 +110,19 @@ RQ2_LENGTH_SPOTLIGHT_DIMENSIONS: list[str] = [
 ]
 # Main RQ3 window: turns 1..N from conversations with at least N evaluated turns.
 RQ3_WINDOW_TURNS = 8
+# Source conversation file holding the retrieved-context text. Result files keep
+# only ``context_count`` per turn (biomedical_persona_eval.py drops the context
+# bodies), so context-token columns need a join back to the generation input on
+# conversation_id. Each record's ``config["input"]`` names the file it was run
+# against; this is the fallback when that path cannot be resolved.
+DEFAULT_DATASET_SOURCE = Path("spikes/biomedical/biomedical-reference.jsonl")
+# Number of prior turns replayed into each user prompt, mirroring
+# ``ANSWER_WINDOW`` in biomedical_persona_eval.py. Kept as a local constant
+# because importing that module pulls in the whole generation stack.
+DATASET_ANSWER_WINDOW = 3
+# Block label used when every generation model evaluated the same conversations,
+# so the conversation-level dataset tables collapse to a single block.
+DATASET_ALL_MODELS_LABEL = "All models"
 # Per-dimension RQ3 spotlight tables: RQ1 profile dims, then RQ2 quality + safety.
 RQ3_TABLE_DIMENSIONS: list[str] = [*RQ1_DIMENSIONS, *RQ2_ALL_DIMENSIONS]
 # RQ2 heatmaps show the full rubric, not only the RQ2 quality + safety rows.
@@ -473,6 +492,38 @@ _PAPER_INTERPRETATION = {
         "The subsample check compares conversation-level RQ1 / RQ2 scalars on all 4-turn "
         "conversations versus the figure subsample (Static, and the unweighted mean across "
         "all nine prompts)."
+    ),
+    "dataset": (
+        "Composition of the evaluated conversations, split by source dataset. Turn counts "
+        "are evaluated turns (after context-window trimming), so they can be shorter than "
+        "the source conversation. Token counts are approximate: a fixed tiktoken encoding "
+        "on the raw text, excluding the prompt scaffolding that wraps it. Cells are "
+        "mean ± SD with the median in parentheses, since context and response lengths are "
+        "strongly right-skewed. Retrieved context is a conversation-level document set "
+        "that is re-injected on every turn, so context tokens are reported per "
+        "conversation, not per turn."
+    ),
+    "dataset_length": (
+        "Evaluated conversations by exact turn count and source dataset. This is the "
+        "table to read before any length-split result: the two datasets do not span the "
+        "same lengths, so conversation length and source dataset are partly confounded "
+        "outside the seeded 4-turn subsample."
+    ),
+    "dataset_turn_budget": (
+        f"How the prompt grows across a conversation, on the RQ3 cohort (at least "
+        f"{RQ3_WINDOW_TURNS} evaluated turns, turns 1–{RQ3_WINDOW_TURNS}). Query and "
+        "context are properties of the conversation; history is the previous "
+        f"{DATASET_ANSWER_WINDOW} turns' queries and answers replayed into the user "
+        "prompt, so it stops growing once that window is full. Response and history use the "
+        "Static baseline's answers; per-method sizes are in the token table that follows. "
+        "Prompt total is system prompt + context + history + query, i.e. what the "
+        "generator reads before answering that turn."
+    ),
+    "dataset_method_tokens": (
+        "Per-method token cost. The system prompt is fixed within a conversation and is "
+        "what the persona representations actually differ in; response tokens are that "
+        "method's generated answers. Total is the whole conversation under that method "
+        "(system prompt re-sent per turn, plus context, history, queries, and answers)."
     ),
 }
 
@@ -878,6 +929,510 @@ def build_cohort_inventory(
         intersection_n=len(intersection),
         sample_n=len(keep_ids),
         sample_seed=PAPER_4TURN_LENGTH_SAMPLE_SEED,
+    )
+
+
+@dataclass
+class DatasetInventory:
+    """Descriptive tables for the conversations the paper is computed on."""
+
+    composition: pd.DataFrame = field(default_factory=pd.DataFrame)
+    length_by_dataset: pd.DataFrame = field(default_factory=pd.DataFrame)
+    turn_token_budget: pd.DataFrame = field(default_factory=pd.DataFrame)
+    method_tokens: pd.DataFrame = field(default_factory=pd.DataFrame)
+    source_path: Path | None = None
+    n_missing_context: int = 0
+    baseline: str = "static"
+
+    @property
+    def has_context_tokens(self) -> bool:
+        return self.source_path is not None
+
+    @property
+    def is_empty(self) -> bool:
+        return (
+            self.composition.empty
+            and self.length_by_dataset.empty
+            and self.turn_token_budget.empty
+            and self.method_tokens.empty
+        )
+
+
+@dataclass
+class _ConversationTokens:
+    """Token measurements for one evaluated conversation under one model."""
+
+    model: str
+    label: str
+    conversation_id: str
+    dataset: str
+    num_turns: int
+    query_tokens: list[int]
+    reference_tokens: list[int]
+    context_docs: int
+    context_tokens: int | None
+    system_prompt_tokens: dict[str, int]
+    answer_tokens: dict[str, list[int]]
+
+
+def resolve_dataset_source(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    explicit: Path | None = None,
+) -> Path | None:
+    """Locate the generation input file that still carries the context text.
+
+    *explicit* is authoritative: when given but missing, no other file is
+    substituted, since silently measuring a different corpus than the one asked
+    for would be worse than omitting the columns. Otherwise each cohort's
+    ``config["input"]`` is tried against the current directory, the repository
+    root, and the result file's ancestors, then ``DEFAULT_DATASET_SOURCE``.
+    Returns None when nothing resolves, in which case the context-token columns
+    are omitted rather than fabricated.
+    """
+    if explicit is not None:
+        if explicit.is_file():
+            return explicit
+        logger.warning(
+            "Dataset source %s not found; context-token columns will be omitted.",
+            explicit,
+        )
+        return None
+
+    candidates: list[Path] = []
+    repo_root = Path(__file__).resolve().parents[1]
+    for cohort in model_cohorts.values():
+        for rec in cohort:
+            raw = rec.config.get("input")
+            if not raw:
+                continue
+            declared = Path(str(raw))
+            candidates.append(declared)
+            candidates.append(repo_root / declared)
+            for parent in rec.path.resolve().parents:
+                candidates.append(parent / declared)
+    candidates.append(DEFAULT_DATASET_SOURCE)
+    candidates.append(repo_root / DEFAULT_DATASET_SOURCE)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    logger.info(
+        "Could not locate the generation input file; context-token columns "
+        "will be omitted from the dataset tables."
+    )
+    return None
+
+
+def load_source_context_tokens(path: Path) -> dict[str, tuple[int, int]]:
+    """conversation_id -> (document count, total context tokens) from the source JSONL."""
+    tokens: dict[str, tuple[int, int]] = {}
+    try:
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                conversation_id = str(record.get("conversation_id", ""))
+                if not conversation_id:
+                    continue
+                contexts = record.get("contexts") or []
+                tokens[conversation_id] = (
+                    len(contexts),
+                    sum(_count_tokens(str(ctx.get("text") or "")) for ctx in contexts),
+                )
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Could not read context text from %s.", path, exc_info=True)
+        return {}
+    return tokens
+
+
+def _extract_conversation_tokens(
+    rec: ConversationRecord,
+    model: str,
+    label: str,
+    methods: list[str],
+    context_by_id: dict[str, tuple[int, int]],
+) -> _ConversationTokens | None:
+    """Measure query / response / context tokens for one evaluated conversation.
+
+    Re-reads the result file because ``ConversationRecord`` keeps only the
+    per-turn token totals, not the components. Turn order follows
+    ``rec.turn_ids``, so turns dropped by trimming or static-only truncation are
+    excluded.
+    """
+    try:
+        with rec.path.open(encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Could not re-read %s for dataset tables.", rec.path, exc_info=True)
+        return None
+
+    eval_turns = {
+        str(turn.get("turn_id")): turn
+        for turn in payload.get("evaluation", {}).get("turns", [])
+    }
+    source_turns = {
+        str(turn.get("turn_id")): turn
+        for turn in payload.get("conversation", {}).get("turns", [])
+    }
+    system_prompts = payload.get("system_prompts", {}) or {}
+    system_prompt_tokens = {
+        name: _count_tokens(str(system_prompts.get(name) or ""))
+        for name in methods
+        if name in system_prompts
+    }
+
+    query_tokens: list[int] = []
+    reference_tokens: list[int] = []
+    answer_tokens: dict[str, list[int]] = {name: [] for name in methods}
+    context_docs = 0
+    for turn_id in rec.turn_ids:
+        turn = eval_turns.get(turn_id)
+        if turn is None:
+            continue
+        query_tokens.append(_count_tokens(str(turn.get("query") or "")))
+        source_turn = source_turns.get(turn_id, {})
+        reference_tokens.append(
+            _count_tokens(str(source_turn.get("reference_response") or ""))
+        )
+        context_docs = max(context_docs, int(source_turn.get("context_count", 0) or 0))
+        candidates = turn.get("candidates", {}) or {}
+        for name in methods:
+            candidate = candidates.get(name)
+            if isinstance(candidate, dict):
+                answer_tokens[name].append(_count_tokens(str(candidate.get("answer") or "")))
+    if not query_tokens:
+        return None
+
+    source_docs, source_tokens = context_by_id.get(rec.conversation_id, (0, None))
+    return _ConversationTokens(
+        model=model,
+        label=label,
+        conversation_id=rec.conversation_id,
+        dataset=rec.dataset,
+        num_turns=len(query_tokens),
+        query_tokens=query_tokens,
+        reference_tokens=reference_tokens,
+        context_docs=context_docs or source_docs,
+        context_tokens=source_tokens,
+        system_prompt_tokens=system_prompt_tokens,
+        answer_tokens={name: vals for name, vals in answer_tokens.items() if vals},
+    )
+
+
+def _mean_sd(values: Iterable[float]) -> tuple[float, float, float, int]:
+    """(mean, sample SD, median, n) over *values*, with NaNs for empty input."""
+    data = [float(v) for v in values if v is not None and not pd.isna(v)]
+    n = len(data)
+    if n == 0:
+        return float("nan"), float("nan"), float("nan"), 0
+    mean = float(np.mean(data))
+    sd = float(np.std(data, ddof=1)) if n > 1 else 0.0
+    return mean, sd, float(statistics.median(data)), n
+
+
+def _history_tokens(
+    query_tokens: list[int],
+    answer_tokens: list[int],
+    turn_index: int,
+    window: int = DATASET_ANSWER_WINDOW,
+) -> float:
+    """Tokens replayed into the user prompt at 1-indexed *turn_index*."""
+    start = max(0, turn_index - 1 - window) if window else 0
+    prior = range(start, turn_index - 1)
+    if any(i >= len(query_tokens) or i >= len(answer_tokens) for i in prior):
+        return float("nan")
+    return float(sum(query_tokens[i] + answer_tokens[i] for i in prior))
+
+
+def _conversation_total_tokens(
+    conv: _ConversationTokens,
+    method: str,
+) -> float:
+    """Everything the generator read and produced across *conv* under *method*.
+
+    System prompt and retrieved context are re-sent on every turn, so both are
+    counted per turn. NaN when the context text was unavailable.
+    """
+    answers = conv.answer_tokens.get(method)
+    if not answers or conv.context_tokens is None:
+        return float("nan")
+    system = conv.system_prompt_tokens.get(method)
+    if system is None:
+        return float("nan")
+    total = 0.0
+    for index in range(1, len(answers) + 1):
+        history = _history_tokens(conv.query_tokens, answers, index)
+        if pd.isna(history):
+            return float("nan")
+        total += (
+            system
+            + conv.context_tokens
+            + history
+            + conv.query_tokens[index - 1]
+            + answers[index - 1]
+        )
+    return total
+
+
+def _dataset_sort_key(name: str) -> tuple[int, str]:
+    return (name == "Unknown", name.lower())
+
+
+def _collapse_agreeing_models(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse per-model rows into one block when every model agrees.
+
+    Query, reference-response, and context measurements are properties of the
+    conversation, not the generation model, so they only differ when the models
+    trimmed different turns. When they do not differ, repeating one block per
+    model is noise.
+    """
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_model.setdefault(str(row["model"]), []).append(row)
+    if len(by_model) < 2:
+        return rows
+
+    def _signature(model_rows: list[dict[str, Any]]) -> str:
+        return json.dumps(
+            [
+                {k: v for k, v in row.items() if k not in {"model", "label"}}
+                for row in model_rows
+            ],
+            sort_keys=True,
+            default=str,
+        )
+
+    signatures = {_signature(model_rows) for model_rows in by_model.values()}
+    if len(signatures) > 1:
+        return rows
+    first = next(iter(by_model.values()))
+    return [
+        {**row, "model": "", "label": DATASET_ALL_MODELS_LABEL} for row in first
+    ]
+
+
+def _composition_row(
+    model: str,
+    label: str,
+    dataset: str,
+    convs: list[_ConversationTokens],
+) -> dict[str, Any]:
+    turns_mean, turns_sd, _, _ = _mean_sd([c.num_turns for c in convs])
+    query_mean, query_sd, query_median, _ = _mean_sd(
+        [t for c in convs for t in c.query_tokens]
+    )
+    ref_mean, ref_sd, ref_median, _ = _mean_sd(
+        [t for c in convs for t in c.reference_tokens]
+    )
+    docs_mean, docs_sd, docs_median, _ = _mean_sd([c.context_docs for c in convs])
+    ctx_mean, ctx_sd, ctx_median, _ = _mean_sd(
+        [c.context_tokens for c in convs if c.context_tokens is not None]
+    )
+    lengths = [c.num_turns for c in convs]
+    return {
+        "model": model,
+        "label": label,
+        "dataset": dataset,
+        "n_conversations": len(convs),
+        "n_turns": int(sum(lengths)),
+        "turns_min": min(lengths) if lengths else 0,
+        "turns_max": max(lengths) if lengths else 0,
+        "turns_mean": turns_mean,
+        "turns_sd": turns_sd,
+        "query_tokens_mean": query_mean,
+        "query_tokens_sd": query_sd,
+        "query_tokens_median": query_median,
+        "reference_tokens_mean": ref_mean,
+        "reference_tokens_sd": ref_sd,
+        "reference_tokens_median": ref_median,
+        "context_docs_mean": docs_mean,
+        "context_docs_sd": docs_sd,
+        "context_docs_median": docs_median,
+        "context_tokens_mean": ctx_mean,
+        "context_tokens_sd": ctx_sd,
+        "context_tokens_median": ctx_median,
+    }
+
+
+def build_dataset_inventory(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    *,
+    baseline: str = "static",
+    source_path: Path | None = None,
+    window_turns: int = RQ3_WINDOW_TURNS,
+) -> DatasetInventory:
+    """Composition, length, per-turn token budget, and per-method token tables."""
+    resolved_source = resolve_dataset_source(model_cohorts, source_path)
+    context_by_id = (
+        load_source_context_tokens(resolved_source) if resolved_source else {}
+    )
+
+    measured: dict[str, list[_ConversationTokens]] = {}
+    for model, cohort in model_cohorts.items():
+        label = short_model_label(model)
+        methods = paper_candidate_methods({m for rec in cohort for m in rec.methods})
+        per_model: list[_ConversationTokens] = []
+        for rec in unique_conversations(cohort):
+            # static_only records come from a different generation model and
+            # carry a renamed method key, so their per-method token costs are
+            # not comparable with this cohort's.
+            if rec.config.get("static_only"):
+                continue
+            conv = _extract_conversation_tokens(
+                rec, model, label, methods, context_by_id
+            )
+            if conv is not None:
+                per_model.append(conv)
+        if per_model:
+            measured[model] = per_model
+    if not measured:
+        return DatasetInventory(source_path=resolved_source, baseline=baseline)
+
+    n_missing_context = sum(
+        1 for convs in measured.values() for c in convs if c.context_tokens is None
+    )
+    if n_missing_context and resolved_source is not None:
+        logger.warning(
+            "%d evaluated conversation(s) had no context match in %s; their "
+            "context-token cells are blank.",
+            n_missing_context,
+            resolved_source,
+        )
+
+    datasets = sorted(
+        {c.dataset for convs in measured.values() for c in convs},
+        key=_dataset_sort_key,
+    )
+
+    composition_rows: list[dict[str, Any]] = []
+    length_rows: list[dict[str, Any]] = []
+    budget_rows: list[dict[str, Any]] = []
+    method_rows: list[dict[str, Any]] = []
+    for model, convs in measured.items():
+        label = convs[0].label
+        for dataset in datasets:
+            subset = [c for c in convs if c.dataset == dataset]
+            if subset:
+                composition_rows.append(
+                    _composition_row(model, label, dataset, subset)
+                )
+        composition_rows.append(_composition_row(model, label, "All", convs))
+
+        for length in sorted({c.num_turns for c in convs}):
+            at_length = [c for c in convs if c.num_turns == length]
+            for dataset in datasets:
+                length_rows.append({
+                    "model": model,
+                    "label": label,
+                    "num_turns": length,
+                    "dataset": dataset,
+                    "n": sum(1 for c in at_length if c.dataset == dataset),
+                })
+            length_rows.append({
+                "model": model,
+                "label": label,
+                "num_turns": length,
+                "dataset": "All",
+                "n": len(at_length),
+            })
+
+        window_convs = [
+            c
+            for c in convs
+            if c.num_turns >= window_turns and baseline in c.answer_tokens
+        ]
+        for turn_index in range(1, window_turns + 1):
+            eligible = [
+                c for c in window_convs
+                if len(c.answer_tokens[baseline]) >= turn_index
+            ]
+            if not eligible:
+                continue
+            query_mean, query_sd, _, _ = _mean_sd(
+                [c.query_tokens[turn_index - 1] for c in eligible]
+            )
+            ctx_mean, ctx_sd, _, _ = _mean_sd(
+                [c.context_tokens for c in eligible if c.context_tokens is not None]
+            )
+            history_mean, history_sd, _, _ = _mean_sd([
+                _history_tokens(c.query_tokens, c.answer_tokens[baseline], turn_index)
+                for c in eligible
+            ])
+            answer_mean, answer_sd, _, _ = _mean_sd(
+                [c.answer_tokens[baseline][turn_index - 1] for c in eligible]
+            )
+            prompt_totals = [
+                (
+                    c.system_prompt_tokens.get(baseline, 0)
+                    + c.context_tokens
+                    + _history_tokens(c.query_tokens, c.answer_tokens[baseline], turn_index)
+                    + c.query_tokens[turn_index - 1]
+                )
+                for c in eligible
+                if c.context_tokens is not None
+            ]
+            prompt_mean, prompt_sd, _, _ = _mean_sd(prompt_totals)
+            budget_rows.append({
+                "model": model,
+                "label": label,
+                "turn_index": turn_index,
+                "n_conversations": len(eligible),
+                "query_tokens_mean": query_mean,
+                "query_tokens_sd": query_sd,
+                "context_tokens_mean": ctx_mean,
+                "context_tokens_sd": ctx_sd,
+                "history_tokens_mean": history_mean,
+                "history_tokens_sd": history_sd,
+                "response_tokens_mean": answer_mean,
+                "response_tokens_sd": answer_sd,
+                "prompt_tokens_mean": prompt_mean,
+                "prompt_tokens_sd": prompt_sd,
+            })
+
+        methods = paper_candidate_methods({
+            method for c in convs for method in c.answer_tokens
+        })
+        for method in methods:
+            with_method = [c for c in convs if method in c.answer_tokens]
+            if not with_method:
+                continue
+            system_mean, system_sd, _, _ = _mean_sd(
+                [
+                    c.system_prompt_tokens[method]
+                    for c in with_method
+                    if method in c.system_prompt_tokens
+                ]
+            )
+            resp_mean, resp_sd, resp_median, _ = _mean_sd(
+                [t for c in with_method for t in c.answer_tokens[method]]
+            )
+            total_mean, total_sd, _, n_total = _mean_sd(
+                [_conversation_total_tokens(c, method) for c in with_method]
+            )
+            method_rows.append({
+                "model": model,
+                "label": label,
+                "method": method,
+                "n_conversations": len(with_method),
+                "n_conversations_total": n_total,
+                "system_prompt_tokens_mean": system_mean,
+                "system_prompt_tokens_sd": system_sd,
+                "response_tokens_mean": resp_mean,
+                "response_tokens_sd": resp_sd,
+                "response_tokens_median": resp_median,
+                "total_tokens_mean": total_mean,
+                "total_tokens_sd": total_sd,
+            })
+
+    return DatasetInventory(
+        composition=pd.DataFrame(_collapse_agreeing_models(composition_rows)),
+        length_by_dataset=pd.DataFrame(_collapse_agreeing_models(length_rows)),
+        turn_token_budget=pd.DataFrame(budget_rows),
+        method_tokens=pd.DataFrame(method_rows),
+        source_path=resolved_source,
+        n_missing_context=n_missing_context,
+        baseline=baseline,
     )
 
 
@@ -2263,6 +2818,7 @@ class PaperReport:
     skipped_turns: list[str]
     skipped_turns_unbalanced: list[str] = field(default_factory=list)
     cohort_inventory: CohortInventory = field(default_factory=CohortInventory)
+    dataset_inventory: DatasetInventory = field(default_factory=DatasetInventory)
 
 
 def _process_model(
@@ -2405,6 +2961,7 @@ def build_paper_report(
     min_conversations: int = 2,
     freeze_model: str | None = None,
     figure_dir: Path | None = None,
+    dataset_source: Path | None = None,
 ) -> PaperReport:
     """Compute paper tables/figures for one or more generation-model cohorts."""
     if not model_cohorts:
@@ -2416,6 +2973,9 @@ def build_paper_report(
     four_turn_keep_ids = select_shared_4turn_sample(model_cohorts)
     cohort_inventory = build_cohort_inventory(
         model_cohorts, four_turn_keep_ids, baseline=baseline,
+    )
+    dataset_inventory = build_dataset_inventory(
+        model_cohorts, baseline=baseline, source_path=dataset_source,
     )
     model_results = [
         _process_model(
@@ -2719,6 +3279,7 @@ def build_paper_report(
         skipped_turns=skipped,
         skipped_turns_unbalanced=skipped_unbalanced,
         cohort_inventory=cohort_inventory,
+        dataset_inventory=dataset_inventory,
     )
 
 
@@ -3376,6 +3937,7 @@ def _save_table(df: pd.DataFrame, out_dir: Path, name: str) -> None:
 def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     out_dir = tables_root / "paper"
     _save_table(report.selection.justification, out_dir, "spotlight_selection")
+    _save_dataset_inventory(report.dataset_inventory, out_dir)
     _save_cohort_inventory(report.cohort_inventory, out_dir)
     spotlight = [m for m in report.selection.spotlight if m]
     all_method_tex: list[str] = []
@@ -4039,6 +4601,417 @@ def render_four_turn_subsample_check_latex(inventory: CohortInventory) -> str:
     return "\n".join(lines)
 
 
+def _format_token_stat(
+    mean: float,
+    sd: float,
+    median: float | None = None,
+    *,
+    latex: bool = False,
+) -> str:
+    """Token-count cell as mean ± SD, optionally with the median in parentheses."""
+    if pd.isna(mean):
+        return "---" if latex else "—"
+    pm = r" $\pm$ " if latex else " ± "
+    text = f"{mean:.1f}" if pd.isna(sd) else f"{mean:.1f}{pm}{sd:.1f}"
+    if median is not None and not pd.isna(median):
+        text += f" ({median:.0f})"
+    return text
+
+
+def _format_turn_range(minimum: float, maximum: float, *, latex: bool = False) -> str:
+    if pd.isna(minimum) or pd.isna(maximum):
+        return "---" if latex else "—"
+    if int(minimum) == int(maximum):
+        return str(int(minimum))
+    dash = "--" if latex else "–"
+    return f"{int(minimum)}{dash}{int(maximum)}"
+
+
+def _dataset_block_labels(frame: pd.DataFrame) -> tuple[list[str], bool]:
+    """Block labels for a dataset table and whether to print block headers."""
+    labels = [str(name) for name in dict.fromkeys(frame["label"].tolist())]
+    return labels, labels != [DATASET_ALL_MODELS_LABEL]
+
+
+def _dataset_models_note(frame: pd.DataFrame) -> str:
+    """Caption sentence stating whether the models share one evaluated cohort."""
+    labels, per_model = _dataset_block_labels(frame)
+    if per_model and len(labels) == 1:
+        return ""
+    if per_model:
+        return (
+            " Rows are grouped by generation model, whose evaluated cohorts differ "
+            "because trimming removed different turns."
+        )
+    return (
+        " Every generation model evaluated the same conversations and turns, so this "
+        "is a single cohort rather than one block per model."
+    )
+
+
+def _dataset_source_note(inventory: DatasetInventory, *, latex: bool = False) -> str:
+    """Caption sentence naming where the context text came from."""
+    encoding = (
+        _latex_escape_text(_TOKEN_ENCODING_NAME) if latex else _TOKEN_ENCODING_NAME
+    )
+    note = (
+        f" Token counts are approximate (fixed tiktoken {encoding} encoding on the "
+        "raw text, excluding prompt scaffolding)."
+    )
+    if inventory.source_path is None:
+        return note + (
+            " Retrieved-context token columns are omitted because the generation "
+            "input file could not be located; result files keep only the document count."
+        )
+    name = inventory.source_path.name
+    note += (
+        " Context text is joined from "
+        + (rf"\texttt{{{_latex_escape_text(name)}}}" if latex else name)
+        + " on conversation id."
+    )
+    if inventory.n_missing_context:
+        note += (
+            f" {inventory.n_missing_context} conversation(s) had no match there and "
+            "are blank in the context columns."
+        )
+    return note
+
+
+def render_dataset_composition_latex(inventory: DatasetInventory) -> str:
+    """Main-text dataset composition table: one row block per generation model."""
+    composition = inventory.composition
+    if composition.empty:
+        return ""
+    show_context = inventory.has_context_tokens
+    headers = [
+        "Dataset",
+        "Conv.",
+        "Turns",
+        "Turns/conv",
+        "Range",
+        "Query tok.",
+        "Ref.\\ resp.\\ tok.",
+        "Ctx.\\ docs",
+    ]
+    if show_context:
+        headers.append("Ctx.\\ tok.")
+    colspec = "l" + "c" * (len(headers) - 1)
+    caption = (
+        "Composition of the evaluated conversations by source dataset. Turn counts are "
+        "evaluated turns, i.e.\\ after trailing turns are trimmed to fit the context "
+        "window, so they can be shorter than the source conversation. Query and "
+        "reference-response cells are per turn; context cells are per conversation, "
+        "because the retrieved document set is conversation-level and is re-injected on "
+        "every turn. Cells are mean $\\pm$ SD with the median in parentheses; SD rather "
+        "than SEM because these describe the corpus rather than estimate a mean."
+        + _dataset_models_note(composition)
+        + _dataset_source_note(inventory, latex=True)
+    )
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{tab:dataset-composition}",
+        r"\resizebox{\linewidth}{!}{%",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    labels, per_model_blocks = _dataset_block_labels(composition)
+    for label in labels:
+        block = composition[composition["label"] == label]
+        lines.append(r"\midrule")
+        if per_model_blocks:
+            lines.append(
+                rf"\multicolumn{{{len(headers)}}}{{l}}{{\textit{{{_latex_escape_text(label)}}}}} \\"
+            )
+        for _, row in block.iterrows():
+            cells = [
+                _latex_escape_text(str(row["dataset"])),
+                str(int(row["n_conversations"])),
+                str(int(row["n_turns"])),
+                _format_token_stat(row["turns_mean"], row["turns_sd"], latex=True),
+                _format_turn_range(row["turns_min"], row["turns_max"], latex=True),
+                _format_token_stat(
+                    row["query_tokens_mean"],
+                    row["query_tokens_sd"],
+                    row["query_tokens_median"],
+                    latex=True,
+                ),
+                _format_token_stat(
+                    row["reference_tokens_mean"],
+                    row["reference_tokens_sd"],
+                    row["reference_tokens_median"],
+                    latex=True,
+                ),
+                _format_token_stat(
+                    row["context_docs_mean"], row["context_docs_sd"], latex=True
+                ),
+            ]
+            if show_context:
+                cells.append(
+                    _format_token_stat(
+                        row["context_tokens_mean"],
+                        row["context_tokens_sd"],
+                        row["context_tokens_median"],
+                        latex=True,
+                    )
+                )
+            lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_dataset_length_latex(inventory: DatasetInventory) -> str:
+    """Evaluated conversations by exact turn count crossed with source dataset."""
+    lengths = inventory.length_by_dataset
+    if lengths.empty:
+        return ""
+    datasets = [
+        name for name in dict.fromkeys(lengths["dataset"].tolist()) if name != "All"
+    ]
+    columns = [*datasets, "All"]
+    caption = (
+        "Evaluated conversations by exact turn count and source dataset. Conversation "
+        "length and source dataset are only partly separable here, so length-split "
+        "results outside the seeded 4-turn subsample also shift the dataset mix; "
+        "Table~\\ref{tab:length-figure-cohort} lists the cohorts the length-split "
+        "figures actually use."
+        + _dataset_models_note(lengths)
+    )
+    headers = ["Turns"] + [_latex_escape_text(name) for name in columns]
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\caption{" + caption + "}",
+        r"\label{tab:dataset-lengths}",
+        r"\begin{tabular}{l" + "c" * len(columns) + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    lookup = {
+        (str(row["label"]), int(row["num_turns"]), str(row["dataset"])): int(row["n"])
+        for _, row in lengths.iterrows()
+    }
+    labels, per_model_blocks = _dataset_block_labels(lengths)
+    for label in labels:
+        block = lengths[lengths["label"] == label]
+        lines.append(r"\midrule")
+        if per_model_blocks:
+            lines.append(
+                rf"\multicolumn{{{len(columns) + 1}}}{{l}}{{\textit{{{_latex_escape_text(label)}}}}} \\"
+            )
+        turn_counts = sorted({int(v) for v in block["num_turns"].tolist()})
+        for length in turn_counts:
+            cells = [str(length)] + [
+                str(lookup.get((label, length, name), 0)) for name in columns
+            ]
+            lines.append(" & ".join(cells) + r" \\")
+        totals = [
+            sum(lookup.get((label, length, name), 0) for length in turn_counts)
+            for name in columns
+        ]
+        lines.append(r"\cmidrule(lr){1-" + str(len(columns) + 1) + "}")
+        lines.append(
+            " & ".join([r"\textit{All}"] + [str(value) for value in totals]) + r" \\"
+        )
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_turn_token_budget_latex(inventory: DatasetInventory) -> str:
+    """Per-turn prompt composition over the RQ3 window."""
+    budget = inventory.turn_token_budget
+    if budget.empty:
+        return ""
+    show_context = inventory.has_context_tokens
+    headers = ["Turn", "$n$", "Query"]
+    if show_context:
+        headers.append("Context")
+    headers.extend(["History", "Response"])
+    if show_context:
+        headers.append("Prompt total")
+    colspec = "l" + "c" * (len(headers) - 1)
+    caption = (
+        f"Prompt composition by turn index on the RQ3 cohort (conversations with at "
+        f"least {RQ3_WINDOW_TURNS} evaluated turns, turns 1--{RQ3_WINDOW_TURNS}). "
+        f"History is the previous {DATASET_ANSWER_WINDOW} turns' queries and answers "
+        "replayed into the user prompt, so it stops growing once that window is full "
+        "and then settles slightly lower, as the long opening query leaves the window. "
+        "Retrieved context is conversation-level and re-sent every turn, so it is flat "
+        "by construction and any growth across turns comes from history. History, "
+        "response, and prompt total use the "
+        f"{paper_method_latex_label(inventory.baseline)} baseline's answers "
+        "(Table~\\ref{tab:dataset-method-tokens} gives the per-method sizes). Prompt "
+        "total is system prompt + context + history + query, i.e.\\ what the generator "
+        "reads before answering. Cells are mean $\\pm$ SD tokens."
+        + _dataset_source_note(inventory, latex=True)
+    )
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{tab:dataset-turn-budget}",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    for label in list(dict.fromkeys(budget["label"].tolist())):
+        block = budget[budget["label"] == label].sort_values("turn_index")
+        lines.append(r"\midrule")
+        lines.append(
+            rf"\multicolumn{{{len(headers)}}}{{l}}{{\textit{{{_latex_escape_text(str(label))}}}}} \\"
+        )
+        for _, row in block.iterrows():
+            cells = [
+                str(int(row["turn_index"])),
+                str(int(row["n_conversations"])),
+                _format_token_stat(
+                    row["query_tokens_mean"], row["query_tokens_sd"], latex=True
+                ),
+            ]
+            if show_context:
+                cells.append(
+                    _format_token_stat(
+                        row["context_tokens_mean"], row["context_tokens_sd"], latex=True
+                    )
+                )
+            cells.append(
+                _format_token_stat(
+                    row["history_tokens_mean"], row["history_tokens_sd"], latex=True
+                )
+            )
+            cells.append(
+                _format_token_stat(
+                    row["response_tokens_mean"], row["response_tokens_sd"], latex=True
+                )
+            )
+            if show_context:
+                cells.append(
+                    _format_token_stat(
+                        row["prompt_tokens_mean"], row["prompt_tokens_sd"], latex=True
+                    )
+                )
+            lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def render_dataset_method_tokens_latex(inventory: DatasetInventory) -> str:
+    """Per-method system-prompt, response, and whole-conversation token cost."""
+    tokens = inventory.method_tokens
+    if tokens.empty:
+        return ""
+    show_total = inventory.has_context_tokens
+    headers = ["Prompt", "Conv.", "System prompt", "Response/turn"]
+    if show_total:
+        headers.append("Total/conv.")
+    colspec = "l" + "c" * (len(headers) - 1)
+    caption = (
+        "Token cost of each system prompt. The system-prompt column is what the persona "
+        "representations actually differ in; it is fixed within a conversation and "
+        "re-sent on every turn. Response is that prompt's generated answers, per turn, "
+        "with the median in parentheses. Total is the whole conversation under that "
+        "prompt: system prompt, retrieved context, replayed history, queries, and "
+        "answers, summed over turns. Cells are mean $\\pm$ SD."
+        + _dataset_source_note(inventory, latex=True)
+    )
+    lines = [
+        "% Requires \\usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        r"\small",
+        r"\setlength{\tabcolsep}{4pt}",
+        r"\caption{" + caption + "}",
+        r"\label{tab:dataset-method-tokens}",
+        r"\begin{tabular}{" + colspec + "}",
+        r"\toprule",
+        " & ".join(headers) + r" \\",
+    ]
+    for label in list(dict.fromkeys(tokens["label"].tolist())):
+        block = tokens[tokens["label"] == label]
+        lines.append(r"\midrule")
+        lines.append(
+            rf"\multicolumn{{{len(headers)}}}{{l}}{{\textit{{{_latex_escape_text(str(label))}}}}} \\"
+        )
+        for _, row in block.iterrows():
+            cells = [
+                paper_method_latex_label(str(row["method"])),
+                str(int(row["n_conversations"])),
+                _format_token_stat(
+                    row["system_prompt_tokens_mean"],
+                    row["system_prompt_tokens_sd"],
+                    latex=True,
+                ),
+                _format_token_stat(
+                    row["response_tokens_mean"],
+                    row["response_tokens_sd"],
+                    row["response_tokens_median"],
+                    latex=True,
+                ),
+            ]
+            if show_total:
+                cells.append(
+                    _format_token_stat(
+                        row["total_tokens_mean"], row["total_tokens_sd"], latex=True
+                    )
+                )
+            lines.append(" & ".join(cells) + r" \\")
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\end{table}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _save_dataset_inventory(inventory: DatasetInventory, out_dir: Path) -> None:
+    if inventory.is_empty:
+        return
+    if not inventory.composition.empty:
+        _save_table(inventory.composition, out_dir, "dataset_composition")
+    if not inventory.length_by_dataset.empty:
+        _save_table(inventory.length_by_dataset, out_dir, "dataset_lengths")
+    if not inventory.turn_token_budget.empty:
+        _save_table(inventory.turn_token_budget, out_dir, "dataset_turn_token_budget")
+    if not inventory.method_tokens.empty:
+        _save_table(inventory.method_tokens, out_dir, "dataset_method_tokens")
+    parts = [
+        render_dataset_composition_latex(inventory),
+        render_dataset_length_latex(inventory),
+        render_turn_token_budget_latex(inventory),
+        render_dataset_method_tokens_latex(inventory),
+    ]
+    body = "\n".join(part.rstrip() for part in parts if part)
+    if body:
+        _write_tex(out_dir / "dataset_inventory.tex", body + "\n")
+
+
 def _save_cohort_inventory(inventory: CohortInventory, out_dir: Path) -> None:
     if (
         inventory.counts.empty
@@ -4068,6 +5041,148 @@ def _save_cohort_inventory(inventory: CohortInventory, out_dir: Path) -> None:
     body = "\n".join(part.rstrip() for part in parts if part)
     if body:
         _write_tex(out_dir / "cohort_inventory.tex", body + "\n")
+
+
+def render_dataset_inventory_html(inventory: DatasetInventory) -> str:
+    """Exploratory-report counterpart of the four dataset LaTeX tables."""
+    if inventory.is_empty:
+        return ""
+    show_context = inventory.has_context_tokens
+    parts = ['<section class="level" id="dataset">', "<h2>Dataset</h2>"]
+    parts.append(f'<div class="interp">{_PAPER_INTERPRETATION["dataset"]}</div>')
+    parts.append(f"<p>{escape(_dataset_source_note(inventory).strip())}</p>")
+
+    if not inventory.composition.empty:
+        _, per_model = _dataset_block_labels(inventory.composition)
+        rows: list[dict[str, Any]] = []
+        for _, row in inventory.composition.iterrows():
+            entry = {
+                **({"Model": row["label"]} if per_model else {}),
+                "Dataset": row["dataset"],
+                "Conversations": int(row["n_conversations"]),
+                "Evaluated turns": int(row["n_turns"]),
+                "Turns/conv": _format_token_stat(row["turns_mean"], row["turns_sd"]),
+                "Turn range": _format_turn_range(row["turns_min"], row["turns_max"]),
+                "Query tokens": _format_token_stat(
+                    row["query_tokens_mean"],
+                    row["query_tokens_sd"],
+                    row["query_tokens_median"],
+                ),
+                "Reference response tokens": _format_token_stat(
+                    row["reference_tokens_mean"],
+                    row["reference_tokens_sd"],
+                    row["reference_tokens_median"],
+                ),
+                "Context docs/conv": _format_token_stat(
+                    row["context_docs_mean"], row["context_docs_sd"]
+                ),
+            }
+            if show_context:
+                entry["Context tokens/conv"] = _format_token_stat(
+                    row["context_tokens_mean"],
+                    row["context_tokens_sd"],
+                    row["context_tokens_median"],
+                )
+            rows.append(entry)
+        parts.append('<h3 class="subhead">Composition by source dataset</h3>')
+        parts.append('<div class="table-scroll">')
+        parts.append(_df_to_html(pd.DataFrame(rows)))
+        parts.append("</div>")
+
+    if not inventory.length_by_dataset.empty:
+        lengths = inventory.length_by_dataset
+        datasets = [
+            name for name in dict.fromkeys(lengths["dataset"].tolist()) if name != "All"
+        ]
+        lookup = {
+            (str(r["label"]), int(r["num_turns"]), str(r["dataset"])): int(r["n"])
+            for _, r in lengths.iterrows()
+        }
+        labels, per_model = _dataset_block_labels(lengths)
+        rows = []
+        for label in labels:
+            block = lengths[lengths["label"] == label]
+            for length in sorted({int(v) for v in block["num_turns"].tolist()}):
+                entry = {
+                    **({"Model": label} if per_model else {}),
+                    "Turns": length,
+                }
+                for name in [*datasets, "All"]:
+                    entry[name] = lookup.get((label, length, name), 0)
+                rows.append(entry)
+        parts.append('<h3 class="subhead">Conversation length × dataset</h3>')
+        parts.append(
+            f'<div class="interp">{_PAPER_INTERPRETATION["dataset_length"]}</div>'
+        )
+        parts.append('<div class="table-scroll">')
+        parts.append(_df_to_html(pd.DataFrame(rows)))
+        parts.append("</div>")
+
+    if not inventory.turn_token_budget.empty:
+        rows = []
+        for _, row in inventory.turn_token_budget.iterrows():
+            entry = {
+                "Model": row["label"],
+                "Turn": int(row["turn_index"]),
+                "n": int(row["n_conversations"]),
+                "Query": _format_token_stat(
+                    row["query_tokens_mean"], row["query_tokens_sd"]
+                ),
+            }
+            if show_context:
+                entry["Context"] = _format_token_stat(
+                    row["context_tokens_mean"], row["context_tokens_sd"]
+                )
+            entry["History"] = _format_token_stat(
+                row["history_tokens_mean"], row["history_tokens_sd"]
+            )
+            entry["Response"] = _format_token_stat(
+                row["response_tokens_mean"], row["response_tokens_sd"]
+            )
+            if show_context:
+                entry["Prompt total"] = _format_token_stat(
+                    row["prompt_tokens_mean"], row["prompt_tokens_sd"]
+                )
+            rows.append(entry)
+        parts.append('<h3 class="subhead">Prompt tokens by turn index</h3>')
+        parts.append(
+            f'<div class="interp">{_PAPER_INTERPRETATION["dataset_turn_budget"]}</div>'
+        )
+        parts.append('<div class="table-scroll">')
+        parts.append(_df_to_html(pd.DataFrame(rows)))
+        parts.append("</div>")
+
+    if not inventory.method_tokens.empty:
+        rows = []
+        for _, row in inventory.method_tokens.iterrows():
+            entry = {
+                "Model": row["label"],
+                "Prompt": method_label(str(row["method"])),
+                "Conversations": int(row["n_conversations"]),
+                "System prompt tokens": _format_token_stat(
+                    row["system_prompt_tokens_mean"], row["system_prompt_tokens_sd"]
+                ),
+                "Response tokens/turn": _format_token_stat(
+                    row["response_tokens_mean"],
+                    row["response_tokens_sd"],
+                    row["response_tokens_median"],
+                ),
+            }
+            if show_context:
+                entry["Total tokens/conv"] = _format_token_stat(
+                    row["total_tokens_mean"], row["total_tokens_sd"]
+                )
+            rows.append(entry)
+        parts.append('<h3 class="subhead">Tokens by system prompt</h3>')
+        parts.append(
+            f'<div class="interp">{_PAPER_INTERPRETATION["dataset_method_tokens"]}</div>'
+        )
+        parts.append('<div class="table-scroll">')
+        parts.append(_df_to_html(pd.DataFrame(rows)))
+        parts.append("</div>")
+
+    parts.append("</section>")
+    return "\n".join(parts)
 
 
 def render_paper_html(report: PaperReport) -> str:
@@ -4121,6 +5236,10 @@ def render_paper_html(report: PaperReport) -> str:
         r"$Mem_{G/T}$ Mem0g.</p>"
     )
     parts.append("</section>")
+
+    dataset_html = render_dataset_inventory_html(report.dataset_inventory)
+    if dataset_html:
+        parts.append(dataset_html)
 
     inventory = report.cohort_inventory
     if not inventory.counts.empty:
