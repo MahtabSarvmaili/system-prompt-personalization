@@ -14,6 +14,7 @@ import statistics
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from collections.abc import Iterable
 from typing import Any
 
@@ -543,6 +544,24 @@ def filter_cohorts_to_paper_datasets(
                 model,
                 ", ".join(datasets),
             )
+        if kept:
+            filtered[model] = kept
+    return filtered
+
+
+def excluded_paper_datasets(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    datasets: tuple[str, ...] = PAPER_DATASETS,
+) -> dict[str, list[ConversationRecord]]:
+    """Conversations whose source dataset is *not* in *datasets*.
+
+    The complement of :func:`filter_cohorts_to_paper_datasets`. Used to build the
+    MASH-QA appendix from conversations the main paper report excludes.
+    """
+    excluded = frozenset(datasets)
+    filtered: dict[str, list[ConversationRecord]] = {}
+    for model, cohort in model_cohorts.items():
+        kept = [rec for rec in cohort if rec.dataset not in excluded]
         if kept:
             filtered[model] = kept
     return filtered
@@ -1647,6 +1666,84 @@ def compute_dimension_mean_table(
     return pd.DataFrame(rows)
 
 
+@dataclass
+class MashqaAppendix:
+    """Descriptive + RQ1/RQ2 score tables for the conversations excluded from the
+    main paper report (MASH-QA, given ``PAPER_DATASETS``).
+
+    Unlike :class:`DatasetInventory` / :class:`PaperModelResult`, scores here are
+    not split by conversation length: MASH-QA is almost entirely 4-turn, so a
+    length split would leave most cells empty. Kept separate so the main-text
+    report can omit MASH-QA silently while the rationale (and numbers) remain
+    available in an appendix.
+    """
+
+    dataset_inventory: "DatasetInventory" = field(default_factory=lambda: DatasetInventory())
+    rq1_dimension_stats: dict[str, pd.DataFrame] = field(default_factory=dict)
+    rq2_dimension_stats: dict[str, pd.DataFrame] = field(default_factory=dict)
+    rq1_vs_static: dict[str, pd.DataFrame] = field(default_factory=dict)
+    rq2_vs_static: dict[str, pd.DataFrame] = field(default_factory=dict)
+    model_labels: dict[str, str] = field(default_factory=dict)
+    n_conversations: dict[str, int] = field(default_factory=dict)
+    baseline: str = "static"
+
+    @property
+    def is_empty(self) -> bool:
+        return self.dataset_inventory.is_empty and not self.rq1_dimension_stats
+
+
+def build_mashqa_appendix(
+    model_cohorts: dict[str, list[ConversationRecord]],
+    *,
+    baseline: str = "static",
+    alpha: float = 0.05,
+    source_path: Path | None = None,
+) -> MashqaAppendix:
+    """Build the appendix from whatever *model_cohorts* excludes from ``PAPER_DATASETS``.
+
+    *model_cohorts* should be the full, unfiltered cohort dict (before
+    :func:`filter_cohorts_to_paper_datasets` is applied), so the excluded
+    conversations (MASH-QA) can still be found.
+    """
+    excluded = excluded_paper_datasets(model_cohorts)
+    if not excluded:
+        return MashqaAppendix(baseline=baseline)
+
+    dataset_inventory = build_dataset_inventory(
+        excluded, baseline=baseline, source_path=source_path,
+    )
+
+    rq1_dimension_stats: dict[str, pd.DataFrame] = {}
+    rq2_dimension_stats: dict[str, pd.DataFrame] = {}
+    rq1_vs_static: dict[str, pd.DataFrame] = {}
+    rq2_vs_static: dict[str, pd.DataFrame] = {}
+    model_labels: dict[str, str] = {}
+    n_conversations: dict[str, int] = {}
+    for model, cohort in excluded.items():
+        model_labels[model] = short_model_label(model)
+        n_conversations[model] = len(unique_conversations(cohort))
+        methods = paper_candidate_methods({m for rec in cohort for m in rec.methods})
+        rq1_dimension_stats[model] = compute_dimension_mean_table(cohort, methods, RQ1_DIMENSIONS)
+        rq2_dimension_stats[model] = compute_dimension_mean_table(cohort, methods, RQ2_ALL_DIMENSIONS)
+        rq1_vs_static[model] = compute_vs_baseline_table(
+            cohort, methods, RQ1_DIMENSIONS, baseline=baseline, alpha=alpha
+        )
+        rq2_vs_static[model] = compute_vs_baseline_table(
+            cohort, methods, RQ2_ALL_DIMENSIONS, baseline=baseline, alpha=alpha
+        )
+
+    return MashqaAppendix(
+        dataset_inventory=dataset_inventory,
+        rq1_dimension_stats=rq1_dimension_stats,
+        rq2_dimension_stats=rq2_dimension_stats,
+        rq1_vs_static=rq1_vs_static,
+        rq2_vs_static=rq2_vs_static,
+        model_labels=model_labels,
+        n_conversations=n_conversations,
+        baseline=baseline,
+    )
+
+
 def _turn_scalar(
     rec: ConversationRecord,
     turn_id: str,
@@ -2617,6 +2714,7 @@ class PaperReport:
     skipped_turns_unbalanced: list[str] = field(default_factory=list)
     cohort_inventory: CohortInventory = field(default_factory=CohortInventory)
     dataset_inventory: DatasetInventory = field(default_factory=DatasetInventory)
+    mashqa_appendix: MashqaAppendix = field(default_factory=MashqaAppendix)
 
 
 def _process_model(
@@ -2761,6 +2859,9 @@ def build_paper_report(
     """Compute paper tables/figures for one or more generation-model cohorts."""
     if not model_cohorts:
         raise ValueError("No generation-model cohorts available for the paper report.")
+    mashqa_appendix = build_mashqa_appendix(
+        model_cohorts, baseline=baseline, alpha=alpha, source_path=dataset_source,
+    )
     model_cohorts = filter_cohorts_to_paper_datasets(model_cohorts)
     if not model_cohorts:
         raise ValueError(
@@ -3078,6 +3179,7 @@ def build_paper_report(
         skipped_turns_unbalanced=skipped_unbalanced,
         cohort_inventory=cohort_inventory,
         dataset_inventory=dataset_inventory,
+        mashqa_appendix=mashqa_appendix,
     )
 
 
@@ -3737,6 +3839,7 @@ def save_paper_tables(report: PaperReport, tables_root: Path) -> None:
     _save_table(report.selection.justification, out_dir, "spotlight_selection")
     _save_dataset_inventory(report.dataset_inventory, out_dir)
     _save_cohort_inventory(report.cohort_inventory, out_dir)
+    _save_mashqa_appendix(report.mashqa_appendix, out_dir)
     spotlight = [m for m in report.selection.spotlight if m]
     all_method_tex: list[str] = []
     appendix_dim_tex: list[str] = []
@@ -4360,7 +4463,12 @@ def _dataset_source_note(inventory: DatasetInventory, *, latex: bool = False) ->
     return note
 
 
-def render_dataset_composition_latex(inventory: DatasetInventory) -> str:
+def render_dataset_composition_latex(
+    inventory: DatasetInventory,
+    *,
+    table_prefix: str = "dataset",
+    caption_prefix: str = "",
+) -> str:
     """Main-text dataset composition table: one row block per generation model."""
     composition = inventory.composition
     if composition.empty:
@@ -4379,7 +4487,8 @@ def render_dataset_composition_latex(inventory: DatasetInventory) -> str:
         headers.append("Ctx.\\ tok.")
     colspec = "l" + "c" * (len(headers) - 1)
     caption = (
-        "Composition of the evaluated conversations. Turn counts are evaluated turns, "
+        caption_prefix
+        + "Composition of the evaluated conversations. Turn counts are evaluated turns, "
         "i.e.\\ after trailing turns are trimmed to fit the context window, so they can "
         "be shorter than the source conversation. Query and reference-response cells "
         "are per turn; context cells are per conversation, because the retrieved "
@@ -4396,7 +4505,7 @@ def render_dataset_composition_latex(inventory: DatasetInventory) -> str:
         r"\small",
         r"\setlength{\tabcolsep}{4pt}",
         r"\caption{" + caption + "}",
-        r"\label{tab:dataset-composition}",
+        r"\label{tab:" + table_prefix + "-composition}",
         r"\resizebox{\linewidth}{!}{%",
         r"\begin{tabular}{" + colspec + "}",
         r"\toprule",
@@ -4452,13 +4561,19 @@ def render_dataset_composition_latex(inventory: DatasetInventory) -> str:
     return "\n".join(lines)
 
 
-def render_dataset_length_latex(inventory: DatasetInventory) -> str:
+def render_dataset_length_latex(
+    inventory: DatasetInventory,
+    *,
+    table_prefix: str = "dataset",
+    caption_prefix: str = "",
+) -> str:
     """Evaluated conversations by exact turn count."""
     lengths = inventory.length_by_dataset
     if lengths.empty:
         return ""
     caption = (
-        "Evaluated conversations by exact turn count. Length is the number of "
+        caption_prefix
+        + "Evaluated conversations by exact turn count. Length is the number of "
         "evaluated turns after context-window trimming; trailing turns dropped to "
         "fit the window are not counted."
         + _dataset_models_note(lengths)
@@ -4470,7 +4585,7 @@ def render_dataset_length_latex(inventory: DatasetInventory) -> str:
         r"\centering",
         r"\small",
         r"\caption{" + caption + "}",
-        r"\label{tab:dataset-lengths}",
+        r"\label{tab:" + table_prefix + "-lengths}",
         r"\begin{tabular}{lc}",
         r"\toprule",
         " & ".join(headers) + r" \\",
@@ -4504,13 +4619,19 @@ def render_dataset_length_latex(inventory: DatasetInventory) -> str:
     return "\n".join(lines)
 
 
-def render_dataset_personas_latex(inventory: DatasetInventory) -> str:
+def render_dataset_personas_latex(
+    inventory: DatasetInventory,
+    *,
+    table_prefix: str = "dataset",
+    caption_prefix: str = "",
+) -> str:
     """Assigned JSONL persona roles by exact evaluated-turn count."""
     personas = inventory.personas_by_length
     if personas.empty:
         return ""
     caption = (
-        "Assigned user roles in the evaluated conversations, by exact evaluated-turn "
+        caption_prefix
+        + "Assigned user roles in the evaluated conversations, by exact evaluated-turn "
         "count. Each conversation contributes one role from the source conversation "
         "file. Trailing turns dropped to fit the context window are not counted."
         + _dataset_models_note(personas)
@@ -4539,7 +4660,7 @@ def render_dataset_personas_latex(inventory: DatasetInventory) -> str:
         r"\small",
         r"\setlength{\tabcolsep}{4pt}",
         r"\caption{" + caption + "}",
-        r"\label{tab:dataset-personas}",
+        r"\label{tab:" + table_prefix + "-personas}",
         r"\begin{tabular}{l" + "c" * (n_cols - 1) + "}",
         r"\toprule",
         " & ".join(headers) + r" \\",
@@ -4576,6 +4697,68 @@ def render_dataset_personas_latex(inventory: DatasetInventory) -> str:
         "",
     ])
     return "\n".join(lines)
+
+
+_MASHQA_APPENDIX_CAPTION_PREFIX = (
+    "MASH-QA conversations, excluded from the main results because the corpus is "
+    "almost entirely 4-turn and its assigned personas skew toward patients and "
+    "caregivers rather than the full role set evaluated on BioASQ. "
+)
+
+
+def _render_mashqa_rq_table_latex(appendix: MashqaAppendix, model: str, *, rq: str) -> str:
+    """One RQ1/RQ2 inventory table for *model*, cumulative across all MASH-QA lengths."""
+    stats_map = appendix.rq1_dimension_stats if rq == "rq1" else appendix.rq2_dimension_stats
+    vs_static_map = appendix.rq1_vs_static if rq == "rq1" else appendix.rq2_vs_static
+    dimensions = RQ1_DIMENSIONS if rq == "rq1" else RQ2_ALL_DIMENSIONS
+    stats = stats_map.get(model)
+    if stats is None or stats.empty:
+        return ""
+    methods = paper_candidate_methods(set(stats["method"].tolist()))
+    inventory = _inventory_table(
+        vs_static_map.get(model, pd.DataFrame()), stats, methods=methods, dimensions=dimensions,
+    )
+    if inventory.empty:
+        return ""
+    label = appendix.model_labels.get(model, model)
+    slug = paper_model_slug(label).lower()
+    return render_inventory_latex(
+        SimpleNamespace(label=f"{label} (MASH-QA)"),
+        inventory,
+        rq=rq,
+        dimensions=dimensions,
+        methods=methods,
+        label=f"tab:mashqa-{rq}-inventory-{slug}",
+        num_turns=None,
+    )
+
+
+def render_mashqa_appendix_latex(appendix: MashqaAppendix) -> str:
+    """Composition/length/persona plus cumulative RQ1/RQ2 tables for MASH-QA.
+
+    Not split by turn count: unlike the main-text BioASQ tables, this is meant to
+    justify the exclusion of MASH-QA (Table refs in the caption text), not to
+    support a length-spotlight comparison.
+    """
+    if appendix.is_empty:
+        return ""
+    inv = appendix.dataset_inventory
+    parts = [
+        render_dataset_composition_latex(
+            inv, table_prefix="mashqa", caption_prefix=_MASHQA_APPENDIX_CAPTION_PREFIX,
+        ),
+        render_dataset_length_latex(
+            inv, table_prefix="mashqa", caption_prefix=_MASHQA_APPENDIX_CAPTION_PREFIX,
+        ),
+        render_dataset_personas_latex(
+            inv, table_prefix="mashqa", caption_prefix=_MASHQA_APPENDIX_CAPTION_PREFIX,
+        ),
+    ]
+    for model in appendix.rq1_dimension_stats:
+        parts.append(_render_mashqa_rq_table_latex(appendix, model, rq="rq1"))
+    for model in appendix.rq2_dimension_stats:
+        parts.append(_render_mashqa_rq_table_latex(appendix, model, rq="rq2"))
+    return "\n".join(part.rstrip() for part in parts if part)
 
 
 def render_turn_token_budget_latex(inventory: DatasetInventory) -> str:
@@ -4756,6 +4939,26 @@ def _save_dataset_inventory(inventory: DatasetInventory, out_dir: Path) -> None:
     body = "\n".join(part.rstrip() for part in parts if part)
     if body:
         _write_tex(out_dir / "dataset_inventory.tex", body + "\n")
+
+
+def _save_mashqa_appendix(appendix: MashqaAppendix, out_dir: Path) -> None:
+    if appendix.is_empty:
+        return
+    inv = appendix.dataset_inventory
+    if not inv.composition.empty:
+        _save_table(inv.composition, out_dir, "mashqa_composition")
+    if not inv.length_by_dataset.empty:
+        _save_table(inv.length_by_dataset, out_dir, "mashqa_lengths")
+    if not inv.personas_by_length.empty:
+        _save_table(inv.personas_by_length, out_dir, "mashqa_personas")
+    for rq, stats_map in (("rq1", appendix.rq1_dimension_stats), ("rq2", appendix.rq2_dimension_stats)):
+        for model, stats in stats_map.items():
+            if not stats.empty:
+                slug = paper_model_slug(appendix.model_labels.get(model, model)).lower()
+                _save_table(stats, out_dir, f"mashqa_{rq}_dimension_stats_{slug}")
+    body = render_mashqa_appendix_latex(appendix)
+    if body:
+        _write_tex(out_dir / "mashqa_inventory.tex", body + "\n")
 
 
 def _save_cohort_inventory(inventory: CohortInventory, out_dir: Path) -> None:
