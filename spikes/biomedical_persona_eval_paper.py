@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
@@ -2139,18 +2140,26 @@ def fig_grouped_dimension_bars(
     ylim: tuple[float, float] | None = None,
     save_path: Path | None = None,
     rq: str | None = None,
+    include_legend: bool = True,
 ) -> str:
-    """Grouped bars of per-dimension means for one generation model."""
+    """Grouped bars of per-dimension means for one generation model.
+
+    RQ1 / RQ2 paper figures pass ``include_legend=False`` and emit a standalone
+    legend via :func:`fig_method_legend` so a row of model panels can share one.
+    """
     if stats_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
 
     fig, ax = plt.subplots(figsize=(6.4, 4.2))
-    _plot_grouped_score_bars(ax, stats_df, methods, dimensions, rq=rq)
+    _plot_grouped_score_bars(
+        ax, stats_df, methods, dimensions, legend_labels=include_legend, rq=rq
+    )
     ax.set_ylabel(ylabel)
     ax.set_title(title, fontsize=12)
     ax.set_ylim(*(ylim if ylim is not None else (0.0, 1.0)))
     _style_ax(ax)
-    _add_method_legend(fig, ax, len(methods))
+    if include_legend:
+        _add_method_legend(fig, ax, len(methods))
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
 
@@ -2166,10 +2175,12 @@ def fig_grouped_dimension_bars_by_length(
     save_path: Path | None = None,
     rq: str | None = None,
 ) -> str:
-    """Side-by-side length panels of grouped spotlight scores, shared legend.
+    """Side-by-side length panels of grouped spotlight scores.
 
-    *panels* is an ordered list of ``(subplot_title, stats_df)``. Missing lengths
-    should already be omitted so the row reflows.
+    Carries no legend: use :func:`fig_method_legend` so a row of these figures
+    can share a single legend on the page. *panels* is an ordered list of
+    ``(subplot_title, stats_df)``. Missing lengths should already be omitted so
+    the row reflows.
     """
     if not panels or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
@@ -2192,7 +2203,7 @@ def fig_grouped_dimension_bars_by_length(
     for col, (panel_title, stats_df) in enumerate(panels):
         ax = axes_flat[col]
         _plot_grouped_score_bars(
-            ax, stats_df, methods, dimensions, legend_labels=(col == 0), rq=rq
+            ax, stats_df, methods, dimensions, legend_labels=False, rq=rq
         )
         ax.set_title(panel_title, fontsize=10)
         ax.set_ylim(*y_limits)
@@ -2204,8 +2215,7 @@ def fig_grouped_dimension_bars_by_length(
         _style_ax(ax)
 
     fig.suptitle(title, fontsize=11)
-    _add_method_legend(fig, axes_flat[0], len(methods), fontsize=10)
-    fig.tight_layout(rect=(0.0, 0.10, 1.0, 0.90))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
@@ -2218,7 +2228,11 @@ def fig_grouped_delta_bars(
     save_path: Path | None = None,
     rq: str | None = None,
 ) -> str:
-    """Grouped bars of paired Δ vs. static for one generation model."""
+    """Grouped bars of paired Δ vs. static for one generation model.
+
+    Carries no legend: use :func:`fig_method_legend` so a row of these figures
+    can share a single legend on the page.
+    """
     if delta_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No deltas available")
 
@@ -2247,7 +2261,6 @@ def fig_grouped_delta_bars(
             means,
             width,
             yerr=sems,
-            label=paper_method_label(method),
             color=paper_method_color(method, rq),
             edgecolor="black",
             linewidth=0.4,
@@ -2269,7 +2282,6 @@ def fig_grouped_delta_bars(
     ax.set_ylabel("Paired mean Δ vs. Static")
     ax.set_title(title, fontsize=12)
     _style_ax(ax)
-    _add_method_legend(fig, ax, len(methods))
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
 
@@ -2623,29 +2635,43 @@ def fig_method_legend(
     methods: list[str],
     *,
     rq: str | None = None,
+    kind: str = "line",
     save_path: Path | None = None,
 ) -> str:
-    """Legend-only image matching the turn-index line styling.
+    """Legend-only image matching turn-index line or grouped-bar styling.
 
     Emitted separately from the plots so several figures placed side by side on a
     page can share one legend. Entries are spread across the text width in a single
     row; ``bbox_inches="tight"`` then trims the surrounding blank height.
+    ``kind="line"`` matches RQ3 errorbar series; ``kind="bar"`` matches RQ1 / RQ2
+    grouped bars (black edge, RQ palette fill).
     """
     if not methods:
         return _empty_figure("Method legend", "No methods available")
     fig = plt.figure(figsize=(_RQ3_LEGEND_WIDTH_IN, 0.35))
-    handles = [
-        plt.Line2D(
-            [],
-            [],
-            color=paper_method_color(method, rq),
-            marker="o",
-            markersize=3.5,
-            linewidth=1.6 if method == "static" else 1.3,
-            label=paper_method_label(method),
-        )
-        for method in methods
-    ]
+    if kind == "bar":
+        handles = [
+            Patch(
+                facecolor=paper_method_color(method, rq),
+                edgecolor="black",
+                linewidth=0.4,
+                label=paper_method_label(method),
+            )
+            for method in methods
+        ]
+    else:
+        handles = [
+            plt.Line2D(
+                [],
+                [],
+                color=paper_method_color(method, rq),
+                marker="o",
+                markersize=3.5,
+                linewidth=1.6 if method == "static" else 1.3,
+                label=paper_method_label(method),
+            )
+            for method in methods
+        ]
     fig.legend(
         handles,
         [h.get_label() for h in handles],
@@ -3000,16 +3026,35 @@ def build_paper_report(
     if gen_tmpl_methods:
         figures["generated_template"] = {}
 
-    # The RQ3 turn-index plots carry no legend of their own. Two are needed because
-    # the score panels include Static while the Δ panels use it as the reference and
-    # never draw it; neither depends on the generation model, so they are built once.
+    # Bar and turn-index plots carry no legend of their own. Score legends include
+    # Static; Δ legends omit it because Static is the reference. Palettes differ by
+    # RQ, so each research question gets its own image(s). None depend on the
+    # generation model, so they are built once.
     if spotlight:
+        figures["rq1_legend_scores"] = {
+            SHARED_FIGURE_KEY: fig_method_legend(
+                spotlight, rq="rq1", kind="bar",
+                save_path=_save_shared("rq1_legend_scores"),
+            )
+        }
+        figures["rq2_legend_scores"] = {
+            SHARED_FIGURE_KEY: fig_method_legend(
+                spotlight, rq="rq2", kind="bar",
+                save_path=_save_shared("rq2_legend_scores"),
+            )
+        }
         figures["rq3_legend_scores"] = {
             SHARED_FIGURE_KEY: fig_method_legend(
                 spotlight, rq="rq3", save_path=_save_shared("rq3_legend_scores")
             )
         }
     if personalized_spot:
+        figures["rq1_legend_delta"] = {
+            SHARED_FIGURE_KEY: fig_method_legend(
+                personalized_spot, rq="rq1", kind="bar",
+                save_path=_save_shared("rq1_legend_delta"),
+            )
+        }
         figures["rq3_legend_delta"] = {
             SHARED_FIGURE_KEY: fig_method_legend(
                 personalized_spot, rq="rq3", save_path=_save_shared("rq3_legend_delta")
@@ -3025,6 +3070,7 @@ def build_paper_report(
             ylim=rq1_ylim,
             save_path=_save("rq1_scores_by_dimension", result.model),
             rq="rq1",
+            include_legend=False,
         )
         rq1_length_panels = _length_score_panels(
             result.rq1_dimension_stats_by_length, result.n_conversations_by_length
@@ -3080,6 +3126,7 @@ def build_paper_report(
             ylim=rq2_ylim,
             save_path=_save("rq2_scores_spotlight", result.model),
             rq="rq2",
+            include_legend=False,
         )
         rq2_length_panels = _length_score_panels(
             result.rq2_dimension_stats_by_length, result.n_conversations_by_length
@@ -5285,8 +5332,33 @@ def render_paper_html(report: PaperReport) -> str:
         if include_interp:
             parts.append(f'<div class="interp">{_PAPER_INTERPRETATION[interp_key]}</div>')
 
+    def _shared_legend(key: str, caption: str) -> None:
+        uri = (report.figures.get(key) or {}).get(SHARED_FIGURE_KEY)
+        if not uri:
+            return
+        parts.append(
+            f'<div class="figure-block"><img src="{uri}" alt="{escape(caption)}">'
+            f'<p class="interp">{escape(caption)}</p></div>'
+        )
+
     parts.append('<section class="level" id="rq1">')
     parts.append("<h2>RQ1 — Profile adherence</h2>")
+    parts.append('<h3 class="subhead">Method legends</h3>')
+    parts.append(
+        '<div class="interp">'
+        "The RQ1 figures below are exported without a legend so a row of "
+        "them can share one on the page. Static is the reference in the Δ figures and "
+        "is not drawn there, so those use the second legend."
+        "</div>"
+    )
+    _shared_legend(
+        "rq1_legend_scores",
+        "Legend for the score figures (includes Static).",
+    )
+    _shared_legend(
+        "rq1_legend_delta",
+        "Legend for the Δ vs. Static figures (Static omitted; it is the reference).",
+    )
     _figure("rq1_scores", "Spotlight scores", "rq1_scores", "RQ1 grouped bars")
     _figure(
         "rq1_scores_by_length",
@@ -5340,6 +5412,17 @@ def render_paper_html(report: PaperReport) -> str:
         "dimension_distributions",
         "Rubric dimension score distributions",
     )
+    parts.append('<h3 class="subhead">Method legends</h3>')
+    parts.append(
+        '<div class="interp">'
+        "The RQ2 spotlight score figures below are exported without a legend so a row of "
+        "them can share one on the page."
+        "</div>"
+    )
+    _shared_legend(
+        "rq2_legend_scores",
+        "Legend for the spotlight score figures (includes Static).",
+    )
     _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
     _figure(
         "rq2_scores_by_length",
@@ -5392,15 +5475,6 @@ def render_paper_html(report: PaperReport) -> str:
             f'(main {RQ3_WINDOW_TURNS}-turn window): '
             f'{escape(", ".join(report.skipped_turns))}</div>'
         )
-    def _shared_legend(key: str, caption: str) -> None:
-        uri = (report.figures.get(key) or {}).get(SHARED_FIGURE_KEY)
-        if not uri:
-            return
-        parts.append(
-            f'<div class="figure-block"><img src="{uri}" alt="{escape(caption)}">'
-            f'<p class="interp">{escape(caption)}</p></div>'
-        )
-
     parts.append('<h3 class="subhead">Method legends</h3>')
     parts.append(
         '<div class="interp">'
