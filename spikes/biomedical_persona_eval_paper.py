@@ -154,8 +154,8 @@ _RQ3_TURN_WIDTH_IN = 6.4 / _RQ3_TURN_SCALE
 _RQ3_TURN_PANEL_HEIGHT_IN = 3.5 / _RQ3_TURN_SCALE
 _RQ3_TURN_PAD_IN = 0.6 / _RQ3_TURN_SCALE
 # Fixed margin added around the tight bbox on every side. Kept small since the
-# tight bbox already hugs actual content — a wide suptitle still gets the room it
-# needs; this only trims the leftover margin beyond whatever is widest.
+# tight bbox already hugs actual content — whichever element is widest (axes or
+# a long axis label) sets the extent; this only trims leftover margin beyond that.
 _RQ3_TURN_PAD_INCHES = 0.02
 # Raster density raised in step with the shrink so the PNGs keep their pixel
 # dimensions and stay sharp when LaTeX scales them back up.
@@ -2144,8 +2144,10 @@ def fig_grouped_dimension_bars(
 ) -> str:
     """Grouped bars of per-dimension means for one generation model.
 
-    RQ1 / RQ2 paper figures pass ``include_legend=False`` and emit a standalone
-    legend via :func:`fig_method_legend` so a row of model panels can share one.
+    The figure itself has no title; *title* is used only for the empty-state
+    placeholder. RQ1 / RQ2 paper figures pass ``include_legend=False`` and emit
+    a standalone legend via :func:`fig_method_legend` so a row of model panels
+    can share one.
     """
     if stats_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
@@ -2155,7 +2157,6 @@ def fig_grouped_dimension_bars(
         ax, stats_df, methods, dimensions, legend_labels=include_legend, rq=rq
     )
     ax.set_ylabel(ylabel)
-    ax.set_title(title, fontsize=12)
     ax.set_ylim(*(ylim if ylim is not None else (0.0, 1.0)))
     _style_ax(ax)
     if include_legend:
@@ -2177,10 +2178,10 @@ def fig_grouped_dimension_bars_by_length(
 ) -> str:
     """Side-by-side length panels of grouped spotlight scores.
 
-    Carries no legend: use :func:`fig_method_legend` so a row of these figures
-    can share a single legend on the page. *panels* is an ordered list of
-    ``(subplot_title, stats_df)``. Missing lengths should already be omitted so
-    the row reflows.
+    Carries no figure-level title or legend: each length panel keeps its own
+    title, and :func:`fig_method_legend` supplies a shared legend. *panels* is
+    an ordered list of ``(subplot_title, stats_df)``. Missing lengths should
+    already be omitted so the row reflows.
     """
     if not panels or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
@@ -2214,8 +2215,7 @@ def fig_grouped_dimension_bars_by_length(
             plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
         _style_ax(ax)
 
-    fig.suptitle(title, fontsize=11)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.90))
+    fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
@@ -2230,8 +2230,8 @@ def fig_grouped_delta_bars(
 ) -> str:
     """Grouped bars of paired Δ vs. static for one generation model.
 
-    Carries no legend: use :func:`fig_method_legend` so a row of these figures
-    can share a single legend on the page.
+    Carries no figure-level title or legend: use :func:`fig_method_legend` so a
+    row of these figures can share a single legend on the page.
     """
     if delta_df.empty or not methods or not dimensions:
         return _empty_figure(title, "No deltas available")
@@ -2280,7 +2280,6 @@ def fig_grouped_delta_bars(
     ax.set_xticks(x)
     ax.set_xticklabels([paper_dimension_label(d) for d in dimensions])
     ax.set_ylabel("Paired mean Δ vs. Static")
-    ax.set_title(title, fontsize=12)
     _style_ax(ax)
     fig.tight_layout()
     return _fig_to_data_uri(fig, save_path=save_path)
@@ -2332,7 +2331,6 @@ def fig_delta_heatmap(
     ax.set_xticklabels([paper_method_label(m) for m in methods], fontsize=9)
     ax.set_yticks(np.arange(len(dimensions)))
     ax.set_yticklabels([paper_dimension_label(d) for d in dimensions], fontsize=9)
-    ax.set_title(title, fontsize=12)
     for i in range(len(dimensions)):
         for j in range(len(methods)):
             value = matrix[i, j]
@@ -2385,7 +2383,6 @@ def fig_score_heatmap(
     ax.set_xticklabels([paper_method_label(m) for m in methods], fontsize=9)
     ax.set_yticks(np.arange(len(dimensions)))
     ax.set_yticklabels([paper_dimension_label(d) for d in dimensions], fontsize=9)
-    ax.set_title(title, fontsize=12)
     for i in range(len(dimensions)):
         for j in range(len(methods)):
             value = matrix[i, j]
@@ -2410,7 +2407,8 @@ def fig_faceted_dimension_boxes(
     """Faceted horizontal box plots of per-conversation dimension scores.
 
     Methods stay in canonical paper order with shorthand y-labels. Each panel
-    auto-zooms to its IQR whiskers. Dimension titles use full rubric names.
+    auto-zooms to its IQR whiskers. Dimension titles use full rubric names; the
+    figure itself has no overall title.
     """
     if not methods or not dimensions:
         return _empty_figure(title, "No dimension scores available")
@@ -2420,7 +2418,7 @@ def fig_faceted_dimension_boxes(
     fig, axes = plt.subplots(
         n_rows,
         n_cols,
-        figsize=(12.0, 1.95 * n_rows + 1.0),
+        figsize=(12.0, 1.95 * n_rows + 0.6),
         sharex=False,
     )
     axes_flat = np.asarray(axes).ravel()
@@ -2486,7 +2484,6 @@ def fig_faceted_dimension_boxes(
     for j in range(last_i + 1, len(axes_flat)):
         axes_flat[j].axis("off")
 
-    fig.suptitle(title, fontsize=12)
     fig.supxlabel(
         "Per-conversation mean score  ·  box = IQR, whiskers = 1.5×IQR, △ = mean",
         fontsize=9,
@@ -2512,8 +2509,9 @@ def fig_delta_by_turn(
 ) -> str:
     """Turn-index lines for one generation model (RQ1 / RQ2 panels by default).
 
-    Carries no legend: use :func:`fig_method_legend` to emit a standalone one, so a
-    row of these figures can share a single legend on the page.
+    Carries no figure-level title or legend. Multi-panel figures keep a title on
+    each chart; :func:`fig_method_legend` emits a standalone legend so a row of
+    these figures can share one on the page.
 
     In the balanced window every turn draws on the same conversations, so the axis
     label is trimmed to ``"Turn index (n = N)"`` and the ticks are bare turn numbers
@@ -2618,7 +2616,6 @@ def fig_delta_by_turn(
         ax.set_ylabel(ylabel)
         _style_ax(ax)
 
-    fig.suptitle(title, fontsize=12)
     axis_label = f"{xlabel} (n = {shared_n})" if shared_n is not None else xlabel
     fig.supxlabel(axis_label, fontsize=9, y=0.0)
     fig.tight_layout(pad=0.5)
@@ -5318,16 +5315,22 @@ def render_paper_html(report: PaperReport) -> str:
         alt: str,
         *,
         include_interp: bool = True,
+        image_title: str | None = None,
     ) -> None:
         by_model = report.figures.get(key) or {}
         if not by_model:
             return
         parts.append(f'<h3 class="subhead">{escape(heading)}</h3>')
         for model_label, uri in by_model.items():
-            parts.append(f'<h4 class="subhead">{escape(model_label)}</h4>')
+            caption = (
+                f"{image_title} — {model_label}"
+                if image_title
+                else f"{heading} — {model_label}"
+            )
             parts.append(
                 f'<div class="figure-block"><img src="{uri}" '
-                f'alt="{escape(alt)} — {escape(model_label)}"></div>'
+                f'alt="{escape(alt)} — {escape(model_label)}">'
+                f'<p class="interp">{escape(caption)}</p></div>'
             )
         if include_interp:
             parts.append(f'<div class="interp">{_PAPER_INTERPRETATION[interp_key]}</div>')
@@ -5359,14 +5362,27 @@ def render_paper_html(report: PaperReport) -> str:
         "rq1_legend_delta",
         "Legend for the Δ vs. Static figures (Static omitted; it is the reference).",
     )
-    _figure("rq1_scores", "Spotlight scores", "rq1_scores", "RQ1 grouped bars")
+    _figure(
+        "rq1_scores",
+        "Spotlight scores",
+        "rq1_scores",
+        "RQ1 grouped bars",
+        image_title="RQ1: Profile Adherence by Dimension",
+    )
     _figure(
         "rq1_scores_by_length",
         "Spotlight scores by conversation length",
         "rq1_scores_by_length",
         "RQ1 grouped bars by conversation length",
+        image_title="RQ1: Profile Adherence by Dimension",
     )
-    _figure("rq1_delta", "Paired Δ vs. Static", "rq1_delta", "RQ1 delta bars")
+    _figure(
+        "rq1_delta",
+        "Paired Δ vs. Static",
+        "rq1_delta",
+        "RQ1 delta bars",
+        image_title="RQ1: Paired Δ vs. Static",
+    )
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
         inventory = _inventory_table(
@@ -5404,13 +5420,26 @@ def render_paper_html(report: PaperReport) -> str:
 
     parts.append('<section class="level" id="rq2">')
     parts.append("<h2>RQ2 — Response quality</h2>")
-    _figure("rq2_heatmap", "Δ heatmap (all personalized methods)", "rq2_heatmap", "RQ1&2 delta heatmap")
-    _figure("rq2_heatmap_scores", "Score heatmap (all methods)", "rq2_heatmap_scores", "RQ1&2 score heatmap")
+    _figure(
+        "rq2_heatmap",
+        "Δ heatmap (all personalized methods)",
+        "rq2_heatmap",
+        "RQ1&2 delta heatmap",
+        image_title="RQ1&2: Δ vs. Static by Dimension",
+    )
+    _figure(
+        "rq2_heatmap_scores",
+        "Score heatmap (all methods)",
+        "rq2_heatmap_scores",
+        "RQ1&2 score heatmap",
+        image_title="RQ1&2: Scores by Dimension",
+    )
     _figure(
         "dimension_distributions",
         "Rubric dimension score distributions",
         "dimension_distributions",
         "Rubric dimension score distributions",
+        image_title="Rubric Dimension Score Distributions",
     )
     parts.append('<h3 class="subhead">Method legends</h3>')
     parts.append(
@@ -5423,12 +5452,19 @@ def render_paper_html(report: PaperReport) -> str:
         "rq2_legend_scores",
         "Legend for the spotlight score figures (includes Static).",
     )
-    _figure("rq2_scores", "Spotlight scores", "rq2_scores", "RQ2 grouped bars")
+    _figure(
+        "rq2_scores",
+        "Spotlight scores",
+        "rq2_scores",
+        "RQ2 grouped bars",
+        image_title="RQ2: Response Quality by Dimension",
+    )
     _figure(
         "rq2_scores_by_length",
         "Spotlight scores by conversation length",
         "rq2_scores_by_length",
         "RQ2 grouped bars by conversation length",
+        image_title="RQ2: Response Quality by Dimension",
     )
     for result in report.model_results:
         parts.append(f'<h3 class="subhead">Inventory — {escape(result.label)}</h3>')
@@ -5491,8 +5527,20 @@ def render_paper_html(report: PaperReport) -> str:
         "rq3_legend_delta",
         "Legend for the Δ vs. Static figures (Static omitted; it is the reference).",
     )
-    _figure("rq3_delta", "Δ vs. Static by turn", "rq3_delta", "RQ3 delta by turn")
-    _figure("rq3_scores", "Absolute scores by turn", "rq3_scores", "RQ3 scores by turn")
+    _figure(
+        "rq3_delta",
+        "Δ vs. Static by turn",
+        "rq3_delta",
+        "RQ3 delta by turn",
+        image_title="RQ3: Personalization effect (Δ vs. Static)",
+    )
+    _figure(
+        "rq3_scores",
+        "Absolute scores by turn",
+        "rq3_scores",
+        "RQ3 scores by turn",
+        image_title="RQ3: Scalar scores across turns",
+    )
     parts.append('<div class="interp">' + _PAPER_INTERPRETATION["rq3_scores_table"] + "</div>")
     spotlight = [m for m in report.selection.spotlight if m]
     html_table = render_rq3_spotlight_scores_html(report.model_results, spotlight)
@@ -5522,10 +5570,11 @@ def render_paper_html(report: PaperReport) -> str:
         if by_model:
             parts.append(f'<h3 class="subhead">RQ3 {escape(dim_label)}</h3>')
             for model_label, uri in by_model.items():
-                parts.append(f'<h4 class="subhead">{escape(model_label)}</h4>')
+                caption = f"RQ3: {dim_label} across turns — {model_label}"
                 parts.append(
                     f'<div class="figure-block"><img src="{uri}" '
-                    f'alt="RQ3 {escape(dim_label)} by turn — {escape(model_label)}"></div>'
+                    f'alt="RQ3 {escape(dim_label)} by turn — {escape(model_label)}">'
+                    f'<p class="interp">{escape(caption)}</p></div>'
                 )
         dim_html = render_rq3_spotlight_scores_html(
             report.model_results,
@@ -5577,6 +5626,7 @@ def render_paper_html(report: PaperReport) -> str:
         "rq3_unbalanced",
         "RQ3 unbalanced delta by turn",
         include_interp=False,
+        image_title="RQ3 (unbalanced): Personalization effect (Δ vs. Static)",
     )
     _figure(
         "rq3_scores_unbalanced",
@@ -5584,6 +5634,7 @@ def render_paper_html(report: PaperReport) -> str:
         "rq3_unbalanced",
         "RQ3 unbalanced scores by turn",
         include_interp=False,
+        image_title="RQ3 (unbalanced): Scalar scores across turns",
     )
     for result in report.model_results:
         parts.append(
@@ -5640,11 +5691,18 @@ def render_paper_html(report: PaperReport) -> str:
     if "generated_template" in report.figures:
         parts.append('<section class="level" id="gen-template">')
         parts.append("<h2>Generated vs. template (best family)</h2>")
+        family = report.selection.best_family
+        gen_title = (
+            f"Generated vs. Template — {family.title()} family (RQ1)"
+            if family
+            else "Generated vs. Template (RQ1)"
+        )
         _figure(
             "generated_template",
             "RQ1 dimensions",
             "gen_template",
             "Generated versus template",
+            image_title=gen_title,
         )
         parts.append("</section>")
 
