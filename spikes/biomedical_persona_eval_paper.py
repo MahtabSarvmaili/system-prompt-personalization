@@ -412,11 +412,20 @@ _PAPER_INTERPRETATION = {
     ),
     "dimension_distributions": (
         "Faceted horizontal box plots of per-conversation mean scores on each rubric "
-        "dimension (turns averaged first). All nine system prompts are shown in canonical "
-        "order (Static, then Structured, Freeform, EMG, and Mem0g, generated before "
-        "template). Box = IQR, whiskers = 1.5×IQR, triangles = mean. Each panel auto-zooms "
-        "to its own whiskers. Each generation model is a separate figure; scores are never "
-        "pooled."
+        "dimension (turns averaged first), split by exact conversation length (4, 6, or "
+        "8 evaluated turns). All nine system prompts are shown in canonical order "
+        "(Static, then Structured, Freeform, EMG, and Mem0g, generated before template). "
+        "Box = IQR, whiskers = 1.5×IQR, triangles = mean. Each panel auto-zooms to its "
+        "own whiskers. A length is omitted when it is absent. Each generation model is "
+        "a separate figure; scores are never pooled across models or lengths."
+    ),
+    "mashqa_dimension_distributions": (
+        "Faceted horizontal box plots of per-conversation mean scores on each rubric "
+        "dimension (turns averaged first), pooled across MASH-QA conversation lengths. "
+        "All nine system prompts are shown in canonical order (Static, then Structured, "
+        "Freeform, EMG, and Mem0g, generated before template). Box = IQR, whiskers = "
+        "1.5×IQR, triangles = mean. Each panel auto-zooms to its own whiskers. Each "
+        "generation model is a separate figure; scores are never pooled across models."
     ),
     "rq2_scores": (
         "Same aggregation as RQ1, restricted to the frozen spotlight. Safety is shown "
@@ -3031,7 +3040,6 @@ def build_paper_report(
         "rq1_delta": {},
         "rq2_heatmap": {},
         "rq2_heatmap_scores": {},
-        "dimension_distributions": {},
         "rq2_scores": {},
         "rq2_scores_by_length": {},
         "rq3_delta": {},
@@ -3039,6 +3047,8 @@ def build_paper_report(
         "rq3_delta_unbalanced": {},
         "rq3_scores_unbalanced": {},
     }
+    for length in PAPER_SPOTLIGHT_LENGTHS:
+        figures[f"dimension_distributions_{length}"] = {}
     for dim in RQ3_GRAPH_DIMENSIONS:
         figures[f"rq3_scores_{dim}"] = {}
     if gen_tmpl_methods:
@@ -3131,16 +3141,25 @@ def build_paper_report(
         )
         dist_methods = paper_candidate_methods(result.methods)
         dist_cohort = model_cohorts[result.model]
-        figures["dimension_distributions"][model_title] = fig_faceted_dimension_boxes(
-            {
-                dim: build_dimension_matrix(dist_cohort, dist_methods, dim)
-                for dim in PAPER_HEATMAP_DIMENSIONS
-            },
-            dist_methods,
-            PAPER_HEATMAP_DIMENSIONS,
-            f"Rubric Dimension Score Distributions — {model_title}",
-            save_path=_save("dimension_score_distributions", result.model),
-        )
+        for length, length_cohort in split_cohort_by_length(dist_cohort).items():
+            n = result.n_conversations_by_length.get(length, 0)
+            if n < 1:
+                continue
+            figures[f"dimension_distributions_{length}"][model_title] = fig_faceted_dimension_boxes(
+                {
+                    dim: build_dimension_matrix(length_cohort, dist_methods, dim)
+                    for dim in PAPER_HEATMAP_DIMENSIONS
+                },
+                dist_methods,
+                PAPER_HEATMAP_DIMENSIONS,
+                (
+                    f"Rubric Dimension Score Distributions — "
+                    f"{length_panel_title(length, n)} — {model_title}"
+                ),
+                save_path=_save(
+                    f"dimension_score_distributions_{length}turn", result.model
+                ),
+            )
         figures["rq2_scores"][model_title] = fig_grouped_dimension_bars(
             result.rq2_dimension_stats, spotlight, RQ2_ALL_DIMENSIONS,
             f"RQ2: Response Quality by Dimension — {model_title}",
@@ -5545,13 +5564,30 @@ def render_paper_html(report: PaperReport) -> str:
         "RQ1&2 score heatmap",
         image_title="RQ1&2: Scores by Dimension",
     )
-    _figure(
-        "dimension_distributions",
-        "Rubric dimension score distributions",
-        "dimension_distributions",
-        "Rubric dimension score distributions",
-        image_title="Rubric Dimension Score Distributions",
+    parts.append('<h3 class="subhead">Rubric dimension score distributions</h3>')
+    parts.append(
+        f'<div class="interp">{_PAPER_INTERPRETATION["dimension_distributions"]}</div>'
     )
+    for length in PAPER_SPOTLIGHT_LENGTHS:
+        by_model = report.figures.get(f"dimension_distributions_{length}") or {}
+        if not by_model:
+            continue
+        parts.append(f'<h4 class="subhead">{length}-turn conversations</h4>')
+        for model_label, uri in by_model.items():
+            n = 0
+            for result in report.model_results:
+                if result.label == model_label:
+                    n = result.n_conversations_by_length.get(length, 0)
+                    break
+            caption = (
+                f"Rubric Dimension Score Distributions — "
+                f"{length_panel_title(length, n)} — {model_label}"
+            )
+            parts.append(
+                f'<div class="figure-block"><img src="{uri}" '
+                f'alt="{escape(caption)}">'
+                f'<p class="interp">{escape(caption)}</p></div>'
+            )
     parts.append('<h3 class="subhead">Method legends</h3>')
     parts.append(
         '<div class="interp">'
@@ -5843,7 +5879,7 @@ def render_paper_html(report: PaperReport) -> str:
         _figure(
             "mashqa_dimension_distributions",
             "Rubric dimension score distributions",
-            "dimension_distributions",
+            "mashqa_dimension_distributions",
             "MASH-QA rubric dimension score distributions",
             image_title="MASH-QA Rubric Dimension Score Distributions",
         )
