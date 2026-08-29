@@ -140,10 +140,15 @@ RQ3_GRAPH_DIMENSIONS: tuple[str, ...] = (
     "context_grounding",
 )
 # Designed for a full-width paper row: ~2.2 in per panel so 9–11 pt type stays
-# legible when the combined figure is included at ~7 in wide.
+# legible when the combined figure is included at ~7 in wide. When two model
+# figures sit side by side, only the first keeps a y-axis title; later figures
+# drop that left pad so the length panels stay the same width.
 _LENGTH_PANEL_WIDTH_IN = 2.2
 _LENGTH_PANEL_HEIGHT_IN = 2.55
 _LENGTH_YLABEL_IN = 0.55
+_LENGTH_TITLE_FONTSIZE = 11
+_LENGTH_LABEL_FONTSIZE = 11
+_LENGTH_TICK_FONTSIZE = 10
 
 # RQ3 turn-index canvas, shrunk from the original 6.4 x (3.5n + 0.6) inches while
 # type sizes stay put, so the unchanged 8–12 pt labels print larger once the figure
@@ -2185,6 +2190,7 @@ def fig_grouped_dimension_bars_by_length(
     ylim: tuple[float, float] | None = None,
     save_path: Path | None = None,
     rq: str | None = None,
+    include_ylabel: bool = True,
 ) -> str:
     """Side-by-side length panels of grouped spotlight scores.
 
@@ -2192,16 +2198,20 @@ def fig_grouped_dimension_bars_by_length(
     title, and :func:`fig_method_legend` supplies a shared legend. *panels* is
     an ordered list of ``(subplot_title, stats_df)``. Missing lengths should
     already be omitted so the row reflows.
+
+    Pass ``include_ylabel=False`` on every figure after the first so a
+    side-by-side model pair shares one y-axis title.
     """
     if not panels or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
 
     n_panels = len(panels)
+    left_pad = _LENGTH_YLABEL_IN if include_ylabel else 0.0
     fig, axes = plt.subplots(
         1,
         n_panels,
         figsize=(
-            _LENGTH_YLABEL_IN + _LENGTH_PANEL_WIDTH_IN * n_panels,
+            left_pad + _LENGTH_PANEL_WIDTH_IN * n_panels,
             _LENGTH_PANEL_HEIGHT_IN,
         ),
         sharey=True,
@@ -2216,11 +2226,11 @@ def fig_grouped_dimension_bars_by_length(
         _plot_grouped_score_bars(
             ax, stats_df, methods, dimensions, legend_labels=False, rq=rq
         )
-        ax.set_title(panel_title, fontsize=10)
+        ax.set_title(panel_title, fontsize=_LENGTH_TITLE_FONTSIZE)
         ax.set_ylim(*y_limits)
-        ax.tick_params(axis="both", labelsize=9)
-        if col == 0:
-            ax.set_ylabel(ylabel, fontsize=10)
+        ax.tick_params(axis="both", labelsize=_LENGTH_TICK_FONTSIZE)
+        if include_ylabel and col == 0:
+            ax.set_ylabel(ylabel, fontsize=_LENGTH_LABEL_FONTSIZE)
         if rotate_xticks:
             plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
         _style_ax(ax)
@@ -3069,6 +3079,8 @@ def build_paper_report(
             )
         }
 
+    rq1_length_ylabel_drawn = False
+    rq2_length_ylabel_drawn = False
     for result in model_results:
         model_title = result.label
         figures["rq1_scores"][model_title] = fig_grouped_dimension_bars(
@@ -3091,7 +3103,9 @@ def build_paper_report(
                 ylim=rq1_length_ylim,
                 save_path=_save("rq1_scores_by_length", result.model),
                 rq="rq1",
+                include_ylabel=not rq1_length_ylabel_drawn,
             )
+            rq1_length_ylabel_drawn = True
         figures["rq1_delta"][model_title] = fig_grouped_delta_bars(
             result.rq1_vs_static, personalized_spot, RQ1_DIMENSIONS,
             f"RQ1: Paired Δ vs. Static — {model_title}",
@@ -3147,7 +3161,9 @@ def build_paper_report(
                 ylim=rq2_length_ylim,
                 save_path=_save("rq2_scores_by_length", result.model),
                 rq="rq2",
+                include_ylabel=not rq2_length_ylabel_drawn,
             )
+            rq2_length_ylabel_drawn = True
         if not result.rq1_delta_by_turn.empty or not result.rq2_delta_by_turn.empty:
             figures["rq3_delta"][model_title] = fig_delta_by_turn(
                 {"rq1": result.rq1_delta_by_turn, "rq2": result.rq2_delta_by_turn},
