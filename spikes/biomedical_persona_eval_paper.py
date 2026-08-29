@@ -479,6 +479,15 @@ _PAPER_INTERPRETATION = {
         "absolute RQ1 Δ vs. Static, plus the Static baseline. Same three RQ1 dimensions "
         "as the main adherence figure."
     ),
+    "mashqa": (
+        "MASH-QA conversations are excluded from the main results because the corpus is "
+        "almost entirely 4-turn and its assigned personas skew toward patients and "
+        "caregivers rather than the full role set evaluated on BioASQ. The diagrams "
+        "below use the same construction as the RQ2 heatmaps and rubric-distribution "
+        "figures, restricted to this excluded cohort. Colormap limits are shared across "
+        "generation models within MASH-QA (not with BioASQ). Scores are never pooled "
+        "across models."
+    ),
     "cohort": (
         "Unique conversations per generation model (same conversation_id is counted once). "
         "Length-split panels use every conversation of that exact evaluated-turn count. "
@@ -1676,7 +1685,8 @@ class MashqaAppendix:
     not split by conversation length: MASH-QA is almost entirely 4-turn, so a
     length split would leave most cells empty. Kept separate so the main-text
     report can omit MASH-QA silently while the rationale (and numbers) remain
-    available in an appendix.
+    available in an appendix. Heatmaps and score-distribution figures for this
+    cohort are stored on :class:`PaperReport` under the ``mashqa_*`` figure keys.
     """
 
     dataset_inventory: "DatasetInventory" = field(default_factory=lambda: DatasetInventory())
@@ -2882,6 +2892,7 @@ def build_paper_report(
     """Compute paper tables/figures for one or more generation-model cohorts."""
     if not model_cohorts:
         raise ValueError("No generation-model cohorts available for the paper report.")
+    mashqa_cohorts = excluded_paper_datasets(model_cohorts)
     mashqa_appendix = build_mashqa_appendix(
         model_cohorts, baseline=baseline, alpha=alpha, source_path=dataset_source,
     )
@@ -3209,6 +3220,90 @@ def build_paper_report(
                 ylabel="Mean score (conversation-level)",
                 ylim=gen_tmpl_ylim,
                 save_path=_save("generated_vs_template", result.model),
+            )
+
+    if mashqa_cohorts and not mashqa_appendix.is_empty:
+        figures["mashqa_heatmap"] = {}
+        figures["mashqa_heatmap_scores"] = {}
+        figures["mashqa_dimension_distributions"] = {}
+        mashqa_personalized = order_methods({
+            method
+            for cohort in mashqa_cohorts.values()
+            for rec in cohort
+            for method in personalized_methods(rec.methods)
+        })
+        mashqa_heatmap_methods = order_methods(
+            {baseline, *mashqa_personalized} if baseline else mashqa_personalized
+        )
+        mashqa_delta_frames = [
+            pd.concat(
+                [
+                    mashqa_appendix.rq1_vs_static.get(model, pd.DataFrame()),
+                    mashqa_appendix.rq2_vs_static.get(model, pd.DataFrame()),
+                ],
+                ignore_index=True,
+            )
+            for model in mashqa_cohorts
+        ]
+        mashqa_heatmap_vmax = _heatmap_vmax(
+            mashqa_delta_frames, mashqa_personalized, PAPER_HEATMAP_DIMENSIONS,
+        )
+        mashqa_score_frames = [
+            pd.concat(
+                [
+                    mashqa_appendix.rq1_dimension_stats.get(model, pd.DataFrame()),
+                    mashqa_appendix.rq2_dimension_stats.get(model, pd.DataFrame()),
+                ],
+                ignore_index=True,
+            )
+            for model in mashqa_cohorts
+        ]
+        mashqa_score_limits = _score_heatmap_limits(
+            mashqa_score_frames, mashqa_heatmap_methods, PAPER_HEATMAP_DIMENSIONS,
+        )
+        for model, cohort in mashqa_cohorts.items():
+            model_title = mashqa_appendix.model_labels.get(model, short_model_label(model))
+            figures["mashqa_heatmap"][model_title] = fig_delta_heatmap(
+                pd.concat(
+                    [
+                        mashqa_appendix.rq1_vs_static.get(model, pd.DataFrame()),
+                        mashqa_appendix.rq2_vs_static.get(model, pd.DataFrame()),
+                    ],
+                    ignore_index=True,
+                ),
+                mashqa_personalized,
+                PAPER_HEATMAP_DIMENSIONS,
+                f"MASH-QA RQ1&2: Δ vs. Static by Dimension — {model_title}",
+                vmax=mashqa_heatmap_vmax,
+                save_path=_save("mashqa_rq2_delta_heatmap_all_methods", model),
+            )
+            figures["mashqa_heatmap_scores"][model_title] = fig_score_heatmap(
+                pd.concat(
+                    [
+                        mashqa_appendix.rq1_dimension_stats.get(model, pd.DataFrame()),
+                        mashqa_appendix.rq2_dimension_stats.get(model, pd.DataFrame()),
+                    ],
+                    ignore_index=True,
+                ),
+                mashqa_heatmap_methods,
+                PAPER_HEATMAP_DIMENSIONS,
+                f"MASH-QA RQ1&2: Scores by Dimension — {model_title}",
+                vmin=mashqa_score_limits[0],
+                vmax=mashqa_score_limits[1],
+                save_path=_save("mashqa_rq2_score_heatmap_all_methods", model),
+            )
+            dist_methods = paper_candidate_methods(
+                {m for rec in cohort for m in rec.methods}
+            )
+            figures["mashqa_dimension_distributions"][model_title] = fig_faceted_dimension_boxes(
+                {
+                    dim: build_dimension_matrix(cohort, dist_methods, dim)
+                    for dim in PAPER_HEATMAP_DIMENSIONS
+                },
+                dist_methods,
+                PAPER_HEATMAP_DIMENSIONS,
+                f"MASH-QA Rubric Dimension Score Distributions — {model_title}",
+                save_path=_save("mashqa_dimension_score_distributions", model),
             )
 
     skipped = sorted({s for r in model_results for s in r.skipped_turns})
@@ -5703,6 +5798,38 @@ def render_paper_html(report: PaperReport) -> str:
             "gen_template",
             "Generated versus template",
             image_title=gen_title,
+        )
+        parts.append("</section>")
+
+    mashqa_keys = (
+        "mashqa_heatmap",
+        "mashqa_heatmap_scores",
+        "mashqa_dimension_distributions",
+    )
+    if any(report.figures.get(key) for key in mashqa_keys):
+        parts.append('<section class="level" id="mashqa">')
+        parts.append("<h2>MASH-QA</h2>")
+        parts.append(f'<div class="interp">{_PAPER_INTERPRETATION["mashqa"]}</div>')
+        _figure(
+            "mashqa_heatmap",
+            "Δ heatmap (all personalized methods)",
+            "rq2_heatmap",
+            "MASH-QA RQ1&2 delta heatmap",
+            image_title="MASH-QA RQ1&2: Δ vs. Static by Dimension",
+        )
+        _figure(
+            "mashqa_heatmap_scores",
+            "Score heatmap (all methods)",
+            "rq2_heatmap_scores",
+            "MASH-QA RQ1&2 score heatmap",
+            image_title="MASH-QA RQ1&2: Scores by Dimension",
+        )
+        _figure(
+            "mashqa_dimension_distributions",
+            "Rubric dimension score distributions",
+            "dimension_distributions",
+            "MASH-QA rubric dimension score distributions",
+            image_title="MASH-QA Rubric Dimension Score Distributions",
         )
         parts.append("</section>")
 
