@@ -1581,19 +1581,27 @@ def _fig_to_data_uri(
     dpi: int = 200,
     inline_dpi: int = 150,
     pad_inches: float = 0.1,
+    bbox_inches: str | None = "tight",
 ) -> str:
-    """Rasterize *fig* with ``bbox_inches="tight"``.
+    """Rasterize *fig*.
 
-    The tight bbox already crops to the actual rendered content, so whichever
+    The default ``bbox_inches="tight"`` crops to rendered content, so whichever
     element is widest (an axes or a long title/label) sets the horizontal extent;
     ``pad_inches`` only controls the fixed margin added beyond that content on
-    every side, not how much of the canvas each element gets to keep.
+    every side. Pass ``bbox_inches=None`` to keep the figure's canvas size, which
+    is needed when several images must share an exact pixel height.
     """
+    save_kw: dict[str, Any] = {
+        "format": "png",
+        "bbox_inches": bbox_inches,
+    }
+    if bbox_inches == "tight":
+        save_kw["pad_inches"] = pad_inches
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(save_path, format="png", dpi=dpi, bbox_inches="tight", pad_inches=pad_inches)
+        fig.savefig(save_path, dpi=dpi, **save_kw)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=inline_dpi, bbox_inches="tight", pad_inches=pad_inches)
+    fig.savefig(buf, dpi=inline_dpi, **save_kw)
     plt.close(fig)
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"

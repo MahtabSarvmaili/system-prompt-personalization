@@ -141,11 +141,16 @@ RQ3_GRAPH_DIMENSIONS: tuple[str, ...] = (
 )
 # Designed for a full-width paper row: ~2.2 in per panel so 9–11 pt type stays
 # legible when the combined figure is included at ~7 in wide. When two model
-# figures sit side by side, only the first keeps a y-axis title; later figures
-# drop that left pad so the length panels stay the same width.
+# figures sit side by side, only the first keeps a y-axis title and tick
+# numbers; later figures drop that left pad. All figures in a section share
+# the same canvas height and top/bottom margins so the axes line up.
 _LENGTH_PANEL_WIDTH_IN = 2.2
 _LENGTH_PANEL_HEIGHT_IN = 2.55
-_LENGTH_YLABEL_IN = 0.55
+_LENGTH_YLABEL_IN = 0.70
+_LENGTH_YTICK_IN = 0.16
+_LENGTH_RIGHT_IN = 0.08
+_LENGTH_TOP_IN = 0.34
+_LENGTH_BOTTOM_IN = 0.40
 _LENGTH_TITLE_FONTSIZE = 11
 _LENGTH_LABEL_FONTSIZE = 11
 _LENGTH_TICK_FONTSIZE = 10
@@ -2209,26 +2214,28 @@ def fig_grouped_dimension_bars_by_length(
     already be omitted so the row reflows.
 
     Pass ``include_ylabel=False`` on every figure after the first so a
-    side-by-side model pair shares one y-axis title.
+    side-by-side model pair shares one y-axis title and one column of tick
+    numbers (left-most panel of the first figure). Canvas height and top/bottom
+    margins stay fixed so the axes line up.
     """
     if not panels or not methods or not dimensions:
         return _empty_figure(title, "No scores available")
 
     n_panels = len(panels)
-    left_pad = _LENGTH_YLABEL_IN if include_ylabel else 0.0
+    left_in = _LENGTH_YLABEL_IN if include_ylabel else _LENGTH_YTICK_IN
+    fig_w = left_in + _LENGTH_PANEL_WIDTH_IN * n_panels + _LENGTH_RIGHT_IN
+    fig_h = _LENGTH_PANEL_HEIGHT_IN
     fig, axes = plt.subplots(
         1,
         n_panels,
-        figsize=(
-            left_pad + _LENGTH_PANEL_WIDTH_IN * n_panels,
-            _LENGTH_PANEL_HEIGHT_IN,
-        ),
+        figsize=(fig_w, fig_h),
         sharey=True,
         squeeze=False,
     )
     axes_flat = axes[0]
     y_limits = ylim if ylim is not None else (0.0, 1.0)
     rotate_xticks = len(dimensions) > 4
+    bottom_in = _LENGTH_BOTTOM_IN + (0.18 if rotate_xticks else 0.0)
 
     for col, (panel_title, stats_df) in enumerate(panels):
         ax = axes_flat[col]
@@ -2238,14 +2245,21 @@ def fig_grouped_dimension_bars_by_length(
         ax.set_title(panel_title, fontsize=_LENGTH_TITLE_FONTSIZE)
         ax.set_ylim(*y_limits)
         ax.tick_params(axis="both", labelsize=_LENGTH_TICK_FONTSIZE)
+        ax.tick_params(axis="y", labelleft=include_ylabel and col == 0)
         if include_ylabel and col == 0:
             ax.set_ylabel(ylabel, fontsize=_LENGTH_LABEL_FONTSIZE)
         if rotate_xticks:
             plt.setp(ax.get_xticklabels(), rotation=35, ha="right")
         _style_ax(ax)
 
-    fig.tight_layout()
-    return _fig_to_data_uri(fig, save_path=save_path)
+    fig.subplots_adjust(
+        left=left_in / fig_w,
+        right=1.0 - _LENGTH_RIGHT_IN / fig_w,
+        top=1.0 - _LENGTH_TOP_IN / fig_h,
+        bottom=bottom_in / fig_h,
+        wspace=0.18,
+    )
+    return _fig_to_data_uri(fig, save_path=save_path, bbox_inches=None)
 
 
 def fig_grouped_delta_bars(
