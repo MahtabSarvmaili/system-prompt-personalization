@@ -92,7 +92,6 @@ from biomedical import load_biomedical_conversations
 from generation.prompt_builder import build_personalized_prompt
 from generation.vllm_generator import VllmGenerator, _is_context_length_error
 from langchain_core.documents import Document
-from prompting.answer_similarity import attach_judge_rankings, score_generated_answers
 from prompting.freeform_persona_extractor import build_persona_from_history
 from prompting.graph_persona_extractor import (
     build_emg_from_history,
@@ -661,6 +660,58 @@ def generate_answers(
 # ---------------------------------------------------------------------------
 
 
+def _turn_score_records(
+    reference_answers: list[dict[str, Any]],
+    generated_answers: dict[str, list[str]],
+) -> list[dict[str, Any]]:
+    """Pair each turn's reference with the generated answer for every method."""
+    turn_scores: list[dict[str, Any]] = []
+    for index, reference in enumerate(reference_answers):
+        prompt_scores = {
+            prompt_name: {"answer": answers[index]}
+            for prompt_name, answers in generated_answers.items()
+        }
+        turn_scores.append({
+            **reference,
+            "generated_answer_scores": prompt_scores,
+        })
+    return turn_scores
+
+
+def attach_judge_rankings(
+    turn_scores: list[dict[str, Any]],
+    judge_rankings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Copy rubric rankings onto each turn's generated-answer records."""
+    rankings_by_turn_id = {
+        ranking["turn_id"]: ranking
+        for ranking in judge_rankings
+    }
+    for turn_score in turn_scores:
+        judge_result = rankings_by_turn_id.get(turn_score["turn_id"])
+        if judge_result is None:
+            continue
+        rank_by_name = {
+            item["name"]: item
+            for item in judge_result.get("rankings", [])
+            if isinstance(item, dict) and "name" in item
+        }
+        for prompt_name, prompt_score in turn_score["generated_answer_scores"].items():
+            prompt_judgment = rank_by_name.get(prompt_name)
+            if prompt_judgment is None:
+                continue
+            prompt_score["llm_judge_score"] = prompt_judgment.get("score")
+            prompt_score["llm_judge_rank"] = prompt_judgment["rank"]
+            prompt_score["llm_judge_reason"] = prompt_judgment.get("reason", "")
+            dim_scores = prompt_judgment.get("dimension_scores")
+            if dim_scores is not None:
+                prompt_score["llm_judge_dimension_scores"] = dim_scores
+            decomposition_details = prompt_judgment.get("decomposition_details")
+            if decomposition_details is not None:
+                prompt_score["llm_judge_decomposition_details"] = decomposition_details
+    return turn_scores
+
+
 def compute_method_average_scores(
     turn_similarities: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
@@ -668,15 +719,11 @@ def compute_method_average_scores(
     accumulators: dict[str, dict[str, list[float]]] = {}
     for turn in turn_similarities:
         for prompt_name, prompt_score in turn.get("generated_answer_scores", {}).items():
-            method_scores = accumulators.setdefault(prompt_name, {})
-            for raw_key, out_key in (
-                ("llm_judge_score", "score"),
-                ("score_to_golden", "score_to_golden"),
-                ("similarity_to_golden", "similarity_to_golden"),
-            ):
-                value = prompt_score.get(raw_key)
-                if isinstance(value, (int, float)):
-                    method_scores.setdefault(out_key, []).append(float(value))
+            value = prompt_score.get("llm_judge_score")
+            if isinstance(value, (int, float)):
+                accumulators.setdefault(prompt_name, {}).setdefault("score", []).append(
+                    float(value)
+                )
 
     averages: dict[str, dict[str, Any]] = {}
     for prompt_name, score_lists in sorted(accumulators.items()):
@@ -1555,12 +1602,7 @@ def run_conversation(
     if mode == "generate_only":
         return None
 
-    turn_similarities = score_generated_answers(
-        reference_answers,
-        generated_answers,
-        None,
-        metric="none",
-    )
+    turn_similarities = _turn_score_records(reference_answers, generated_answers)
 
     judge_user_profile: str | None = None
     jsonl_persona = conversation.get("metadata", {}).get("persona")

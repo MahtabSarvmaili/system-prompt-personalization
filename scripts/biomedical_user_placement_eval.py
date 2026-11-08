@@ -80,15 +80,16 @@ from biomedical_persona_eval import (
     _build_evaluation_turns,
     _build_rag_query_prompt,
     _compact_structured_persona,
+    attach_judge_rankings,
     compute_method_average_scores,
     format_emg_evidence,
     format_jsonl_persona_as_user_profile,
     format_mem0g_evidence,
     load_conversations,
     select_conversations_by_turn_count,
+    _turn_score_records,
 )
 from generation.vllm_generator import VllmGenerator, _is_context_length_error
-from prompting.answer_similarity import attach_judge_rankings, score_generated_answers
 from prompting.rubric_judge import _DIMENSIONS, rubric_judge_answers
 
 logger = logging.getLogger(__name__)
@@ -521,12 +522,7 @@ def run_evaluate_conversation(
         name: gen_data.get("static_system_prompt", "") for name in generated_answers
     }
 
-    turn_similarities = score_generated_answers(
-        reference_answers,
-        generated_answers,
-        None,
-        metric="none",
-    )
+    turn_similarities = _turn_score_records(reference_answers, generated_answers)
 
     logger.info(
         "Conversation index=%d: running rubric judge "

@@ -71,11 +71,11 @@ calls — but the larger benefit is reliability: most calls now perform a small,
 localized classification (per-claim verdict, per-requirement satisfaction,
 per-sub-criterion boolean) instead of holistically scoring the entire answer at once.
 
-The output of ``rubric_judge_answers`` is compatible with the existing
-``attach_judge_rankings`` function in ``answer_similarity.py``: each turn result contains
-a ``rankings`` list using the same ``{name, rank, score, reason}`` schema, extended with
-``dimension_scores`` and ``decomposition_details`` keys carrying the per-dimension
-breakdown and the normalized verification decisions used to compute it.
+The output of ``rubric_judge_answers`` is consumed by ``attach_judge_rankings`` in
+``scripts/biomedical_persona_eval.py``: each turn result contains a ``rankings`` list
+of ``{name, rank, score, reason}`` entries, extended with ``dimension_scores`` and
+``decomposition_details`` keys carrying the per-dimension breakdown and the
+normalized verification decisions used to compute it.
 """
 
 from __future__ import annotations
@@ -1757,10 +1757,9 @@ def rubric_judge_answers(
 ) -> list[dict[str, Any]]:
     """Score all candidate answers with the rubric judge and return per-turn rankings.
 
-    This is the drop-in replacement for ``rank_generated_answers_with_judge`` when
-    using rubric-based evaluation.  The output uses the same ``rankings`` schema
-    consumed by ``attach_judge_rankings``, extended with ``dimension_scores`` and
-    ``decomposition_details`` keys on each ranking entry.
+    The output uses a ``rankings`` list consumed by ``attach_judge_rankings``,
+    extended with ``dimension_scores`` and ``decomposition_details`` keys on
+    each ranking entry.
 
     Args:
         reference_answers: One entry per turn, each containing ``turn_id``,
