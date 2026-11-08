@@ -1,6 +1,0 @@
-# @package _global_
-
-models:
-  chat:
-    type: ollama
-    model: qwen3.5

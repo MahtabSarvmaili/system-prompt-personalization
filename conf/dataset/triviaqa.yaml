@@ -1,7 +1,0 @@
-# @package _global_
-
-dataset:
-  type: triviaqa
-  name: trivia_qa
-  config: rc
-  split: train[:10]
