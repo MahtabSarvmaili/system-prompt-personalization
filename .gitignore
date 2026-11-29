@@ -175,18 +175,10 @@ pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python
 
-# Generated conversations, checkpoints, logs, and backups
-data/biomedical/
-
-# Evaluation caches, analysis reports, and other run outputs
-results/
-
-# Leftover local artifacts from earlier experiments
-indexes/
-data/raw/kilt/kilt_knowledgesource.json
-data/raw/financebench/*.pdf
-data/raw/mtrag-human/
-data/persona/
-spikes/
-
+# Generated datasets, logs and intermediate state
+data/biomedical/*.jsonl
+data/biomedical/*.json
+data/biomedical/logs/
+data/biomedical/backups/
+data/generated/
 results/

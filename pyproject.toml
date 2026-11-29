@@ -5,7 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "rag"
 version = "0.1.0"
-description = "Biomedical experiments on personalized system prompts for RAG"
+description = "System-Prompt Personalization for Open-Weight Models in Multi-Turn RAG"
+license = "MIT"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -26,3 +27,10 @@ packages = [
 
 [tool.hatch.build]
 sources = ["src"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]

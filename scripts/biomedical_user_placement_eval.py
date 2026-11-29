@@ -58,6 +58,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import sys
@@ -89,6 +90,7 @@ from biomedical_persona_eval import (
     select_conversations_by_turn_count,
     _turn_score_records,
 )
+from biomedical.run_cache import bind_run, check_record, check_settings, file_digest, write_json
 from generation.vllm_generator import VllmGenerator, _is_context_length_error
 from prompting.rubric_judge import _DIMENSIONS, rubric_judge_answers
 
@@ -101,13 +103,8 @@ DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.6-35B-A3B"
 DEFAULT_JUDGE_BASE_URL = DEFAULT_MODEL_BASE_URL
 
 SOURCE_RESULTS_DIR = Path("results/biomedical_eval")
-SOURCE_CONVERSATIONS_DIR = SOURCE_RESULTS_DIR / "conversations"
-SOURCE_EVALUATIONS_DIR = SOURCE_RESULTS_DIR / "evaluations"
 
 RESULTS_DIR = Path("results/biomedical_eval_user_placement")
-CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
-EVALUATIONS_DIR = RESULTS_DIR / "evaluations"
-DEFAULT_TEX_OUTPUT = RESULTS_DIR / "all_conversations_wins.tex"
 
 DEFAULT_CONVERSATION_INDICES = [45, 37, 95, 187, 117, 170]
 
@@ -179,11 +176,11 @@ def _slug_model(model: str) -> str:
     return model.replace("/", "_").replace(":", "_")
 
 
-def _source_conversation_cache_path(conversation_index: int, model: str, think: bool) -> Path:
+def _source_conversation_cache_path(conversation_index: int, model: str, think: bool, source_run_dir: Path = SOURCE_RESULTS_DIR) -> Path:
     model_slug = _slug_model(model)
     think_suffix = "_think" if think else ""
     return (
-        SOURCE_CONVERSATIONS_DIR
+        source_run_dir / "conversations"
         / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
     )
 
@@ -195,13 +192,14 @@ def _source_evaluation_cache_path(
     *,
     think: bool = False,
     judge_think: bool = False,
+    source_run_dir: Path = SOURCE_RESULTS_DIR,
 ) -> Path:
     model_slug = _slug_model(model)
     judge_slug = _slug_model(judge_model)
     think_suffix = "_think" if think else ""
     judge_think_suffix = "_judgethink" if judge_think else ""
     return (
-        SOURCE_EVALUATIONS_DIR
+        source_run_dir / "evaluations"
         / (
             f"conv_{conversation_index}_{model_slug}{think_suffix}"
             f"_{judge_slug}{judge_think_suffix}_rubric-only.json"
@@ -212,7 +210,7 @@ def _source_evaluation_cache_path(
 def _user_conversation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
     model_slug = _slug_model(run_config["model"])
     think_suffix = "_think" if run_config.get("think") else ""
-    return CONVERSATIONS_DIR / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
+    return Path(run_config.get("run_dir", RESULTS_DIR)) / "conversations" / f"conv_{conversation_index}_{model_slug}{think_suffix}.json"
 
 
 def _user_evaluation_cache_path(conversation_index: int, run_config: dict[str, Any]) -> Path:
@@ -222,7 +220,7 @@ def _user_evaluation_cache_path(conversation_index: int, run_config: dict[str, A
     judge_think_suffix = "_judgethink" if run_config.get("judge_think") else ""
     judge_mode = run_config.get("judge_mode", "rubric-only")
     return (
-        EVALUATIONS_DIR
+        Path(run_config.get("run_dir", RESULTS_DIR)) / "evaluations"
         / (
             f"conv_{conversation_index}_{model_slug}{think_suffix}"
             f"_{judge_slug}{judge_think_suffix}_{judge_mode}.json"
@@ -240,14 +238,6 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         logger.warning("Failed to load %s", path, exc_info=True)
         return None
     return data if isinstance(data, dict) else None
-
-
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-    tmp.replace(path)
 
 
 # ---------------------------------------------------------------------------
@@ -313,24 +303,16 @@ def run_generate_conversation(
     generator: VllmGenerator,
     run_config: dict[str, Any],
     *,
+    conversation_id: str,
     force_regenerate: bool = False,
 ) -> dict[str, Any]:
     """Build/reuse the user-placement generation cache for one conversation."""
     out_path = _user_conversation_cache_path(conversation_index, run_config)
-    if out_path.exists() and not force_regenerate:
-        cached = _load_json(out_path)
-        if cached is not None and "generated_answers" in cached:
-            logger.info(
-                "Conversation index=%d: loading cached user-placement generation from %s",
-                conversation_index,
-                out_path,
-            )
-            return cached
-
     source_path = _source_conversation_cache_path(
         conversation_index,
         run_config["model"],
         bool(run_config.get("think")),
+        Path(run_config["source_run_dir"]),
     )
     source = _load_json(source_path)
     if source is None:
@@ -338,6 +320,22 @@ def run_generate_conversation(
             f"Source generation cache missing for conversation index={conversation_index}: "
             f"{source_path}. Run biomedical_persona_eval.py generation first."
         )
+
+    check_record(source, conversation_id, source_path)
+    source_hash = file_digest(source_path)
+    if out_path.exists() and not force_regenerate:
+        cached = _load_json(out_path)
+        if cached is not None and "generated_answers" in cached:
+            check_record(cached, conversation_id, out_path)
+            check_settings(cached["config"], run_config, ("model", "think", "temperature", "base_url"), out_path)
+            if cached.get("source_sha256", source_hash) != source_hash:
+                raise ValueError(f"{source_path} has changed. Use --force-regenerate to update this placement cache.")
+            logger.info(
+                "Conversation index=%d: loading cached user-placement generation from %s",
+                conversation_index,
+                out_path,
+            )
+            return cached
 
     history = source["history"]
     system_prompts = source["system_prompts"]
@@ -391,6 +389,7 @@ def run_generate_conversation(
         "conversation_index": conversation_index,
         "conversation_id": source.get("conversation_id"),
         "source_cache": str(source_path),
+        "source_sha256": source_hash,
         "history": history,
         "structured_persona": source.get("structured_persona", {}),
         "freeform_persona": source.get("freeform_persona", ""),
@@ -414,7 +413,7 @@ def run_generate_conversation(
             "placement": "user",
         },
     }
-    _save_json(out_path, payload)
+    write_json(out_path, payload)
     logger.info("  User-placement generation cached to %s", out_path)
     return payload
 
@@ -489,16 +488,21 @@ def build_user_placement_result(
 def run_evaluate_conversation(
     conversation: dict[str, Any],
     conversation_index: int,
-    judge: VllmGenerator,
+    judge: VllmGenerator | None,
     run_config: dict[str, Any],
     *,
     force_reevaluate: bool = False,
 ) -> dict[str, Any]:
     """Judge cached user-placement answers for one conversation."""
+    gen_path = _user_conversation_cache_path(conversation_index, run_config)
     eval_path = _user_evaluation_cache_path(conversation_index, run_config)
     if eval_path.exists() and not force_reevaluate:
         cached = _load_json(eval_path)
         if cached is not None and "evaluation" in cached:
+            check_record(cached, conversation["conversation_id"], eval_path)
+            check_settings(cached["config"], run_config, ("base_url", "judge_base_url", "dataset_sha256"), eval_path)
+            if gen_path.exists() and "generation_sha256" in cached and file_digest(gen_path) != cached["generation_sha256"]:
+                raise ValueError(f"{gen_path} has changed. Use --force-reevaluate to update the scores.")
             logger.info(
                 "Conversation index=%d: loading cached user-placement evaluation from %s",
                 conversation_index,
@@ -506,7 +510,6 @@ def run_evaluate_conversation(
             )
             return cached
 
-    gen_path = _user_conversation_cache_path(conversation_index, run_config)
     gen_data = _load_json(gen_path)
     if gen_data is None or "generated_answers" not in gen_data:
         raise FileNotFoundError(
@@ -514,6 +517,11 @@ def run_evaluate_conversation(
             f"conversation index={conversation_index} at {gen_path}. "
             f"Run with --generate-only first."
         )
+
+    check_record(gen_data, conversation["conversation_id"], gen_path)
+    check_settings(gen_data.get("config", {}), run_config, ("base_url",), gen_path)
+    if judge is None:
+        raise ValueError("A judge endpoint is required to score new answers.")
 
     generated_answers = gen_data["generated_answers"]
     reference_answers = gen_data["reference_answers"]
@@ -549,7 +557,10 @@ def run_evaluate_conversation(
         judge_rankings,
         run_config,
     )
-    _save_json(eval_path, result)
+    result["generation_sha256"] = file_digest(gen_path)
+    if "source_sha256" in gen_data:
+        result["source_generation_sha256"] = gen_data["source_sha256"]
+    write_json(eval_path, result)
     logger.info("  User-placement evaluation cached to %s", eval_path)
     return result
 
@@ -597,6 +608,7 @@ def _load_compare_pair(
         run_config["judge_model"],
         think=bool(run_config.get("think")),
         judge_think=bool(run_config.get("judge_think")),
+        source_run_dir=Path(run_config["source_run_dir"]),
     )
     user_data = _load_json(user_path)
     system_data = _load_json(system_path)
@@ -608,6 +620,19 @@ def _load_compare_pair(
             f"conv {conversation_index}: missing system-placement eval at {system_path}"
         )
         return None
+    check_record(system_data, user_data["conversation"]["id"], system_path)
+    user_config = user_data.get("config", {})
+    system_config = system_data.get("config", {})
+    if "dataset_sha256" in user_config and "dataset_sha256" in system_config:
+        check_settings(system_config, user_config, ("dataset_sha256",), system_path)
+    def turn_identity(result):
+        return [(turn["turn_id"], turn["query"]) for turn in result["conversation"]["turns"]]
+
+    if turn_identity(user_data) != turn_identity(system_data):
+        raise ValueError(f"System and user evaluations at index {conversation_index} have different reference turns.")
+    source_hash = user_data.get("source_generation_sha256")
+    if source_hash and system_data.get("generation_sha256", source_hash) != source_hash:
+        raise ValueError(f"Placement evaluations at index {conversation_index} used different source generations.")
     return user_data, system_data
 
 
@@ -1247,6 +1272,34 @@ def write_aggregate_wins_tex(path: Path, agg: dict[str, Any] | None) -> None:
 # ---------------------------------------------------------------------------
 
 
+def write_placement_table(path: Path, matrices: list[dict[str, Any]]) -> None:
+    """Aggregate per-conversation U/S/T for the three methods and six metrics in Table 2."""
+    methods = ("structured_persona_and_history_template", "freeform_persona_and_history",
+               "mem0g_persona_and_history_template")
+    dimensions = ("completeness", "context_grounding", "epistemic_honesty",
+                  "expertise_calibration", "preference_alignment", "helpfulness_and_actionability")
+    identities = [matrix["conversation_id"] for matrix in matrices]
+    if len(set(identities)) != len(identities):
+        raise ValueError("Table 2 requires each selected conversation exactly once.")
+    rows = []
+    for length in (4, 6, 7, 8):
+        cohort = [matrix for matrix in matrices if matrix["n_turns"] == length]
+        if not cohort:
+            continue
+        cells = []
+        for dimension in dimensions:
+            values = [matrix["wins"][method][dimension] for matrix in cohort for method in methods]
+            cells.append("/".join(str(values.count(outcome)) for outcome in (1, -1, 0)))
+        rows.append([length, len(cohort), *cells])
+    if not rows:
+        raise ValueError("Table 2 requires evaluated conversations of length 4, 6, 7, or 8.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["turns", "conversations", *dimensions])
+        writer.writerows(rows)
+
+
 def _parse_indices(raw: str) -> list[int]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
@@ -1267,6 +1320,7 @@ def select_cached_indices_by_turn_count(
     num_turns: int,
     model: str,
     think: bool,
+    source_run_dir: Path = SOURCE_RESULTS_DIR,
 ) -> list[int]:
     """Return indices with exactly *num_turns* QA turns and a source gen cache.
 
@@ -1278,7 +1332,7 @@ def select_cached_indices_by_turn_count(
     indices: list[int] = []
     skipped_no_cache = 0
     for idx, _conv in matches:
-        if _source_conversation_cache_path(idx, model, think).exists():
+        if _source_conversation_cache_path(idx, model, think, source_run_dir).exists():
             indices.append(idx)
         else:
             skipped_no_cache += 1
@@ -1291,14 +1345,14 @@ def select_cached_indices_by_turn_count(
             num_turns,
             model,
             think,
-            SOURCE_CONVERSATIONS_DIR,
+            source_run_dir,
         )
 
     if not indices:
         raise ValueError(
             f"No conversations with --num-turns {num_turns} have a source "
             f"generation cache for model={model!r} think={think} under "
-            f"{SOURCE_CONVERSATIONS_DIR}. Run biomedical_persona_eval.py "
+            f"{source_run_dir}. Run biomedical_persona_eval.py "
             "generation first."
         )
 
@@ -1317,10 +1371,11 @@ def select_indices_from_cached_evaluations(
     *,
     think: bool = False,
     judge_think: bool = False,
+    source_run_dir: Path = SOURCE_RESULTS_DIR,
 ) -> list[int]:
     """Return sorted indices with matching source eval and generation caches.
 
-    Scans ``SOURCE_EVALUATIONS_DIR`` for rubric-only evaluation caches that
+    Scans ``evaluation_dir`` for rubric-only evaluation caches that
     match *model* / *judge_model* / think flags. Indices whose matching source
     generation cache is missing are skipped (logged). Raises if none remain.
     """
@@ -1335,8 +1390,9 @@ def select_indices_from_cached_evaluations(
     prefix = "conv_"
 
     candidates: list[int] = []
-    if SOURCE_EVALUATIONS_DIR.is_dir():
-        for path in SOURCE_EVALUATIONS_DIR.iterdir():
+    evaluation_dir = source_run_dir / "evaluations"
+    if evaluation_dir.is_dir():
+        for path in evaluation_dir.iterdir():
             name = path.name
             if not (path.is_file() and name.startswith(prefix) and name.endswith(name_suffix)):
                 continue
@@ -1350,7 +1406,7 @@ def select_indices_from_cached_evaluations(
     indices: list[int] = []
     skipped_no_gen = 0
     for idx in candidates:
-        if _source_conversation_cache_path(idx, model, think).exists():
+        if _source_conversation_cache_path(idx, model, think, source_run_dir).exists():
             indices.append(idx)
         else:
             skipped_no_gen += 1
@@ -1363,14 +1419,14 @@ def select_indices_from_cached_evaluations(
             skipped_no_gen,
             model,
             think,
-            SOURCE_CONVERSATIONS_DIR,
+            source_run_dir,
         )
 
     if not indices:
         raise ValueError(
             "No conversations have both a matching source evaluation cache "
-            f"under {SOURCE_EVALUATIONS_DIR} and a source generation cache "
-            f"under {SOURCE_CONVERSATIONS_DIR} for model={model!r} "
+            f"under {evaluation_dir} and a source generation cache "
+            f"under {source_run_dir} for model={model!r} "
             f"judge_model={judge_model!r} think={think} "
             f"judge_think={judge_think}."
         )
@@ -1391,6 +1447,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "and compare against existing system-placement evaluations."
         ),
     )
+    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="Conversation JSONL used for the system run.")
+    parser.add_argument("--source-run-dir", type=Path, default=SOURCE_RESULTS_DIR, help="System-placement run directory.")
+    parser.add_argument("--run-dir", type=Path, default=RESULTS_DIR, help="Output directory for user-placement caches.")
+    parser.add_argument("--paper-table", type=Path, help="With --compare-wins, write Table 2 counts by evaluated length as CSV.")
     selection_group = parser.add_mutually_exclusive_group()
     selection_group.add_argument(
         "--conversation-indices",
@@ -1508,13 +1568,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tex-output",
         nargs="?",
-        const=str(DEFAULT_TEX_OUTPUT),
+        const="",
         default=None,
         metavar="PATH",
         help=(
             "Write a booktabs LaTeX table of the ALL CONVERSATIONS win matrix "
             "(composite column omitted). Requires --compare-wins. If PATH is "
-            f"omitted, writes to {DEFAULT_TEX_OUTPUT}."
+            "omitted, writes all_conversations_wins.tex in the placement run directory."
         ),
     )
     parser.add_argument(
@@ -1545,7 +1605,9 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
     else:
         mode = "compare"
     return {
-        "input": str(DEFAULT_INPUT),
+        "input": str(args.input),
+        "run_dir": str(args.run_dir),
+        "source_run_dir": str(args.source_run_dir),
         "model": args.model,
         "base_url": args.base_url,
         "think": args.think,
@@ -1570,6 +1632,10 @@ def main() -> None:
     args = _build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
+    if args.run_dir.resolve() == args.source_run_dir.resolve():
+        raise SystemExit("Placement outputs require a different directory from the system run.")
+    if args.paper_table and not args.compare_wins:
+        raise SystemExit("--paper-table requires --compare-wins")
     if args.tex_output is not None and not args.compare_wins:
         raise SystemExit("--tex-output requires --compare-wins")
 
@@ -1577,6 +1643,13 @@ def main() -> None:
     mode = run_config["mode"]
 
     conversations: list[dict[str, Any]] | None = None
+    if mode in ("generate_only", "evaluate_only"):
+        conversations = load_conversations(args.input)
+        run_config["dataset_sha256"] = file_digest(args.input)
+        if not args.source_run_dir.is_dir():
+            raise SystemExit(f"System run directory missing: {args.source_run_dir}")
+        bind_run(args.source_run_dir, run_config["dataset_sha256"], read_only=True)
+        bind_run(args.run_dir, run_config["dataset_sha256"], source_run=args.source_run_dir)
     if args.all_cached_evaluations:
         try:
             indices = select_indices_from_cached_evaluations(
@@ -1584,18 +1657,21 @@ def main() -> None:
                 run_config["judge_model"],
                 think=bool(run_config.get("think")),
                 judge_think=bool(run_config.get("judge_think")),
+                source_run_dir=args.source_run_dir,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
         run_config["conversation_indices"] = indices
     elif args.num_turns is not None:
-        conversations = load_conversations(Path(run_config["input"]))
+        if conversations is None:
+            conversations = load_conversations(args.input)
         try:
             indices = select_cached_indices_by_turn_count(
                 conversations,
                 args.num_turns,
                 run_config["model"],
                 bool(run_config.get("think")),
+                source_run_dir=args.source_run_dir,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
@@ -1619,9 +1695,13 @@ def main() -> None:
             matrix = compare_conversation_wins(idx, run_config)
             if matrix is not None:
                 matrices.append(matrix)
+        if args.paper_table:
+            if len(matrices) != len(indices):
+                raise SystemExit("Missing paired evaluations for the selected Table 2 cohort.")
+            write_placement_table(args.paper_table, matrices)
         agg = print_aggregate_wins(matrices)
         if args.tex_output is not None:
-            write_aggregate_wins_tex(Path(args.tex_output), agg)
+            write_aggregate_wins_tex(Path(args.tex_output) if args.tex_output else args.run_dir / "all_conversations_wins.tex", agg)
         return
 
     if conversations is None:
@@ -1638,7 +1718,7 @@ def main() -> None:
         generator = VllmGenerator(
             args.model,
             base_url=args.base_url,
-            think=args.think or None,
+            think=args.think,
             temperature=TEMPERATURE,
         )
 
@@ -1652,10 +1732,11 @@ def main() -> None:
             judge = VllmGenerator(
                 run_config["judge_model"],
                 base_url=run_config["judge_base_url"],
-                think=run_config["judge_think"] or None,
+                think=run_config["judge_think"],
                 temperature=TEMPERATURE,
             )
 
+    failed = []
     for conversation_index in indices:
         conversation = conversations[conversation_index]
         try:
@@ -1665,6 +1746,7 @@ def main() -> None:
                     conversation_index,
                     generator,
                     run_config,
+                    conversation_id=conversation["conversation_id"],
                     force_regenerate=args.force_regenerate,
                 )
                 print(
@@ -1676,29 +1758,10 @@ def main() -> None:
                 )
 
             if mode == "evaluate_only":
-                if judge is None:
-                    # All selected conversations already had eval caches.
-                    eval_path = _user_evaluation_cache_path(
-                        conversation_index, run_config
-                    )
-                    cached = _load_json(eval_path)
-                    if cached is None:
-                        raise RuntimeError(
-                            f"No judge client and no evaluation cache at {eval_path}"
-                        )
-                    result = cached
-                    logger.info(
-                        "Conversation index=%d: using cached evaluation (judge not needed).",
-                        conversation_index,
-                    )
-                else:
-                    result = run_evaluate_conversation(
-                        conversation,
-                        conversation_index,
-                        judge,
-                        run_config,
-                        force_reevaluate=args.force_reevaluate,
-                    )
+                result = run_evaluate_conversation(
+                    conversation, conversation_index, judge, run_config,
+                    force_reevaluate=args.force_reevaluate,
+                )
                 eval_path = _user_evaluation_cache_path(conversation_index, run_config)
                 print(f"Evaluation cached: {eval_path}", flush=True)
                 averages = result.get("evaluation", {}).get("method_averages", {})
@@ -1710,12 +1773,15 @@ def main() -> None:
                             print(f"    {name}: {score:.4f}", flush=True)
 
         except Exception:
+            failed.append(conversation_index)
             logger.exception(
                 "Conversation index=%d failed; skipping to next.",
                 conversation_index,
             )
             continue
 
+    if failed:
+        raise SystemExit(f"Failed conversation indices: {failed}. Re-run the same command to resume.")
     if mode == "evaluate_only":
         print("\n---- Comparison vs system-placement (where both caches exist) ----")
         for idx in indices:

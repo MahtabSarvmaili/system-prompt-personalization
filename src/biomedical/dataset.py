@@ -58,8 +58,9 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_BIOASQ_DIR = Path(__file__).resolve().parent / "BioASQ"
-DEFAULT_MASHQA_DIR = Path(__file__).resolve().parent / "MASH-QA"
+_SOURCE_DATA = Path(__file__).resolve().parents[2] / "data" / "biomedical"
+DEFAULT_BIOASQ_DIR = _SOURCE_DATA / "BioASQ"
+DEFAULT_MASHQA_DIR = _SOURCE_DATA / "MASH-QA"
 _DEFAULT_ALLOWED_TYPES = frozenset({"factoid", "list"})
 _PMID_RE = re.compile(r"/pubmed/(\d+)")
 

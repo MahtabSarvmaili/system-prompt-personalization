@@ -140,6 +140,8 @@ if _src_path not in sys.path:
 
 try:
     from biomedical.dataset import (
+        DEFAULT_BIOASQ_DIR,
+        DEFAULT_MASHQA_DIR,
         load_bioasq_record_by_id,
         load_bioasq_sample,
         load_mashqa_record_by_id,
@@ -154,6 +156,8 @@ try:
     from biomedical.persona import generate_persona
 except ModuleNotFoundError:
     from dataset import (  # type: ignore[no-redef]
+        DEFAULT_BIOASQ_DIR,
+        DEFAULT_MASHQA_DIR,
         load_bioasq_record_by_id,
         load_bioasq_sample,
         load_mashqa_record_by_id,
@@ -180,8 +184,6 @@ DEFAULT_MODEL = "NousResearch/Hermes-4-14B"
 DEFAULT_MODEL_BASE_URL = "http://0.0.0.0:8080"
 DEFAULT_VALIDATION_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_VALIDATION_BASE_URL = "http://0.0.0.0:8000"
-DEFAULT_BIOASQ_DIR = Path("data/biomedical/BioASQ")
-DEFAULT_MASHQA_DIR = Path("data/biomedical/MASH-QA")
 DEFAULT_BACKUP_DIR = Path("data/biomedical/backups")
 _CONVERSATION_ID_PREFIX = "bioasq-"
 _MASHQA_CONVERSATION_ID_PREFIX = "mash-qa-"
@@ -237,6 +239,12 @@ def _checkpoint_path(output: Path) -> Path:
     return output.parent / f"{output.stem}.checkpoint.json"
 
 
+def _temperature_settings(args: argparse.Namespace) -> dict[str, float]:
+    # Omitted values preserve the identity of older server-default checkpoints.
+    return {key: getattr(args, key) for key in ("temperature", "validation_temperature")
+            if getattr(args, key) is not None}
+
+
 def _run_fingerprint(
     args: argparse.Namespace,
     validation_model: str,
@@ -260,6 +268,7 @@ def _run_fingerprint(
         "base_url": args.base_url,
         "validation_model": validation_model,
         "validation_base_url": validation_base_url,
+        **_temperature_settings(args),
         "think": bool(args.think),
         "validation_think": bool(validation_think),
         "append": bool(args.append),
@@ -454,10 +463,10 @@ def _truncate_output_to(output: Path, written_count: int) -> list[dict]:
     return conversations
 
 
-def build_generator(model: str, base_url: str, *, think: bool = False):
+def build_generator(model: str, base_url: str, *, think: bool = False, temperature: float | None = None):
     """Construct a vLLM generator (reuses the factory from the main spike)."""
     from generation.vllm_generator import VllmGenerator
-    return VllmGenerator(model, base_url=base_url, think=think)
+    return VllmGenerator(model, base_url=base_url, think=think, temperature=temperature)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -520,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--validation-think is not set."
         ),
     )
+    parser.add_argument("--temperature", type=float, help="Synthesis temperature (paper: 0.6; default: server setting).")
+    parser.add_argument("--validation-temperature", type=float, help="Validator temperature (paper: 0.7; default: server setting).")
     parser.add_argument(
         "--validation-model",
         default=None,
@@ -874,6 +885,7 @@ def _regen_fingerprint(
         "base_url": args.base_url,
         "validation_model": validation_model,
         "validation_base_url": validation_base_url,
+        **_temperature_settings(args),
         "think": bool(args.think),
         "validation_think": bool(validation_think),
         "regenerate_flagged": bool(args.regenerate_flagged),
@@ -1354,7 +1366,7 @@ def main() -> None:
         args.base_url,
         args.think,
     )
-    generator = build_generator(args.model, args.base_url, think=args.think)
+    generator = build_generator(args.model, args.base_url, think=args.think, temperature=args.temperature)
 
     logger.info(
         "Building validation model: model=%s base_url=%s think=%s",
@@ -1366,6 +1378,7 @@ def main() -> None:
         validation_model,
         validation_base_url,
         think=validation_think,
+        temperature=args.validation_temperature,
     )
 
     persona_rng = random.Random(args.seed + 1)
@@ -1708,6 +1721,7 @@ def main() -> None:
         seed=args.seed,
         output=args.output,
     )
+    summary["build_settings"] = fingerprint
     summary_path = _summary_path(args.output)
     summary_path.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",

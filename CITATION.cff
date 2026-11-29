@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the workshop paper."
+title: "System-Prompt Personalization for Open-Weight Models in Multi-Turn RAG"
+type: software
+authors:
+  - {given-names: Erin, family-names: MacNeil}
+  - {given-names: Scott, family-names: Bateman}
+  - {given-names: Mahtab, family-names: Sarvmaili}
+repository-code: "https://github.com/MahtabSarvmaili/system-prompt-personalization"
+license: MIT
+preferred-citation:
+  type: conference-paper
+  title: "System-Prompt Personalization for Open-Weight Models in Multi-Turn RAG"
+  authors:
+    - {given-names: Erin, family-names: MacNeil}
+    - {given-names: Scott, family-names: Bateman}
+    - {given-names: Mahtab, family-names: Sarvmaili}
+  collection-title: "New in Machine Learning Workshop at NeurIPS 2026"
+  year: 2026
+  url: "https://openreview.net/forum?id=ukeYkQJLGI"

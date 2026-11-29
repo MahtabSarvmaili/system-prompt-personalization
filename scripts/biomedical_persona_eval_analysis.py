@@ -1898,7 +1898,7 @@ def fig_faceted_dimension_boxes(
         parts = ax.boxplot(
             data,
             positions=y_pos,
-            vert=False,
+            orientation="horizontal",
             widths=0.55,
             patch_artist=True,
             showmeans=True,

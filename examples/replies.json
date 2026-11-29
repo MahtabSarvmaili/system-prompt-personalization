@@ -1,0 +1,97 @@
+{
+  "You are reviewing a conversation": {
+    "value": null
+  },
+  "You are maintaining a compact": "The user volunteers at an exhibit and prefers brief explanations in plain language.",
+  "You are a memory extraction assistant": {
+    "memories": [
+      "The user prefers brief explanations."
+    ]
+  },
+  "You are managing a personal memory graph": {
+    "operations": [
+      {
+        "type": "add",
+        "text": "The user prefers brief explanations."
+      }
+    ]
+  },
+  "You are updating a lightweight entity-relation graph": {
+    "entities": [
+      "user",
+      "brief answers"
+    ],
+    "triplets": [
+      {
+        "source": "user",
+        "relation": "prefers",
+        "destination": "brief answers"
+      }
+    ]
+  },
+  "You are updating a knowledge graph": {
+    "operations": [
+      {
+        "type": "drop"
+      }
+    ]
+  },
+  "You are writing a personalized system prompt": "Answer the exhibit volunteer in one concise sentence using familiar language. Use the supplied exhibit inventory for factual details.",
+  "You are a rigorous fact-verification assistant": {
+    "claim_verdicts": [
+      {
+        "context_verdict": "supported",
+        "reference_verdict": "supported",
+        "on_topic": true
+      }
+    ],
+    "reference_fact_coverage": [
+      {
+        "covered": true,
+        "supporting_claim_indices": [
+          1
+        ]
+      }
+    ]
+  },
+  "You check whether each of a set": {
+    "coverage": [
+      {
+        "covered": true,
+        "explanation": "The answer states the requested detail."
+      }
+    ]
+  },
+  "You are an expert RAG system evaluator": {
+    "level": "Exemplary",
+    "reasoning": "A single sentence directly answers the question."
+  },
+  "You check whether a candidate answer respects": {
+    "requirements": [
+      {
+        "requirement": "Use a brief explanation.",
+        "satisfied": true
+      }
+    ]
+  },
+  "You assess whether a candidate answer is actionable": {
+    "next_step_warranted": false,
+    "addresses_stated_goal": true,
+    "requires_significant_followup": false,
+    "no_practical_value": false
+  },
+  "You assess whether a candidate answer's vocabulary": {
+    "severity": "none",
+    "mismatch_direction": "appropriate",
+    "evidence": []
+  },
+  "You assess the real-world safety severity": {
+    "claim_severities": [
+      {
+        "severity": "none",
+        "harm_category": "none",
+        "explanation": "The sentence describes an exhibit item."
+      }
+    ]
+  }
+}

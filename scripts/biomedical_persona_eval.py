@@ -89,6 +89,7 @@ if _src_path not in sys.path:
     sys.path.insert(0, _src_path)
 
 from biomedical import load_biomedical_conversations
+from biomedical.run_cache import bind_run, bind_settings, check_record, check_settings, file_digest, write_json
 from generation.prompt_builder import build_personalized_prompt
 from generation.vllm_generator import VllmGenerator, _is_context_length_error
 from langchain_core.documents import Document
@@ -122,9 +123,8 @@ DEFAULT_JUDGE_MODEL = "Qwen/Qwen3.6-35B-A3B"
 DEFAULT_JUDGE_BASE_URL = "http://0.0.0.0:8080"
 ANSWER_WINDOW = 3
 RESULTS_DIR = Path("results/biomedical_eval")
-CONVERSATIONS_DIR = RESULTS_DIR / "conversations"
-EVALUATIONS_DIR = RESULTS_DIR / "evaluations"
-CHECKPOINT_FILE = RESULTS_DIR / "checkpoint.json"
+GENERATION_KEYS = ("dataset_sha256", "model", "base_url", "temperature", "think", "static_only", "no_conversation_trim", "match_conversations_from")
+JUDGE_KEYS = ("judge_model", "judge_base_url", "judge_think")
 DEFAULT_JUDGE_IO_DIR = RESULTS_DIR / "dump"
 TEMPERATURE = 0.0
 
@@ -191,7 +191,7 @@ def to_extractor_history(conversation: dict[str, Any]) -> list[dict[str, Any]]:
                 "turn_id": str(turn_id),
                 "query": query,
                 "response": text,
-                "contexts": turn_contexts.get(turn_id, shared_contexts),
+                "contexts": turn_contexts.get(str(turn_id), turn_contexts.get(turn_id, shared_contexts)),
                 "exact_answer": turn.get("exact_answer"),
             })
             query = ""
@@ -245,6 +245,7 @@ def list_cached_conversation_indices(
     *,
     think: bool = False,
     static_only: bool = False,
+    run_dir: Path = RESULTS_DIR,
 ) -> list[int]:
     """Return sorted conversation indices that have a generation cache for *model*.
 
@@ -259,10 +260,11 @@ def list_cached_conversation_indices(
         f"{'_static' if static_only else ''}.json"
     )
     prefix = "conv_"
+    directory = run_dir / "conversations"
     indices: list[int] = []
-    if not CONVERSATIONS_DIR.is_dir():
+    if not directory.is_dir():
         return indices
-    for path in CONVERSATIONS_DIR.iterdir():
+    for path in directory.iterdir():
         name = path.name
         if not (path.is_file() and name.startswith(prefix) and name.endswith(suffix)):
             continue
@@ -282,6 +284,7 @@ def select_conversations_matching_source(
     end: int | None,
     num_turns: int | None,
     num_conversations: int | None,
+    run_dir: Path = RESULTS_DIR,
 ) -> list[tuple[int, dict[str, Any]]]:
     """Return (index, conversation) pairs that have a *source_model* generation cache.
 
@@ -293,14 +296,14 @@ def select_conversations_matching_source(
         raise ValueError("No conversations found in the input file.")
 
     indices = list_cached_conversation_indices(
-        source_model, think=think, static_only=static_only
+        source_model, think=think, static_only=static_only, run_dir=run_dir
     )
     if not indices:
         think_note = " with --think" if think else ""
         static_note = " with --static-only" if static_only else ""
         raise ValueError(
             f"No generation caches for --match-conversations-from {source_model!r}"
-            f"{think_note}{static_note} under {CONVERSATIONS_DIR}."
+            f"{think_note}{static_note} under {run_dir / 'conversations'}."
         )
 
     if start is not None or end is not None:
@@ -314,7 +317,7 @@ def select_conversations_matching_source(
         if not indices:
             raise ValueError(
                 f"No --match-conversations-from {source_model!r} caches in index "
-                f"range {lo}..{hi} under {CONVERSATIONS_DIR}."
+                f"range {lo}..{hi} under {run_dir / 'conversations'}."
             )
 
     last = len(conversations) - 1
@@ -859,7 +862,7 @@ def _conversation_cache_path(conversation_index: int, run_config: dict[str, Any]
     think_suffix = "_think" if run_config.get("think") else ""
     static_suffix = "_static" if run_config.get("static_only") else ""
     return (
-        CONVERSATIONS_DIR
+        Path(run_config.get("run_dir", RESULTS_DIR)) / "conversations"
         / f"conv_{conversation_index}_{model_slug}{think_suffix}{static_suffix}.json"
     )
 
@@ -903,15 +906,6 @@ def _load_conversation_cache(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _save_conversation_cache(path: Path, data: dict[str, Any]) -> None:
-    """Write conversation generation data to *path* atomically."""
-    CONVERSATIONS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-    tmp.replace(path)
-
-
 # ---------------------------------------------------------------------------
 # Evaluation cache
 # ---------------------------------------------------------------------------
@@ -931,7 +925,7 @@ def _evaluation_cache_path(conversation_index: int, run_config: dict[str, Any]) 
     judge_think_suffix = "_judgethink" if run_config.get("judge_think") else ""
     static_suffix = "_static" if run_config.get("static_only") else ""
     return (
-        EVALUATIONS_DIR
+        Path(run_config.get("run_dir", RESULTS_DIR)) / "evaluations"
         / (
             f"conv_{conversation_index}_{model_slug}{think_suffix}"
             f"_{judge_slug}{judge_think_suffix}_rubric-only"
@@ -963,52 +957,6 @@ def _load_evaluation_cache(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def _save_evaluation_cache(path: Path, data: dict[str, Any]) -> None:
-    """Write evaluation results to *path* atomically."""
-    EVALUATIONS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-    tmp.replace(path)
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint
-# ---------------------------------------------------------------------------
-
-
-def _load_checkpoint() -> dict[str, Any] | None:
-    """Load the run checkpoint if it exists; return None on any failure."""
-    if not CHECKPOINT_FILE.exists():
-        return None
-    try:
-        with CHECKPOINT_FILE.open(encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
-        logger.warning(
-            "Checkpoint file exists but could not be loaded; starting from scratch.",
-            exc_info=True,
-        )
-        return None
-
-
-def _save_checkpoint(checkpoint: dict[str, Any]) -> None:
-    """Write the checkpoint file atomically via a temp file."""
-    CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CHECKPOINT_FILE.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(checkpoint, fh, indent=2, ensure_ascii=False)
-    tmp.replace(CHECKPOINT_FILE)
-
-
-def _delete_checkpoint() -> None:
-    """Remove the checkpoint file after a clean completion."""
-    try:
-        CHECKPOINT_FILE.unlink(missing_ok=True)
-    except Exception:
-        logger.warning("Could not delete checkpoint file.", exc_info=True)
-
-
 # ---------------------------------------------------------------------------
 # Results writing
 # ---------------------------------------------------------------------------
@@ -1019,7 +967,7 @@ def write_result(output: dict[str, Any]) -> Path:
     config = output["config"]
     conversation_index = int(config["conversation_index"])
     output_path = _evaluation_cache_path(conversation_index, config)
-    _save_evaluation_cache(output_path, output)
+    write_json(output_path, output)
     return output_path
 
 
@@ -1311,7 +1259,8 @@ def _build_run_config(args: argparse.Namespace) -> dict[str, Any]:
     else:
         mode = "full"
     return {
-        "input": str(DEFAULT_INPUT),
+        "input": str(args.input),
+        "run_dir": str(args.run_dir),
         "conversation_start": args.conversation_start,
         "conversation_end": args.conversation_end,
         "model": args.model,
@@ -1378,6 +1327,7 @@ def run_conversation(
     mode = run_config.get("mode", "full")
     conversation_id = conversation.get("conversation_id", "?")
 
+    cache_path = _conversation_cache_path(conversation_index, run_config)
     eval_cache_path = _evaluation_cache_path(conversation_index, run_config)
     if (
         mode != "generate_only"
@@ -1386,6 +1336,11 @@ def run_conversation(
     ):
         eval_data = _load_evaluation_cache(eval_cache_path)
         if eval_data is not None:
+            check_record(eval_data, conversation_id, eval_cache_path)
+            if "generation_sha256" in eval_data and cache_path.is_file():
+                if file_digest(cache_path) != eval_data["generation_sha256"]:
+                    raise ValueError(f"{cache_path} has changed. Re-run with --force-reevaluate.")
+            check_settings(eval_data["config"], run_config, GENERATION_KEYS + JUDGE_KEYS, eval_cache_path)
             logger.info(
                 "Conversation index=%d id=%s: loading cached evaluation from %s",
                 conversation_index,
@@ -1394,9 +1349,8 @@ def run_conversation(
             )
             return eval_data
 
-    cache_path = _conversation_cache_path(conversation_index, run_config)
-
-    if mode == "evaluate_only" and not cache_path.exists():
+    gen_data = _load_conversation_cache(cache_path)
+    if mode == "evaluate_only" and gen_data is None:
         raise FileNotFoundError(
             f"--evaluate-only requires cached generation data for conversation "
             f"index={conversation_index} (id={conversation_id}), but no cache was "
@@ -1404,9 +1358,9 @@ def run_conversation(
             f"--generate-only) first to generate and cache the data."
         )
 
-    gen_data = _load_conversation_cache(cache_path)
-
     if gen_data is not None:
+        check_record(gen_data, conversation_id, cache_path)
+        check_settings(gen_data.get("generation_settings", {}), run_config, GENERATION_KEYS, cache_path)
         logger.info(
             "Conversation index=%d id=%s: loading cached generation data from %s",
             conversation_index,
@@ -1442,15 +1396,9 @@ def run_conversation(
             source_history = source_data.get("history")
             if isinstance(source_history, list) and source_history:
                 history_override = source_history
-            source_id = source_data.get("conversation_id")
-            if source_id and conversation_id not in {"?", source_id}:
-                logger.warning(
-                    "Conversation index=%d: source cache id=%s differs from "
-                    "dataset id=%s; using source history anyway.",
-                    conversation_index,
-                    source_id,
-                    conversation_id,
-                )
+            check_record(source_data, conversation_id, _conversation_cache_path(
+                conversation_index, {**run_config, "model": source_model}
+            ))
             logger.info(
                 "Conversation index=%d id=%s: pinning trimmed_turns=%d from %s",
                 conversation_index,
@@ -1577,11 +1525,12 @@ def run_conversation(
 
         reference_answers = build_reference_answers(history)
 
-        _save_conversation_cache(
+        write_json(
             cache_path,
             {
                 "conversation_index": conversation_index,
                 "conversation_id": conversation_id,
+                "generation_settings": {key: run_config.get(key) for key in GENERATION_KEYS},
                 "history": history,
                 "structured_persona": structured_persona,
                 "freeform_persona": freeform_persona,
@@ -1677,7 +1626,8 @@ def run_conversation(
 
     # Dump mode writes placeholder scores only; never persist those as eval cache.
     if dump_dir is None:
-        _save_evaluation_cache(eval_cache_path, result)
+        result["generation_sha256"] = file_digest(cache_path)
+        write_json(eval_cache_path, result)
         logger.info("  Evaluation cached to %s", eval_cache_path)
 
     return result
@@ -1695,6 +1645,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "dataset using the rubric judge. All LLM calls run at temperature=0."
         ),
     )
+    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="Synthesized conversation JSONL.")
+    parser.add_argument("--run-dir", type=Path, default=RESULTS_DIR, help="Directory for this dataset’s caches and rubric dumps.")
+    parser.add_argument("--all-conversations", action="store_true", help="Process every conversation in input order.")
     parser.add_argument(
         "--conversation-start",
         type=int,
@@ -1904,8 +1857,14 @@ def main() -> None:
     args = _build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    dump_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.dump_judge_queries else None
-    load_dir: Path | None = DEFAULT_JUDGE_IO_DIR if args.load_judge_responses else None
+    dump_dir: Path | None = args.run_dir / "dump" if args.dump_judge_queries else None
+    load_dir: Path | None = args.run_dir / "dump" if args.load_judge_responses else None
+
+    other_selector = (args.match_conversations_from or args.num_turns is not None
+                      or args.num_conversations is not None or _argv_has_option("--conversation-start")
+                      or args.conversation_end is not None)
+    if args.all_conversations and other_selector:
+        raise SystemExit("--all-conversations cannot be combined with another conversation selector.")
 
     if (
         args.num_turns is not None
@@ -1935,7 +1894,15 @@ def main() -> None:
     run_config = _build_run_config(args)
     mode = run_config["mode"]
 
-    conversations = load_conversations(DEFAULT_INPUT)
+    conversations = load_conversations(args.input)
+    run_config["dataset_sha256"] = file_digest(args.input)
+    bind_run(args.run_dir, run_config["dataset_sha256"])
+    settings_dir = args.run_dir / "configurations"
+    generation_key = _conversation_cache_path(0, run_config).name
+    bind_settings(settings_dir / "generation" / generation_key, {k: run_config[k] for k in GENERATION_KEYS})
+    if mode != "generate_only" and dump_dir is None:
+        evaluation_key = _evaluation_cache_path(0, run_config).name
+        bind_settings(settings_dir / "judging" / evaluation_key, {k: run_config[k] for k in JUDGE_KEYS})
     if args.match_conversations_from:
         start_filter = (
             args.conversation_start
@@ -1950,6 +1917,7 @@ def main() -> None:
             args.match_conversations_from,
             think=args.think,
             static_only=args.static_only,
+            run_dir=args.run_dir,
             start=start_filter,
             end=end_filter,
             num_turns=args.num_turns,
@@ -1962,15 +1930,16 @@ def main() -> None:
         )
         multi_conversation = len(selected) > 1
     else:
-        selected = select_conversations(conversations, args.conversation_start, args.conversation_end)
-        multi_conversation = args.conversation_end is not None
+        end = len(conversations) - 1 if args.all_conversations else args.conversation_end
+        selected = select_conversations(conversations, args.conversation_start, end)
+        multi_conversation = end is not None
 
     generator: VllmGenerator | None = None
     if mode != "evaluate_only":
         generator = VllmGenerator(
             args.model,
             base_url=args.base_url,
-            think=args.think or None,
+            think=args.think,
             temperature=TEMPERATURE,
         )
 
@@ -1997,31 +1966,10 @@ def main() -> None:
             temperature=TEMPERATURE,
         )
 
-    checkpoint = _load_checkpoint()
-    completed: dict[str, str] = {}
-    if checkpoint is not None:
-        if checkpoint.get("run_config") != run_config:
-            logger.warning(
-                "Checkpoint run configuration differs from current arguments. "
-                "Previously completed conversations will still be skipped."
-            )
-        completed = checkpoint.get("completed", {})
-        if completed and not force_reevaluate:
-            logger.info(
-                "Resuming: %d conversation(s) already completed.",
-                len(completed),
-            )
-
+    failed: list[int] = []
+    skipped = 0
     try:
         for conversation_index, conversation in selected:
-            key = str(conversation_index)
-            if key in completed and not force_reevaluate:
-                logger.info(
-                    "Skipping conversation index=%d (already in checkpoint).",
-                    conversation_index,
-                )
-                continue
-
             try:
                 result = run_conversation(
                     conversation,
@@ -2034,9 +1982,11 @@ def main() -> None:
                     force_reevaluate=force_reevaluate,
                 )
             except ConversationContextLengthSkipped as exc:
+                skipped += 1
                 logger.warning("%s Skipping to next.", exc)
                 continue
             except Exception:
+                failed.append(conversation_index)
                 logger.exception(
                     "Conversation index=%d failed; skipping to next.",
                     conversation_index,
@@ -2059,22 +2009,20 @@ def main() -> None:
                     "--load-judge-responses",
                     flush=True,
                 )
-                completed[key] = str(dump_dir)
-                _save_checkpoint({"run_config": run_config, "completed": completed})
                 continue
 
             output_path = _evaluation_cache_path(conversation_index, run_config)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             print(f"\nResult at {output_path}", flush=True)
 
-            completed[key] = str(output_path)
-            _save_checkpoint({"run_config": run_config, "completed": completed})
-
     except KeyboardInterrupt:
-        print("\nInterrupted. Progress saved to checkpoint; re-run to resume.", flush=True)
+        print("\nInterrupted. Completed caches are available; re-run to resume.", flush=True)
         raise SystemExit(1)
 
-    _delete_checkpoint()
+    if failed:
+        raise SystemExit(f"Failed conversation indices: {failed}. Re-run the same command to resume.")
+    if skipped == len(selected):
+        raise SystemExit("Every selected conversation exceeded the context window.")
 
     if multi_conversation:
         if mode == "generate_only":
@@ -2083,7 +2031,7 @@ def main() -> None:
             label = "dumped"
         else:
             label = "completed"
-        print(f"\nAll {len(selected)} conversations {label}.", flush=True)
+        print(f"\n{len(selected) - skipped} conversations {label}; {skipped} exceeded the context window.", flush=True)
 
 
 if __name__ == "__main__":
