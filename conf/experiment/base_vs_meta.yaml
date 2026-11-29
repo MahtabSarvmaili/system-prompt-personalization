@@ -1,3 +1,0 @@
-defaults:
-  - config
-  - override rag: meta_rag

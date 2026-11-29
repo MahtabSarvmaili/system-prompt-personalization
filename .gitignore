@@ -175,13 +175,18 @@ pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python
 
-# Script run outputs
-results/runs/
-results/evaluations/
-results/build_index/
+# Generated conversations, checkpoints, logs, and backups
+data/biomedical/
 
-# Vector store index directory
+# Evaluation caches, analysis reports, and other run outputs
+results/
+
+# Leftover local artifacts from earlier experiments
 indexes/
-
-# KILT knowledge source directory
 data/raw/kilt/kilt_knowledgesource.json
+data/raw/financebench/*.pdf
+data/raw/mtrag-human/
+data/persona/
+spikes/
+
+results/
